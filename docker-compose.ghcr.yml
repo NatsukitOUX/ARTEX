@@ -76,6 +76,7 @@ services:
       # Optional: key for secrets at rest; empty = keys/secret.key (generated at
       # first start).
       ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:-}
+      ARTEX_CHATGPT_CALLBACK_PORT: ${ARTEX_CHATGPT_CALLBACK_PORT:-8787}
       ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-}
       # Untrusted-output boundary: on by default (empty = on); set 0 to disable.
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}
@@ -94,7 +95,7 @@ services:
       ARTEX_RUNNER_URL: ${ARTEX_RUNNER_URL:-http://artex-runner:8789}
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?Please set ARTEX_RUNNER_TOKEN in .env}
     ports:
-      - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
+      - "${ARTEX_BIND_ADDR:-127.0.0.1}:${ARTEX_CHATGPT_CALLBACK_PORT:-8787}:8787"
       - "127.0.0.1:8788:8788"
     volumes:
       - ./data:/app/data

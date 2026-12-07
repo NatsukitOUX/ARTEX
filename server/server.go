@@ -27,6 +27,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/archivestore"
+	"github.com/Autumn-27/artex/chatgptplan"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
@@ -49,9 +50,12 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	m      *Manager
-	engine *Engine
-	ctx    context.Context
+	planMu      sync.Mutex
+	planPending map[string]planPendingAttempt
+	planClient  *chatgptplan.Client // nil selects official endpoints; tests inject a mock
+	m           *Manager
+	engine      *Engine
+	ctx         context.Context
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -909,6 +913,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm", perm.Authenticated, s.getLLM)
 	s.handle(mux, "POST /api/llm", perm.Authenticated, s.setLLM)
 	s.handle(mux, "POST /api/llm/test", perm.Authenticated, s.testLLM)
+	s.registerChatGPTPlanRoutes(mux)
 	s.handle(mux, "POST /api/llm/policy", perm.Authenticated, s.previewLLMPolicy)
 
 	// asset system
@@ -1177,6 +1182,7 @@ func (s *Server) handlerFor(mux *apiMux) http.Handler {
 	})
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
+	root.HandleFunc("GET /auth/callback", s.chatgptPlanCallback)
 	webui := s.webuiHandler()
 	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// Document-only headers; the shared ones come from securityHeaders.

@@ -71,9 +71,11 @@ func TestEveryRouteHasPermission(t *testing.T) {
 }
 
 // No file in the package registers an API route without Server.handle. The
-// only allowed direct calls are the one inside handle and the two root mux
-// routes that split /api/ from the web UI: root.Handle("/api/", ...) and
-// root.HandleFunc("/", ...). Any other root route, such as
+// only allowed direct calls are the one inside handle, the two root mux
+// routes that split /api/ from the web UI, and the exact loopback OAuth
+// callback guarded by a single-use state: root.Handle("/api/", ...),
+// root.HandleFunc("/", ...), and root.HandleFunc("GET /auth/callback", ...).
+// Any other root route, such as
 // root.HandleFunc("GET /api/leak", ...), would skip requireAuth.
 func TestNoRawRouteRegistration(t *testing.T) {
 	files, err := filepath.Glob("*.go")
@@ -128,7 +130,8 @@ func rootRouteAllowed(method string, call *ast.CallExpr) bool {
 	if err != nil {
 		return false
 	}
-	return (method == "Handle" && pattern == "/api/") || (method == "HandleFunc" && pattern == "/")
+	return (method == "Handle" && pattern == "/api/") ||
+		(method == "HandleFunc" && (pattern == "/" || pattern == "GET /auth/callback"))
 }
 
 // The real handler answers 401 without a session for every authenticated

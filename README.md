@@ -638,6 +638,8 @@ runtime supports it.
 `ARTEX_LLM_PROVIDER` (`anthropic | openai | openai-responses | ollama | bedrock-gateway`), `ARTEX_LLM_MODEL`,
 `ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`. The model list and the connection test only reach public addresses; to test a local server, add its exact `host:port` to `ARTEX_LLM_PRIVATE_ENDPOINTS` (comma-separated, for example `host.docker.internal:11434`).
 
+**ChatGPT plan (Phase 1):** System → LLM has a separate ChatGPT plan connection card. It supports official Sign in with ChatGPT OAuth, account status, refresh, disconnect, and one fixed standalone prompt. It does not enter the agent provider pool or replace API-key profiles. See [Phase 1 setup and limits](docs/chatgpt-plan-phase1.md).
+
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append
 `/chat/completions` (or `/responses` for `openai-responses`), so their base **does** end in `/v1`
@@ -792,8 +794,9 @@ services:
       # Option B: full DSN (overrides ARTEX_PG_* when set)
       # ARTEX_PG_DSN: ${ARTEX_PG_DSN}
       ARTEX_JWT_KEY_DIR: /app/keys
+      ARTEX_CHATGPT_CALLBACK_PORT: ${ARTEX_CHATGPT_CALLBACK_PORT:-8787}
     ports:
-      - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
+      - "${ARTEX_BIND_ADDR:-127.0.0.1}:${ARTEX_CHATGPT_CALLBACK_PORT:-8787}:8787"
       - "127.0.0.1:8788:8788"
     volumes:
       - ./data:/app/data
