@@ -39,7 +39,8 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	}
 	var mu sync.Mutex
 	nonce := ""
-	refreshes, revokes, probes := 0, 0, 0
+	responseMode := "success"
+	refreshes, revokes, inferences := 0, 0, 0
 	clientID := fmt.Sprintf("oaiapp_artex_test_%d", time.Now().UnixNano())
 	var fake *httptest.Server
 	fake = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -73,19 +74,33 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 				t.Error("unexpected form")
 			}
 			revokes++
+		case "/models":
+			if r.Header.Get("Authorization") != "Bearer access-2" {
+				w.WriteHeader(401)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"models": []any{map[string]any{"slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol", "visibility": "list"}}})
 		case "/responses":
-			probes++
+			inferences++
 			if r.Header.Get("Authorization") != "Bearer access-2" {
 				t.Error("wrong probe token")
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: {\"type\":\"response.completed\"}\n\n")
+			w.Header().Set("X-Request-Id", "req_mock")
+			switch responseMode {
+			case "quota":
+				fmt.Fprint(w, `data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}`+"\n\n")
+			case "refusal":
+				fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"content":[{"type":"refusal","refusal":"No"}]}]}}`+"\n\n")
+			default:
+				fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+			}
 		default:
 			w.WriteHeader(404)
 		}
 	}))
 	defer fake.Close()
-	s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Authorize: fake.URL + "/authorize", Token: fake.URL + "/token", JWKS: fake.URL + "/jwks", Revoke: fake.URL + "/revoke", Responses: fake.URL + "/responses", Issuer: fake.URL}, HTTP: &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Authorize: fake.URL + "/authorize", Token: fake.URL + "/token", JWKS: fake.URL + "/jwks", Revoke: fake.URL + "/revoke", Models: fake.URL + "/models", Responses: fake.URL + "/responses", Issuer: fake.URL}, HTTP: &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	req := func(method, path, body string) *http.Request {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		if body != "" {
@@ -157,17 +172,39 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	if refreshed.Code != 200 {
 		t.Fatalf("refresh: %d %s", refreshed.Code, refreshed.Body.String())
 	}
-	probe := call(s.chatgptPlanProbe, req("POST", path+"/probe", ""))
-	if probe.Code != 200 {
-		t.Fatalf("probe: %d %s", probe.Code, probe.Body.String())
+	models := call(s.chatgptPlanModels, req("GET", path+"/models", ""))
+	if models.Code != 200 || !bytes.Contains(models.Body.Bytes(), []byte("gpt-6.2-sol")) {
+		t.Fatalf("catalog: %d %s", models.Code, models.Body.String())
+	}
+	invalid := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"not-in-catalog"}`))
+	if invalid.Code != 400 {
+		t.Fatalf("unknown model accepted: %d", invalid.Code)
+	}
+	inference := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	if inference.Code != 200 || !bytes.Contains(inference.Body.Bytes(), []byte(`"exact_match":true`)) {
+		t.Fatalf("inference: %d %s", inference.Code, inference.Body.String())
+	}
+	mu.Lock()
+	responseMode = "quota"
+	mu.Unlock()
+	quota := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	if quota.Code != 429 || !bytes.Contains(quota.Body.Bytes(), []byte(`"kind":"quota_exhausted"`)) {
+		t.Fatalf("quota: %d %s", quota.Code, quota.Body.String())
+	}
+	mu.Lock()
+	responseMode = "refusal"
+	mu.Unlock()
+	refusal := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	if refusal.Code != 502 || !bytes.Contains(refusal.Body.Bytes(), []byte(`"kind":"refusal"`)) {
+		t.Fatalf("refusal: %d %s", refusal.Code, refusal.Body.String())
 	}
 	disconnected := call(s.chatgptPlanDisconnect, req("DELETE", path, ""))
 	if disconnected.Code != 200 || !bytes.Contains(disconnected.Body.Bytes(), []byte(`"remote_revocation_confirmed":true`)) {
 		t.Fatalf("disconnect: %d %s", disconnected.Code, disconnected.Body.String())
 	}
 	mu.Lock()
-	if refreshes != 1 || revokes != 1 || probes != 1 {
-		t.Errorf("mock calls: refresh=%d revoke=%d probe=%d", refreshes, revokes, probes)
+	if refreshes != 1 || revokes != 1 || inferences != 3 {
+		t.Errorf("mock calls: refresh=%d revoke=%d inference=%d", refreshes, revokes, inferences)
 	}
 	mu.Unlock()
 	var after int
@@ -176,5 +213,55 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	}
 	if c, err := m.pg.ChatGPTPlanCredential(context.Background(), c.ID); err != nil || c != nil {
 		t.Fatalf("credential remained after disconnect: %+v %v", c, err)
+	}
+}
+
+func TestChatGPTPlanTerminalRefreshRetainsRegistration(t *testing.T) {
+	skipWithoutDSN(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/token" {
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+		}
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"error":"invalid_grant"}`)
+	}))
+	defer fake.Close()
+	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Issuer: "https://auth.example", Token: fake.URL + "/token"}, HTTP: &http.Client{Timeout: time.Second}}
+	c := &db.ChatGPTPlanCredential{ClientID: fmt.Sprintf("oaiapp_terminal_%d", time.Now().UnixNano()), Issuer: "https://auth.example", Subject: "subject-1", Scopes: chatgptplan.Scope, AccessToken: "expired-access", RefreshToken: "expired-refresh", IDToken: "old-id", TokenType: "Bearer", ExpiresAt: time.Now().Add(-time.Hour)}
+	if err := m.pg.SaveChatGPTPlanCredential(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.Exec(`DELETE FROM chatgpt_plan_credentials WHERE id=$1`, c.ID)
+	r := httptest.NewRequest("GET", fmt.Sprintf("/api/chatgpt-plan/accounts/%d/models", c.ID), nil)
+	r.SetPathValue("id", fmt.Sprint(c.ID))
+	rec := httptest.NewRecorder()
+	s.chatgptPlanModels(rec, r)
+	if rec.Code != 502 || !bytes.Contains(rec.Body.Bytes(), []byte(`"kind":"authentication"`)) {
+		t.Fatalf("terminal refresh: %d %s", rec.Code, rec.Body.String())
+	}
+	saved, err := m.pg.ChatGPTPlanCredential(context.Background(), c.ID)
+	if err != nil || saved == nil || saved.ClientID != c.ClientID || saved.AccessToken != "" || saved.RefreshToken != "" {
+		t.Fatalf("registration not retained without tokens: %+v %v", saved, err)
+	}
+	status := httptest.NewRecorder()
+	s.chatgptPlanAccounts(status, httptest.NewRequest("GET", "/api/chatgpt-plan/accounts", nil))
+	if status.Code != 200 || !bytes.Contains(status.Body.Bytes(), []byte(`"connected":false`)) || bytes.Contains(status.Body.Bytes(), []byte("expired-refresh")) {
+		t.Fatalf("metadata leak: %d %s", status.Code, status.Body.String())
+	}
+	disconnectRequest := httptest.NewRequest("DELETE", fmt.Sprintf("/api/chatgpt-plan/accounts/%d", c.ID), nil)
+	disconnectRequest.SetPathValue("id", fmt.Sprint(c.ID))
+	disconnected := httptest.NewRecorder()
+	s.chatgptPlanDisconnect(disconnected, disconnectRequest)
+	if disconnected.Code != 200 || !bytes.Contains(disconnected.Body.Bytes(), []byte(`"remote_revocation_confirmed":false`)) {
+		t.Fatalf("cleared credential disconnect: %d %s", disconnected.Code, disconnected.Body.String())
 	}
 }

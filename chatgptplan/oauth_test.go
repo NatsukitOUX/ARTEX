@@ -65,22 +65,31 @@ func newOAuthMock(t *testing.T) (*Client, *oauthMock) {
 				return
 			}
 			m.revocations++
+		case "/models":
+			if r.Header.Get("Authorization") != "Bearer access-2" {
+				w.WriteHeader(401)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"models": []any{
+				map[string]any{"slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol", "visibility": "list"},
+				map[string]any{"slug": "hidden", "display_name": "Hidden", "visibility": "hidden"},
+			}})
 		case "/responses":
 			m.probeAuth = r.Header.Get("Authorization")
 			raw := make([]byte, 1024)
 			n, _ := r.Body.Read(raw)
 			m.probeBody = string(raw[:n])
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: {\"type\":\"response.completed\"}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
 		default:
 			w.WriteHeader(404)
 		}
 	}))
 	t.Cleanup(m.server.Close)
-	e := Endpoints{Authorize: m.server.URL + "/authorize", Token: m.server.URL + "/token", JWKS: m.server.URL + "/jwks", Revoke: m.server.URL + "/revoke", Responses: m.server.URL + "/responses", Issuer: m.server.URL}
+	e := Endpoints{Authorize: m.server.URL + "/authorize", Token: m.server.URL + "/token", JWKS: m.server.URL + "/jwks", Revoke: m.server.URL + "/revoke", Models: m.server.URL + "/models", Responses: m.server.URL + "/responses", Issuer: m.server.URL}
 	return &Client{Endpoints: e, HTTP: &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, m
 }
-func TestRegistrationPKCEIdentityRefreshRevokeAndProbe(t *testing.T) {
+func TestRegistrationPKCEIdentityRefreshRevokeAndInference(t *testing.T) {
 	client, m := newOAuthMock(t)
 	ctx := context.Background()
 	redirect := "http://127.0.0.1:8787/auth/callback"
@@ -116,11 +125,16 @@ func TestRegistrationPKCEIdentityRefreshRevokeAndProbe(t *testing.T) {
 	if refreshed.RefreshToken != "refresh-2" || m.receivedRefresh != "refresh-1" {
 		t.Fatal("refresh rotation failed")
 	}
-	if err := client.Probe(ctx, refreshed.AccessToken); err != nil {
-		t.Fatal(err)
+	models, err := client.ListModels(ctx, refreshed.AccessToken)
+	if err != nil || len(models) != 1 || models[0].Slug != "gpt-6.2-sol" {
+		t.Fatalf("catalog: %+v %v", models, err)
 	}
-	if m.probeAuth != "Bearer access-2" || !strings.Contains(m.probeBody, `"store":false`) || !strings.Contains(m.probeBody, `"stream":true`) || strings.Contains(m.probeBody, `"tools"`) {
-		t.Fatal("probe was not restricted")
+	result, err := client.InferStandalone(ctx, refreshed.AccessToken, models[0].Slug)
+	if err != nil || result.Text != "OK" || !result.ExactMatch {
+		t.Fatalf("inference: %+v %v", result, err)
+	}
+	if m.probeAuth != "Bearer access-2" || !strings.Contains(m.probeBody, `"store":false`) || !strings.Contains(m.probeBody, `"stream":true`) || !strings.Contains(m.probeBody, StandalonePrompt) || strings.Contains(m.probeBody, `"tools"`) {
+		t.Fatal("inference was not restricted")
 	}
 	if err := client.Revoke(ctx, "oaiapp_mock", refreshed.RefreshToken); err != nil || m.revocations != 1 {
 		t.Fatalf("revoke: %v", err)
@@ -159,7 +173,7 @@ func TestOAuthRejectsWrongIdentityScopeAndCallback(t *testing.T) {
 		t.Fatal("missing subject accepted")
 	}
 }
-func TestProbeNeedsCompletedEvent(t *testing.T) {
+func TestInferenceNeedsCompletedEvent(t *testing.T) {
 	c, m := newOAuthMock(t)
 	m.server.Close()
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -168,7 +182,7 @@ func TestProbeNeedsCompletedEvent(t *testing.T) {
 	}))
 	defer broken.Close()
 	c.Endpoints.Responses = broken.URL
-	if err := c.Probe(context.Background(), "access"); err == nil {
+	if _, err := c.InferStandalone(context.Background(), "access", "gpt-6.2-sol"); err == nil {
 		t.Fatal("failed response accepted")
 	}
 }

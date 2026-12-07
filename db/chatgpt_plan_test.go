@@ -59,7 +59,35 @@ func TestChatGPTPlanCredentialStorageAndRotationCAS(t *testing.T) {
 	if ok, err := d.DeleteChatGPTPlanCredential(ctx, got.ID, stale.Revision); err != nil || ok {
 		t.Fatalf("stale delete: %v %v", ok, err)
 	}
-	if ok, err := d.DeleteChatGPTPlanCredential(ctx, got.ID, got.Revision); err != nil || !ok {
+	accounts, err := d.ListChatGPTPlanAccounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, account := range accounts {
+		if account.ID == got.ID {
+			found = true
+			if !account.Connected {
+				t.Fatal("saved account was not connected")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("saved account missing from metadata")
+	}
+	if ok, err := d.ClearChatGPTPlanTokens(ctx, got.ID, got.Revision); err != nil || !ok {
+		t.Fatalf("clear: %v %v", ok, err)
+	}
+	accounts, err = d.ListChatGPTPlanAccounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range accounts {
+		if account.ID == got.ID && account.Connected {
+			t.Fatal("cleared account still connected")
+		}
+	}
+	if ok, err := d.DeleteChatGPTPlanCredential(ctx, got.ID, got.Revision+1); err != nil || !ok {
 		t.Fatalf("delete: %v %v", ok, err)
 	}
 }

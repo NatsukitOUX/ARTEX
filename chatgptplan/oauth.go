@@ -3,7 +3,6 @@
 package chatgptplan
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -28,7 +27,7 @@ const PlanScope = "chatgpt.tokens.use.direct"
 const Resource = "https://api.openai.com/v1"
 
 // Endpoints are fixed in production. Tests replace them with a mock server.
-type Endpoints struct{ Authorize, Token, JWKS, Revoke, Responses, Issuer string }
+type Endpoints struct{ Authorize, Token, JWKS, Revoke, Models, Responses, Issuer string }
 
 func OfficialEndpoints() Endpoints {
 	return Endpoints{
@@ -36,6 +35,7 @@ func OfficialEndpoints() Endpoints {
 		Token:     "https://auth.openai.com/api/accounts/oauth/token",
 		JWKS:      "https://auth.openai.com/.well-known/jwks.json",
 		Revoke:    "https://auth.openai.com/api/accounts/oauth/revoke",
+		Models:    "https://api.openai.com/v1/models",
 		Responses: "https://api.openai.com/v1/responses",
 		Issuer:    "https://auth.openai.com",
 	}
@@ -47,7 +47,7 @@ type Client struct {
 }
 
 func NewClient() *Client {
-	return &Client{Endpoints: OfficialEndpoints(), HTTP: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &Client{Endpoints: OfficialEndpoints(), HTTP: &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 type Attempt struct {
@@ -119,6 +119,20 @@ type Tokens struct {
 }
 type Identity struct{ Subject, Email, Issuer string }
 
+type OAuthError struct {
+	Status int
+	Code   string
+}
+
+func (e *OAuthError) Error() string { return fmt.Sprintf("OAuth endpoint returned HTTP %d", e.Status) }
+func (e *OAuthError) TerminalRefresh() bool {
+	switch e.Code {
+	case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused":
+		return true
+	}
+	return false
+}
+
 func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -131,7 +145,29 @@ func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("OAuth endpoint returned HTTP %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var problem struct {
+			Error  json.RawMessage `json:"error"`
+			Detail struct {
+				Code string `json:"code"`
+			} `json:"detail"`
+		}
+		_ = json.Unmarshal(raw, &problem)
+		code := problem.Detail.Code
+		if len(problem.Error) > 0 {
+			var value string
+			if json.Unmarshal(problem.Error, &value) == nil {
+				code = value
+			} else {
+				var obj struct {
+					Code string `json:"code"`
+				}
+				if json.Unmarshal(problem.Error, &obj) == nil {
+					code = obj.Code
+				}
+			}
+		}
+		return &OAuthError{Status: resp.StatusCode, Code: safeField(code)}
 	}
 	if out == nil {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -250,57 +286,4 @@ func (c *Client) VerifyIDToken(ctx context.Context, raw, clientID, nonce string)
 		return Identity{}, errors.New("ID token has no subject")
 	}
 	return Identity{Subject: sub, Email: email, Issuer: c.Endpoints.Issuer}, nil
-}
-
-// Probe performs only a fixed, harmless standalone Responses call. There are
-// no tools, transcripts, user supplied prompts, or agent integration.
-func (c *Client) Probe(ctx context.Context, accessToken string) error {
-	body := strings.NewReader(`{"model":"gpt-6.2-sol","input":"Reply with the single word OK.","store":false,"stream":true,"max_output_tokens":16}`)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoints.Responses, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("standalone probe returned HTTP %d", resp.StatusCode)
-	}
-	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return errors.New("standalone probe returned no event stream")
-	}
-	scan := bufio.NewScanner(io.LimitReader(resp.Body, 2<<20))
-	scan.Buffer(make([]byte, 4096), 1<<20)
-	completed := false
-	for scan.Scan() {
-		line := strings.TrimSpace(scan.Text())
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		var event struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event) != nil {
-			continue
-		}
-		if event.Type == "response.failed" {
-			return errors.New("standalone probe response failed")
-		}
-		if event.Type == "response.completed" {
-			completed = true
-			break
-		}
-	}
-	if err := scan.Err(); err != nil {
-		return err
-	}
-	if !completed {
-		return errors.New("standalone probe ended without completion")
-	}
-	return nil
 }

@@ -169,3 +169,47 @@ func (d *DB) WithChatGPTPlanCredentialLock(ctx context.Context, id int64, fn fun
 	}
 	return fn()
 }
+
+// ChatGPTPlanAccount contains only display metadata. No token column is
+// selected by ListChatGPTPlanAccounts.
+type ChatGPTPlanAccount struct {
+	ID        int64     `json:"id"`
+	ClientID  string    `json:"client_id"`
+	Issuer    string    `json:"-"`
+	Subject   string    `json:"-"`
+	Email     string    `json:"email"`
+	Scopes    string    `json:"-"`
+	TokenType string    `json:"-"`
+	Connected bool      `json:"connected"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func (d *DB) ListChatGPTPlanAccounts(ctx context.Context) ([]ChatGPTPlanAccount, error) {
+	rows, err := d.QueryContext(ctx, `SELECT id,client_id,issuer,subject,email,scopes,token_type,access_token<>'' AND refresh_token<>'',expires_at FROM chatgpt_plan_credentials ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ChatGPTPlanAccount{}
+	for rows.Next() {
+		var c ChatGPTPlanAccount
+		if err := rows.Scan(&c.ID, &c.ClientID, &c.Issuer, &c.Subject, &c.Email, &c.Scopes, &c.TokenType, &c.Connected, &c.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ClearChatGPTPlanTokens retains the issued registration and verified identity
+// after a terminal refresh error so reauthorization can reuse its client ID.
+func (d *DB) ClearChatGPTPlanTokens(ctx context.Context, id, revision int64) (bool, error) {
+	proxyPoolKeyMu.RLock()
+	defer proxyPoolKeyMu.RUnlock()
+	res, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_credentials SET access_token='',refresh_token='',id_token='',scopes='',expires_at=now(),revision=revision+1,updated_at=now() WHERE id=$1 AND revision=$2`, id, revision)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}

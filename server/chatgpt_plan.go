@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -31,7 +32,8 @@ func (s *Server) registerChatGPTPlanRoutes(m *apiMux) {
 	s.handle(m, "GET /api/chatgpt-plan/accounts", perm.Authenticated, s.chatgptPlanAccounts)
 	s.handle(m, "POST /api/chatgpt-plan/start", perm.Authenticated, s.chatgptPlanStart)
 	s.handle(m, "POST /api/chatgpt-plan/accounts/{id}/refresh", perm.Authenticated, s.chatgptPlanRefresh)
-	s.handle(m, "POST /api/chatgpt-plan/accounts/{id}/probe", perm.Authenticated, s.chatgptPlanProbe)
+	s.handle(m, "GET /api/chatgpt-plan/accounts/{id}/models", perm.Authenticated, s.chatgptPlanModels)
+	s.handle(m, "POST /api/chatgpt-plan/accounts/{id}/infer", perm.Authenticated, s.chatgptPlanInfer)
 	s.handle(m, "DELETE /api/chatgpt-plan/accounts/{id}", perm.Authenticated, s.chatgptPlanDisconnect)
 }
 func (s *Server) planDB(w http.ResponseWriter) *db.DB {
@@ -46,22 +48,27 @@ func (s *Server) chatgptPlanAccounts(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	accounts, err := pg.ListChatGPTPlanCredentials(r.Context())
+	accounts, err := pg.ListChatGPTPlanAccounts(r.Context())
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	type account struct {
-		ID          int64     `json:"id"`
-		ClientID    string    `json:"client_id"`
-		Email       string    `json:"email"`
-		PlanEnabled bool      `json:"plan_enabled"`
-		ExpiresAt   time.Time `json:"expires_at"`
+		ID               int64     `json:"id"`
+		ClientID         string    `json:"client_id"`
+		Email            string    `json:"email"`
+		Connected        bool      `json:"connected"`
+		IdentityVerified bool      `json:"identity_verified"`
+		PlanEnabled      bool      `json:"plan_enabled"`
+		ExpiresAt        time.Time `json:"expires_at"`
 	}
 	out := make([]account, 0, len(accounts))
 	for _, c := range accounts {
-		out = append(out, account{c.ID, c.ClientID, c.Email, chatgptplan.HasScope(c.Scopes, chatgptplan.PlanScope), c.ExpiresAt})
+		verified := c.Issuer == s.planOAuth().Endpoints.Issuer && c.Subject != "" && c.ClientID != "" && c.TokenType == "Bearer"
+		enabled := verified && c.Connected && chatgptplan.HasScope(c.Scopes, chatgptplan.PlanScope) && chatgptplan.HasScope(c.Scopes, "resource.invoke")
+		out = append(out, account{c.ID, c.ClientID, c.Email, c.Connected, verified, enabled, c.ExpiresAt})
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"accounts": out})
 }
 func planCallbackPort() (string, error) {
@@ -235,14 +242,28 @@ func (s *Server) refreshPlanCredential(ctx context.Context, pg *db.DB, c *db.Cha
 			return err
 		}
 		if latest == nil {
-			return errors.New("account disconnected")
+			return &chatgptplan.APIError{Kind: chatgptplan.KindAuthentication}
 		}
 		*c = *latest
+		if err := s.requirePlanCredential(c); err != nil {
+			return err
+		}
 		if !force && time.Until(c.ExpiresAt) > 2*time.Minute {
 			return nil
 		}
 		tokens, err := s.planOAuth().Refresh(ctx, c.ClientID, c.RefreshToken)
 		if err != nil {
+			var oauthErr *chatgptplan.OAuthError
+			if errors.As(err, &oauthErr) && oauthErr.TerminalRefresh() {
+				cleared, clearErr := pg.ClearChatGPTPlanTokens(ctx, c.ID, c.Revision)
+				if clearErr != nil {
+					return clearErr
+				}
+				if !cleared {
+					return errors.New("credential changed concurrently")
+				}
+				return &chatgptplan.APIError{Kind: chatgptplan.KindAuthentication, Status: oauthErr.Status, Code: oauthErr.Code}
+			}
 			return err
 		}
 		if tokens.IDToken != "" {
@@ -251,7 +272,7 @@ func (s *Server) refreshPlanCredential(ctx context.Context, pg *db.DB, c *db.Cha
 				return err
 			}
 			if identity.Subject != c.Subject || identity.Issuer != c.Issuer {
-				return errors.New("refreshed identity changed")
+				return &chatgptplan.APIError{Kind: chatgptplan.KindAuthentication}
 			}
 			c.IDToken = tokens.IDToken
 		}
@@ -264,12 +285,114 @@ func (s *Server) refreshPlanCredential(ctx context.Context, pg *db.DB, c *db.Cha
 			return err
 		}
 		if !ok {
-			return errors.New("credential changed concurrently; reload and retry")
+			return errors.New("credential changed concurrently")
 		}
 		return nil
 	})
 }
-
+func (s *Server) requirePlanCredential(c *db.ChatGPTPlanCredential) error {
+	if c.Issuer != s.planOAuth().Endpoints.Issuer || c.Subject == "" || c.ClientID == "" || c.TokenType != "Bearer" || c.AccessToken == "" || c.RefreshToken == "" {
+		return &chatgptplan.APIError{Kind: chatgptplan.KindAuthentication}
+	}
+	if !chatgptplan.HasScope(c.Scopes, chatgptplan.PlanScope) || !chatgptplan.HasScope(c.Scopes, "resource.invoke") {
+		return &chatgptplan.APIError{Kind: chatgptplan.KindPermission}
+	}
+	return nil
+}
+func writePlanError(w http.ResponseWriter, err error) {
+	var apiErr *chatgptplan.APIError
+	if errors.As(err, &apiErr) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, apiErr.LocalStatus(), map[string]any{"error": apiErr.Error(), "kind": apiErr.Kind, "upstream_status": apiErr.Status, "code": apiErr.Code, "param": apiErr.Param, "request_id": apiErr.RequestID, "body_shape": apiErr.BodyShape})
+		return
+	}
+	writeErr(w, 502, "ChatGPT plan request failed; retry or reconnect if the problem persists")
+}
+func (s *Server) planModels(ctx context.Context, pg *db.DB, c *db.ChatGPTPlanCredential) ([]chatgptplan.Model, error) {
+	if err := s.refreshPlanCredential(ctx, pg, c, false); err != nil {
+		return nil, err
+	}
+	models, err := s.planOAuth().ListModels(ctx, c.AccessToken)
+	var apiErr *chatgptplan.APIError
+	if errors.As(err, &apiErr) && apiErr.Kind == chatgptplan.KindAuthentication {
+		if err := s.refreshPlanCredential(ctx, pg, c, true); err != nil {
+			return nil, err
+		}
+		return s.planOAuth().ListModels(ctx, c.AccessToken)
+	}
+	return models, err
+}
+func (s *Server) chatgptPlanModels(w http.ResponseWriter, r *http.Request) {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	pg, c := s.planCredential(w, r)
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	models, err := s.planModels(ctx, pg, c)
+	if err != nil {
+		writePlanError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"models": models})
+}
+func (s *Server) chatgptPlanInfer(w http.ResponseWriter, r *http.Request) {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	pg, c := s.planCredential(w, r)
+	if c == nil {
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeErr(w, 400, "invalid request")
+		return
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		writeErr(w, 400, "invalid request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	models, err := s.planModels(ctx, pg, c)
+	if err != nil {
+		writePlanError(w, err)
+		return
+	}
+	selected := false
+	for _, model := range models {
+		if model.Slug == body.Model {
+			selected = true
+			break
+		}
+	}
+	if !selected {
+		writeErr(w, 400, "Select a model from this account's current catalog")
+		return
+	}
+	result, err := s.planOAuth().InferStandalone(ctx, c.AccessToken, body.Model)
+	var apiErr *chatgptplan.APIError
+	if errors.As(err, &apiErr) && apiErr.Kind == chatgptplan.KindAuthentication && apiErr.Status == 401 {
+		if refreshErr := s.refreshPlanCredential(ctx, pg, c, true); refreshErr != nil {
+			writePlanError(w, refreshErr)
+			return
+		}
+		result, err = s.planOAuth().InferStandalone(ctx, c.AccessToken, body.Model)
+	}
+	if err != nil {
+		writePlanError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, result)
+}
 func (s *Server) chatgptPlanRefresh(w http.ResponseWriter, r *http.Request) {
 	s.planMu.Lock()
 	defer s.planMu.Unlock()
@@ -280,34 +403,10 @@ func (s *Server) chatgptPlanRefresh(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	if err := s.refreshPlanCredential(ctx, pg, c, true); err != nil {
-		writeErr(w, 502, "Could not refresh ChatGPT plan session; reconnect may be required")
+		writePlanError(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"expires_at": c.ExpiresAt, "plan_enabled": chatgptplan.HasScope(c.Scopes, chatgptplan.PlanScope)})
-}
-func (s *Server) chatgptPlanProbe(w http.ResponseWriter, r *http.Request) {
-	s.planMu.Lock()
-	defer s.planMu.Unlock()
-	pg, c := s.planCredential(w, r)
-	if c == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	err := s.refreshPlanCredential(ctx, pg, c, false)
-	if err != nil {
-		writeErr(w, 502, "Could not refresh ChatGPT plan session; reconnect may be required")
-		return
-	}
-	if !chatgptplan.HasScope(c.Scopes, chatgptplan.PlanScope) {
-		writeErr(w, 403, "ChatGPT plan permission is not granted")
-		return
-	}
-	if err := s.planOAuth().Probe(ctx, c.AccessToken); err != nil {
-		writeErr(w, 502, "Standalone ChatGPT plan probe failed: "+err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
 }
 func (s *Server) chatgptPlanDisconnect(w http.ResponseWriter, r *http.Request) {
 	s.planMu.Lock()
@@ -333,15 +432,17 @@ func (s *Server) chatgptPlanDisconnect(w http.ResponseWriter, r *http.Request) {
 		if latest == nil {
 			return nil
 		}
-		for attempt := 0; attempt < 3; attempt++ {
-			if err := s.planOAuth().Revoke(ctx, latest.ClientID, latest.RefreshToken); err == nil {
-				confirmed = true
-				break
-			}
-			if attempt < 2 {
-				select {
-				case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
-				case <-ctx.Done():
+		if latest.RefreshToken != "" {
+			for attempt := 0; attempt < 3; attempt++ {
+				if err := s.planOAuth().Revoke(ctx, latest.ClientID, latest.RefreshToken); err == nil {
+					confirmed = true
+					break
+				}
+				if attempt < 2 {
+					select {
+					case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+					case <-ctx.Done():
+					}
 				}
 			}
 		}
