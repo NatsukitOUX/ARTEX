@@ -40,6 +40,7 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	var mu sync.Mutex
 	nonce := ""
 	responseMode := "success"
+	modelVisible := true
 	refreshes, revokes, inferences := 0, 0, 0
 	clientID := fmt.Sprintf("oaiapp_artex_test_%d", time.Now().UnixNano())
 	var fake *httptest.Server
@@ -79,11 +80,30 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 				w.WriteHeader(401)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"models": []any{map[string]any{"slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol", "visibility": "list"}}})
+			visibility := "hidden"
+			if modelVisible {
+				visibility = "list"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"models": []any{map[string]any{"slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol", "visibility": visibility}}})
 		case "/responses":
 			inferences++
 			if r.Header.Get("Authorization") != "Bearer access-2" {
 				t.Error("wrong probe token")
+			}
+			var requestBody map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+				t.Error(err)
+			}
+			input, ok := requestBody["input"].([]any)
+			if len(requestBody) != 4 || requestBody["store"] != false || requestBody["stream"] != true ||
+				requestBody["model"] != "gpt-6.2-sol" || !ok || len(input) != 1 ||
+				input[0].(map[string]any)["content"] != chatgptplan.StandalonePrompt {
+				t.Error("profile request differs from the supported fixed Responses shape")
+			}
+			if responseMode == "authentication" {
+				w.WriteHeader(401)
+				fmt.Fprint(w, `{"error":{"code":"invalid_token"}}`)
+				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("X-Request-Id", "req_mock")
@@ -111,6 +131,10 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 			id = strings.Split(id, "/")[0]
 			r.SetPathValue("id", id)
 		}
+		if i := strings.Index(path, "/api/chatgpt-plan/profiles/"); i >= 0 {
+			id := strings.TrimPrefix(path[i:], "/api/chatgpt-plan/profiles/")
+			r.SetPathValue("id", strings.Split(id, "/")[0])
+		}
 		return r
 	}
 	call := func(h http.HandlerFunc, r *http.Request) *httptest.ResponseRecorder {
@@ -122,6 +146,11 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 		s.Handler().ServeHTTP(rec, req("GET", "/api/chatgpt-plan/accounts", ""))
 		if rec.Code != 401 {
 			t.Fatalf("account route needs ARTEX auth: %d", rec.Code)
+		}
+		profileAuth := httptest.NewRecorder()
+		s.Handler().ServeHTTP(profileAuth, req("GET", "/api/chatgpt-plan/profiles", ""))
+		if profileAuth.Code != 401 {
+			t.Fatalf("profile route needs ARTEX auth: %d", profileAuth.Code)
 		}
 	}
 	var before int
@@ -176,25 +205,87 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	if models.Code != 200 || !bytes.Contains(models.Body.Bytes(), []byte("gpt-6.2-sol")) {
 		t.Fatalf("catalog: %d %s", models.Code, models.Body.String())
 	}
-	invalid := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"not-in-catalog"}`))
+	noConsent := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	if noConsent.Code != 403 {
+		t.Fatalf("standalone inference without consent: %d", noConsent.Code)
+	}
+	invalid := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"not-in-catalog","consent":true}`))
 	if invalid.Code != 400 {
 		t.Fatalf("unknown model accepted: %d", invalid.Code)
 	}
-	inference := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	inference := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol","consent":true}`))
 	if inference.Code != 200 || !bytes.Contains(inference.Body.Bytes(), []byte(`"exact_match":true`)) {
 		t.Fatalf("inference: %d %s", inference.Code, inference.Body.String())
+	}
+	profileBody := fmt.Sprintf(`{"name":"synthetic local profile","credential_type":"chatgpt_plan_oauth","account_id":%d,"model":"gpt-6.2-sol"}`, c.ID)
+	profileSaved := call(s.chatgptPlanSaveProfile, req("POST", "/api/chatgpt-plan/profiles", profileBody))
+	if profileSaved.Code != 200 {
+		t.Fatalf("profile save: %d %s", profileSaved.Code, profileSaved.Body.String())
+	}
+	var savedProfile db.ChatGPTPlanModelProfile
+	if err := json.Unmarshal(profileSaved.Body.Bytes(), &savedProfile); err != nil || savedProfile.ID <= 0 {
+		t.Fatalf("profile response: %+v %v", savedProfile, err)
+	}
+	profilePath := fmt.Sprintf("/api/chatgpt-plan/profiles/%d", savedProfile.ID)
+	updatedBody := fmt.Sprintf(`{"id":%d,"name":"updated synthetic profile","credential_type":"chatgpt_plan_oauth","account_id":%d,"model":"gpt-6.2-sol"}`, savedProfile.ID, c.ID)
+	updated := call(s.chatgptPlanSaveProfile, req("POST", "/api/chatgpt-plan/profiles", updatedBody))
+	if updated.Code != 200 || !bytes.Contains(updated.Body.Bytes(), []byte("updated synthetic profile")) {
+		t.Fatalf("profile update: %d %s", updated.Code, updated.Body.String())
+	}
+	secondBody := fmt.Sprintf(`{"name":"disposable synthetic profile","credential_type":"chatgpt_plan_oauth","account_id":%d,"model":"gpt-6.2-sol"}`, c.ID)
+	second := call(s.chatgptPlanSaveProfile, req("POST", "/api/chatgpt-plan/profiles", secondBody))
+	var disposable db.ChatGPTPlanModelProfile
+	if second.Code != 200 || json.Unmarshal(second.Body.Bytes(), &disposable) != nil {
+		t.Fatalf("second profile: %d %s", second.Code, second.Body.String())
+	}
+	deletePath := fmt.Sprintf("/api/chatgpt-plan/profiles/%d", disposable.ID)
+	deleted := call(s.chatgptPlanDeleteProfile, req("DELETE", deletePath, ""))
+	if deleted.Code != 200 {
+		t.Fatalf("profile delete: %d %s", deleted.Code, deleted.Body.String())
+	}
+	listed := call(s.chatgptPlanProfiles, req("GET", "/api/chatgpt-plan/profiles", ""))
+	if listed.Code != 200 || !bytes.Contains(listed.Body.Bytes(), []byte(`"connection_status":"connected"`)) ||
+		!bytes.Contains(listed.Body.Bytes(), []byte(`"credential_type":"chatgpt_plan_oauth"`)) ||
+		bytes.Contains(listed.Body.Bytes(), []byte("access-2")) {
+		t.Fatalf("profile list: %d %s", listed.Code, listed.Body.String())
+	}
+	profileNoConsent := call(s.chatgptPlanTestProfile, req("POST", profilePath+"/test", `{"consent":false}`))
+	if profileNoConsent.Code != 403 {
+		t.Fatalf("profile test without consent: %d", profileNoConsent.Code)
+	}
+	if _, err := m.pg.Exec(`UPDATE chatgpt_plan_credentials SET expires_at=now()-interval '1 minute' WHERE id=$1`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	profileTest := call(s.chatgptPlanTestProfile, req("POST", profilePath+"/test", `{"consent":true}`))
+	if profileTest.Code != 200 || !bytes.Contains(profileTest.Body.Bytes(), []byte(`"exact_match":true`)) {
+		t.Fatalf("profile test: %d %s", profileTest.Code, profileTest.Body.String())
+	}
+	mu.Lock()
+	modelVisible = false
+	mu.Unlock()
+	staleModel := call(s.chatgptPlanTestProfile, req("POST", profilePath+"/test", `{"consent":true}`))
+	if staleModel.Code != 409 {
+		t.Fatalf("removed model accepted: %d %s", staleModel.Code, staleModel.Body.String())
+	}
+	mu.Lock()
+	modelVisible = true
+	responseMode = "authentication"
+	mu.Unlock()
+	authFailure := call(s.chatgptPlanTestProfile, req("POST", profilePath+"/test", `{"consent":true}`))
+	if authFailure.Code != 502 || !bytes.Contains(authFailure.Body.Bytes(), []byte(`"kind":"authentication"`)) {
+		t.Fatalf("profile authentication failure: %d %s", authFailure.Code, authFailure.Body.String())
 	}
 	mu.Lock()
 	responseMode = "quota"
 	mu.Unlock()
-	quota := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	quota := call(s.chatgptPlanTestProfile, req("POST", profilePath+"/test", `{"consent":true}`))
 	if quota.Code != 429 || !bytes.Contains(quota.Body.Bytes(), []byte(`"kind":"quota_exhausted"`)) {
 		t.Fatalf("quota: %d %s", quota.Code, quota.Body.String())
 	}
 	mu.Lock()
 	responseMode = "refusal"
 	mu.Unlock()
-	refusal := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol"}`))
+	refusal := call(s.chatgptPlanInfer, req("POST", path+"/infer", `{"model":"gpt-6.2-sol","consent":true}`))
 	if refusal.Code != 502 || !bytes.Contains(refusal.Body.Bytes(), []byte(`"kind":"refusal"`)) {
 		t.Fatalf("refusal: %d %s", refusal.Code, refusal.Body.String())
 	}
@@ -203,7 +294,7 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 		t.Fatalf("disconnect: %d %s", disconnected.Code, disconnected.Body.String())
 	}
 	mu.Lock()
-	if refreshes != 1 || revokes != 1 || inferences != 3 {
+	if refreshes != 3 || revokes != 1 || inferences != 6 {
 		t.Errorf("mock calls: refresh=%d revoke=%d inference=%d", refreshes, revokes, inferences)
 	}
 	mu.Unlock()
@@ -213,6 +304,9 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	}
 	if c, err := m.pg.ChatGPTPlanCredential(context.Background(), c.ID); err != nil || c != nil {
 		t.Fatalf("credential remained after disconnect: %+v %v", c, err)
+	}
+	if p, err := m.pg.ChatGPTPlanModelProfile(context.Background(), savedProfile.ID); err != nil || p != nil {
+		t.Fatalf("profile remained after account disconnect: %+v %v", p, err)
 	}
 }
 

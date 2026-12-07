@@ -1,6 +1,6 @@
 # ChatGPT plan connection
 
-ARTEX uses OpenAI's documented [Sign in with ChatGPT flow for open-source clients](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). The connection card is in **System → LLM**. It connects an account, verifies the grant, lists that account's models, and sends one fixed harmless prompt to the public Responses API. It does not appear in LLM profiles, the failover pool, task or agent selectors, or autonomous testing agents. Existing API-key providers work as before; no separate OpenAI API key is required.
+ARTEX uses OpenAI's documented [Sign in with ChatGPT flow for open-source clients](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). The connection card is in **System → LLM**. It connects an account, verifies the grant, lists that account's models, and sends one fixed harmless prompt to the public Responses API. It also stores local-only OAuth model profiles, separate from API-key LLM profiles. OAuth profiles do not appear in the failover pool, task or agent selectors, or autonomous testing agents. Existing API-key providers work as before; no separate OpenAI API key is required.
 
 ## Local Docker or Podman setup
 
@@ -8,7 +8,13 @@ ARTEX uses OpenAI's documented [Sign in with ChatGPT flow for open-source client
 2. Open ARTEX from the same machine at `http://127.0.0.1:8787` and sign in to ARTEX.
 3. In **System → LLM**, choose **Add ChatGPT account**, then **Open ChatGPT authorization**. Approve both identity and ChatGPT plan usage in the system browser.
 4. Return to ARTEX and choose **Refresh accounts**. The card shows whether account identity and the `chatgpt.tokens.use.direct` and `resource.invoke` permissions were verified. An expired access token is refreshed when a catalog or inference request needs it.
-5. Choose **Refresh models** to fetch the selected account's authenticated [model catalog](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#1-list-available-models). Select a listed model and run **Test “Say exactly OK.”**. The result shows the visible response and whether it matched `OK` exactly. A catalog entry is a display choice, not a guarantee of inference entitlement; the completed request is the check for that model.
+5. Choose **Refresh models** to fetch the selected account's authenticated [model catalog](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#1-list-available-models). Select a listed model. To save that account/model choice, enter a local profile name and choose **Save local model profile**. The saved card displays its provider, account and connection status. Before each direct or saved-profile test, tick the one-test consent checkbox, then run the test. The result shows the visible response and whether it matched `OK` exactly. A catalog entry is a display choice, not a guarantee of inference entitlement; the completed request is the check for that model.
+
+## Local model profiles and consent
+
+A ChatGPT Plan model profile records only a name, an OAuth credential type, a connected account reference and a catalog model. Its credential remains in the dedicated encrypted OAuth record. Profiles live in a separate PostgreSQL table; they cannot be set active, assigned to tasks or agents, or used as failover candidates. Deleting a connected account also deletes its local profiles.
+
+Every inference call requires an explicit `consent:true` request from the authenticated operator; the UI checkbox starts unchecked and clears after each attempt. The server independently checks current account identity, granted scopes and the selected model's current catalog entry, then resolves and refreshes the OAuth credential. A quota or authentication failure ends that test; ARTEX does not try an API-key provider or another ChatGPT account. Reconnect the account if status says `reconnect required`.
 
 The callback URI is `http://127.0.0.1:8787/auth/callback`. To change the host-published port, set `ARTEX_CHATGPT_CALLBACK_PORT` in `.env` and recreate the ARTEX container. For example, port `9877` publishes `127.0.0.1:9877:8787`, and ARTEX sends `http://127.0.0.1:9877/auth/callback` in both authorization and token exchange. Keep the scheme, host, and `/auth/callback` path unchanged. `localhost` is not accepted. The callback must reach the machine running the browser; opening a remote ARTEX URL without a local tunnel cannot complete this loopback flow.
 
@@ -17,6 +23,8 @@ The authorization attempt lives in server memory for five minutes and is single 
 ## Inference and error handling
 
 ARTEX calls only the documented `GET https://api.openai.com/v1/models` and `POST https://api.openai.com/v1/responses` routes with the OAuth access token. The catalog retains models OpenAI marks `visibility: "list"` in their original order. Before each standalone request, ARTEX checks that the chosen model is still in that account's catalog. The request input is exactly `Say exactly OK.` as a user message, with `store:false`, `stream:true`, and no tools. ARTEX consumes text deltas and waits for `response.completed`; `response.failed`, `response.incomplete`, refusals, and interrupted streams are unsuccessful. No response is saved in an agent transcript.
+
+OpenAI's current [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) require HTTP `store:false`, `stream:true`, and an `input` array. The Phase 3 profile test sends exactly those supported fields plus `model`. It omits unsupported output caps, background/conversation state, metadata, sampling fields, and all hosted or local tools. It has no path to production security testing or autonomous execution.
 
 A live Responses stream returned HTTP 200 with no `Content-Type` header. ARTEX accepts that case only after validating that the first body event has SSE framing and a typed Responses event. Explicit JSON, HTML, and other media types remain rejected. Errors report only normalized media-type and body-format labels; response bodies and authorization headers are never logged as diagnostics.
 
@@ -28,4 +36,4 @@ The account's issued client ID, verified subject, granted scopes, and token expi
 
 ## Remaining work
 
-Agent or task integration remains disabled. It would require explicit user authorization for the relevant workflow, background-use policy review, model capability handling, usage UX, and safeguards for task orchestration. The mock-server suite tests the Phase 2 API paths, but a live eligible account and OpenAI availability are required for an end-to-end catalog and inference check. Successful OAuth authorization alone does not establish that a specific model can complete a request.
+Agent or task integration remains disabled. Any future proposal requires separate authorization, review of supported use and background policy, capability and usage handling, and safeguards for task orchestration. The local profile path uses the Phase 2 streaming adapter and has mock-server regression coverage; after deploying Phase 3, run a consented test against an eligible account to verify the new UI and current OpenAI availability.

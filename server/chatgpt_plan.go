@@ -34,6 +34,10 @@ func (s *Server) registerChatGPTPlanRoutes(m *apiMux) {
 	s.handle(m, "POST /api/chatgpt-plan/accounts/{id}/refresh", perm.Authenticated, s.chatgptPlanRefresh)
 	s.handle(m, "GET /api/chatgpt-plan/accounts/{id}/models", perm.Authenticated, s.chatgptPlanModels)
 	s.handle(m, "POST /api/chatgpt-plan/accounts/{id}/infer", perm.Authenticated, s.chatgptPlanInfer)
+	s.handle(m, "GET /api/chatgpt-plan/profiles", perm.Authenticated, s.chatgptPlanProfiles)
+	s.handle(m, "POST /api/chatgpt-plan/profiles", perm.Authenticated, s.chatgptPlanSaveProfile)
+	s.handle(m, "DELETE /api/chatgpt-plan/profiles/{id}", perm.Authenticated, s.chatgptPlanDeleteProfile)
+	s.handle(m, "POST /api/chatgpt-plan/profiles/{id}/test", perm.Authenticated, s.chatgptPlanTestProfile)
 	s.handle(m, "DELETE /api/chatgpt-plan/accounts/{id}", perm.Authenticated, s.chatgptPlanDisconnect)
 }
 func (s *Server) planDB(w http.ResponseWriter) *db.DB {
@@ -347,7 +351,8 @@ func (s *Server) chatgptPlanInfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Model string `json:"model"`
+		Model   string `json:"model"`
+		Consent bool   `json:"consent"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 	dec.DisallowUnknownFields()
@@ -359,32 +364,16 @@ func (s *Server) chatgptPlanInfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid request")
 		return
 	}
+	if !body.Consent {
+		writeErr(w, 403, "Confirm ChatGPT plan usage for this local test")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	models, err := s.planModels(ctx, pg, c)
-	if err != nil {
-		writePlanError(w, err)
-		return
-	}
-	selected := false
-	for _, model := range models {
-		if model.Slug == body.Model {
-			selected = true
-			break
-		}
-	}
-	if !selected {
+	result, err := s.planInfer(ctx, pg, c, body.Model)
+	if errors.Is(err, errPlanModelUnavailable) {
 		writeErr(w, 400, "Select a model from this account's current catalog")
 		return
-	}
-	result, err := s.planOAuth().InferStandalone(ctx, c.AccessToken, body.Model)
-	var apiErr *chatgptplan.APIError
-	if errors.As(err, &apiErr) && apiErr.Kind == chatgptplan.KindAuthentication && apiErr.Status == 401 {
-		if refreshErr := s.refreshPlanCredential(ctx, pg, c, true); refreshErr != nil {
-			writePlanError(w, refreshErr)
-			return
-		}
-		result, err = s.planOAuth().InferStandalone(ctx, c.AccessToken, body.Model)
 	}
 	if err != nil {
 		writePlanError(w, err)
@@ -392,6 +381,24 @@ func (s *Server) chatgptPlanInfer(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, result)
+}
+func (s *Server) planInfer(ctx context.Context, pg *db.DB, c *db.ChatGPTPlanCredential, modelName string) (chatgptplan.InferenceResult, error) {
+	models, err := s.planModels(ctx, pg, c)
+	if err != nil {
+		return chatgptplan.InferenceResult{}, err
+	}
+	if !planModelListed(models, modelName) {
+		return chatgptplan.InferenceResult{}, errPlanModelUnavailable
+	}
+	result, err := s.planOAuth().InferStandalone(ctx, c.AccessToken, modelName)
+	var apiErr *chatgptplan.APIError
+	if errors.As(err, &apiErr) && apiErr.Kind == chatgptplan.KindAuthentication && apiErr.Status == 401 {
+		if refreshErr := s.refreshPlanCredential(ctx, pg, c, true); refreshErr != nil {
+			return chatgptplan.InferenceResult{}, refreshErr
+		}
+		result, err = s.planOAuth().InferStandalone(ctx, c.AccessToken, modelName)
+	}
+	return result, err
 }
 func (s *Server) chatgptPlanRefresh(w http.ResponseWriter, r *http.Request) {
 	s.planMu.Lock()

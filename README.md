@@ -638,7 +638,7 @@ runtime supports it.
 `ARTEX_LLM_PROVIDER` (`anthropic | openai | openai-responses | ollama | bedrock-gateway`), `ARTEX_LLM_MODEL`,
 `ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`. The model list and the connection test only reach public addresses; to test a local server, add its exact `host:port` to `ARTEX_LLM_PRIVATE_ENDPOINTS` (comma-separated, for example `host.docker.internal:11434`).
 
-**ChatGPT plan:** System → LLM has a separate ChatGPT plan connection card. It supports official Sign in with ChatGPT OAuth, an authenticated account model catalog, and a fixed standalone Responses test. It requires no separate OpenAI API key and does not enter the agent provider pool or replace API-key profiles. See [setup, security, and limits](docs/chatgpt-plan.md).
+**ChatGPT plan:** System → LLM has a separate ChatGPT plan connection card. It supports official Sign in with ChatGPT OAuth, an authenticated account model catalog, and local-only OAuth model profiles. Each fixed standalone Responses test requires explicit consent. No separate OpenAI API key is needed; these profiles cannot enter the agent provider pool or replace API-key profiles. See [setup, security, and limits](docs/chatgpt-plan.md).
 
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append
