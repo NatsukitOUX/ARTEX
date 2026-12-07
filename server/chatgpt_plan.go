@@ -303,7 +303,7 @@ func writePlanError(w http.ResponseWriter, err error) {
 	var apiErr *chatgptplan.APIError
 	if errors.As(err, &apiErr) {
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, apiErr.LocalStatus(), map[string]any{"error": apiErr.Error(), "kind": apiErr.Kind, "upstream_status": apiErr.Status, "code": apiErr.Code, "param": apiErr.Param, "request_id": apiErr.RequestID, "body_shape": apiErr.BodyShape})
+		writeJSON(w, apiErr.LocalStatus(), map[string]any{"error": apiErr.Error(), "kind": apiErr.Kind, "upstream_status": apiErr.Status, "code": apiErr.Code, "param": apiErr.Param, "request_id": apiErr.RequestID, "body_shape": apiErr.BodyShape, "media_type": apiErr.MediaType, "body_format": apiErr.BodyFormat})
 		return
 	}
 	writeErr(w, 502, "ChatGPT plan request failed; retry or reconnect if the problem persists")

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"regexp"
 	"strings"
@@ -35,12 +36,14 @@ const (
 
 // APIError retains safe diagnostics without returning upstream body text or tokens.
 type APIError struct {
-	Kind      ErrorKind `json:"kind"`
-	Status    int       `json:"upstream_status,omitempty"`
-	Code      string    `json:"code,omitempty"`
-	Param     string    `json:"param,omitempty"`
-	RequestID string    `json:"request_id,omitempty"`
-	BodyShape string    `json:"body_shape,omitempty"`
+	Kind       ErrorKind `json:"kind"`
+	Status     int       `json:"upstream_status,omitempty"`
+	Code       string    `json:"code,omitempty"`
+	Param      string    `json:"param,omitempty"`
+	RequestID  string    `json:"request_id,omitempty"`
+	BodyShape  string    `json:"body_shape,omitempty"`
+	MediaType  string    `json:"media_type,omitempty"`
+	BodyFormat string    `json:"body_format,omitempty"`
 }
 
 func (e *APIError) Error() string {
@@ -247,11 +250,93 @@ func (c *Client) InferStandalone(ctx context.Context, accessToken, model string)
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return InferenceResult{}, problemFromBody(resp.StatusCode, raw, id)
 	}
-	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return InferenceResult{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type"}
+	mediaType := responseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType == "text/event-stream" {
+		return consumeResponseStream(io.LimitReader(resp.Body, 2<<20), model, id)
 	}
-	return consumeResponseStream(io.LimitReader(resp.Body, 2<<20), model, id)
+	if mediaType == "missing" {
+		// The live public Responses endpoint has returned a valid SSE body
+		// without Content-Type. Accept only a framed, typed first event.
+		prefix, remainder, ok := readFirstSSEEvent(resp.Body)
+		if ok {
+			return consumeResponseStream(io.LimitReader(io.MultiReader(bytes.NewReader(prefix), remainder), 2<<20), model, id)
+		}
+		return InferenceResult{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: mediaType, BodyFormat: bodyFormat(prefix)}
+	}
+	return InferenceResult{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: mediaType, BodyFormat: "unread"}
 }
+
+// responseMediaType reports only a fixed, safe label. MIME parameters and
+// arbitrary upstream header bytes never enter API diagnostics.
+func responseMediaType(raw string) string {
+	if raw == "" {
+		return "missing"
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "invalid"
+	}
+	switch mediaType {
+	case "text/event-stream", "application/json", "text/html", "application/problem+json":
+		return mediaType
+	default:
+		return "other"
+	}
+}
+
+func bodyFormat(prefix []byte) string {
+	trimmed := bytes.TrimSpace(prefix)
+	if len(trimmed) == 0 {
+		return "empty"
+	}
+	if bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:")) {
+		return "sse"
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return "json"
+	}
+	lower := bytes.ToLower(trimmed)
+	if bytes.HasPrefix(lower, []byte("<html")) || bytes.HasPrefix(lower, []byte("<!doctype html")) {
+		return "html"
+	}
+	return "other"
+}
+
+// readFirstSSEEvent bounds the missing-header sniff to two short lines. It
+// replays those bytes to the normal parser; no response body is logged.
+func readFirstSSEEvent(body io.Reader) ([]byte, io.Reader, bool) {
+	reader := bufio.NewReaderSize(body, 4096)
+	first, err := reader.ReadSlice('\n')
+	if err != nil {
+		return append([]byte(nil), first...), reader, false
+	}
+	prefix := append([]byte(nil), first...)
+	line := strings.TrimSpace(string(first))
+	if strings.HasPrefix(line, "event:") {
+		eventType := strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		if !responseEventType(eventType) {
+			return prefix, reader, false
+		}
+		second, err := reader.ReadSlice('\n')
+		prefix = append(prefix, second...)
+		if err != nil {
+			return prefix, reader, false
+		}
+		line = strings.TrimSpace(string(second))
+	}
+	if !strings.HasPrefix(line, "data:") {
+		return prefix, reader, false
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &event) != nil || !responseEventType(event.Type) {
+		return prefix, reader, false
+	}
+	return prefix, reader, true
+}
+
+func responseEventType(v string) bool { return v == "error" || strings.HasPrefix(v, "response.") }
 
 func consumeResponseStream(body io.Reader, model, id string) (InferenceResult, error) {
 	scanner := bufio.NewScanner(body)

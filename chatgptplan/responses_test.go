@@ -66,6 +66,62 @@ func TestStandaloneResponsesStreamAndRequestShape(t *testing.T) {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 }
+func TestStandaloneResponsesMissingContentTypeWithValidatedSSE(t *testing.T) {
+	for _, first := range []string{
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+	} {
+		t.Run(fmt.Sprint(len(first)), func(t *testing.T) {
+			c := responseClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "") // suppress httptest's automatic sniff
+				fmt.Fprint(w, first+"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+			})
+			result, err := c.InferStandalone(context.Background(), "token", "gpt-a")
+			if err != nil || result.Text != "OK" || !result.ExactMatch {
+				t.Fatalf("missing-header SSE result=%+v err=%v", result, err)
+			}
+		})
+	}
+}
+func TestResponseMediaTypeNormalizesMIMEParameters(t *testing.T) {
+	cases := map[string]string{
+		"text/event-stream; charset=utf-8": "text/event-stream",
+		"TEXT/EVENT-STREAM; CHARSET=UTF-8": "text/event-stream",
+		"application/json; charset=utf-8":  "application/json",
+		"":                                 "missing",
+		"text/event-stream; secret=Bearer-token; bad": "invalid",
+	}
+	for raw, want := range cases {
+		if got := responseMediaType(raw); got != want {
+			t.Errorf("responseMediaType(%q)=%q want %q", raw, got, want)
+		}
+	}
+}
+func TestStandaloneResponsesRejectsOtherContentTypesAndBodies(t *testing.T) {
+	cases := []struct {
+		name, contentType, body, mediaType, bodyFormat string
+	}{
+		{"missing JSON", "", `{"output":[{"type":"message"}]}`, "missing", "json"},
+		{"missing HTML", "", "<!doctype html><html></html>", "missing", "html"},
+		{"missing invalid event", "", "data: {\"type\":\"unrelated\"}\n\n", "missing", "sse"},
+		{"explicit JSON carrying SSE", "application/json; charset=utf-8", "data: {\"type\":\"response.completed\"}\n\n", "application/json", "unread"},
+		{"explicit HTML", "text/html", "<html></html>", "text/html", "unread"},
+		{"untrusted MIME", "text/event-stream; secret=Bearer-token; bad", "data: {\"type\":\"response.completed\"}\n\n", "invalid", "unread"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := responseClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				fmt.Fprint(w, tc.body)
+			})
+			_, err := c.InferStandalone(context.Background(), "token", "gpt-a")
+			e, ok := err.(*APIError)
+			if !ok || e.BodyShape != "unexpected_content_type" || e.MediaType != tc.mediaType || e.BodyFormat != tc.bodyFormat || strings.Contains(fmt.Sprint(e), "Bearer-token") {
+				t.Fatalf("unexpected format diagnostics: %+v", err)
+			}
+		})
+	}
+}
 func TestStandaloneResponsesTerminalErrors(t *testing.T) {
 	cases := []struct {
 		name, stream string
