@@ -51,6 +51,8 @@ type CompatibilityProvider struct {
 var _ llm.Provider = (*CompatibilityProvider)(nil)
 var fixtureToolName = regexp.MustCompile(`^fixture_[A-Za-z0-9_]{1,60}$`)
 
+const defaultCompatibilityOutputBudget = 32768
+
 func NewCompatibilityProvider(c CompatibilityConfig) (*CompatibilityProvider, error) {
 	u, err := url.Parse(c.ResponsesURL)
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "/v1/responses" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
@@ -106,7 +108,7 @@ type compatRequest struct {
 }
 
 func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte, map[string]bool, error) {
-	if req.DynamicBoundary != 0 || req.MaxTokens != 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
+	if req.DynamicBoundary != 0 || req.MaxTokens < 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
 		return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_request_option"}
 	}
 	body := compatRequest{Model: model, Instructions: strings.Join(req.System, "\n\n"), Input: []compatItem{}, Store: false, Stream: true}
@@ -242,7 +244,11 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 				yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, BodyShape: "unexpected_content_type", MediaType: media})
 				return
 			}
-			err = consumeCompatibilityStream(ctx, io.LimitReader(reader, 4<<20), allowed, yield)
+			localBudget := req.MaxTokens
+			if localBudget == 0 {
+				localBudget = defaultCompatibilityOutputBudget
+			}
+			err = consumeCompatibilityStream(ctx, io.LimitReader(reader, 4<<20), allowed, localBudget, yield)
 			resp.Body.Close()
 			if err != nil {
 				yield(llm.StreamEvent{}, err)
@@ -252,11 +258,22 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 	}
 }
 
-func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map[string]bool, yield func(llm.StreamEvent, error) bool) error {
+func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map[string]bool, maxOutputTokens int, yield func(llm.StreamEvent, error) bool) error {
 	scan := bufio.NewScanner(body)
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	var data strings.Builder
 	completed, refused, outputSeen := false, false, false
+	// Observed UTF-8 bytes are a deliberately conservative local ceiling for
+	// visible output. They stop a runaway stream before tools can execute; the
+	// terminal usage check also catches unobserved reasoning tokens.
+	outputBytes := 0
+	addOutput := func(s string) error {
+		outputBytes += len(s)
+		if maxOutputTokens > 0 && outputBytes > maxOutputTokens {
+			return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "local_output_budget_exceeded"}
+		}
+		return nil
+	}
 	type streamedCall struct {
 		id, name string
 		index    int
@@ -312,6 +329,9 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 		}
 		switch e.Type {
 		case "response.output_text.delta":
+			if err := addOutput(e.Delta); err != nil {
+				return err
+			}
 			if e.Delta != "" {
 				outputSeen = true
 			}
@@ -336,13 +356,21 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 				active = len(calls) - 1
 				outputSeen = true
 				if e.Item.Arguments != "" {
+					if err := addOutput(e.Item.Arguments); err != nil {
+						return err
+					}
 					calls[active].args.WriteString(e.Item.Arguments)
 					calls[active].parts = append(calls[active].parts, e.Item.Arguments)
 				}
+			} else if e.Item.Type != "message" {
+				return &APIError{Kind: KindUnsupported, BodyShape: "unsupported_output_item"}
 			}
 		case "response.function_call_arguments.delta":
 			if active < 0 || calls[active].done || e.OutputIndex != calls[active].index {
 				return &APIError{Kind: KindUpstream, BodyShape: "orphan_tool_arguments"}
+			}
+			if err := addOutput(e.Delta); err != nil {
+				return err
 			}
 			calls[active].args.WriteString(e.Delta)
 			calls[active].parts = append(calls[active].parts, e.Delta)
@@ -354,6 +382,9 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 					final = e.Item.Arguments
 				}
 				if final != "" && call.args.Len() == 0 {
+					if err := addOutput(final); err != nil {
+						return err
+					}
 					call.args.WriteString(final)
 					call.parts = append(call.parts, final)
 				} else if final != "" && final != call.args.String() {
@@ -386,7 +417,7 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 				}
 			}
 			for _, call := range calls {
-				if !json.Valid([]byte(call.args.String())) {
+				if !call.done || !json.Valid([]byte(call.args.String())) {
 					return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "incomplete_tool_arguments"}
 				}
 			}
@@ -399,15 +430,22 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 			if e.Response.Status != "" && e.Response.Status != "completed" {
 				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "stream"}
 			}
+			if e.Response.Usage == nil || e.Response.Usage.OutputTokens < 0 || e.Response.Usage.OutputTokens > maxOutputTokens {
+				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "local_output_budget_exceeded"}
+			}
 			// Norma dispatches a streamed tool when the next event arrives.
 			// Hold calls until the terminal success frame has been validated.
 			for _, call := range calls {
-				if err := ctx.Err(); err != nil { return err }
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: call.id, ToolName: call.name}, nil) {
 					return io.EOF
 				}
 				for _, part := range call.parts {
-					if err := ctx.Err(); err != nil { return err }
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: part}, nil) {
 						return io.EOF
 					}

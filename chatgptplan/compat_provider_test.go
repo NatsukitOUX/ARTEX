@@ -124,6 +124,7 @@ func TestCompatibilityStreamToolTextUsageAndCompletion(t *testing.T) {
 		sse(w,
 			`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_fixture","name":"fixture_echo","namespace":"artex_fixture","arguments":""}}`,
 			`{"type":"response.function_call_arguments.delta","delta":"{\"value\":\"OK\"}"}`,
+			`{"type":"response.function_call_arguments.done","arguments":"{\"value\":\"OK\"}"}`,
 			`{"type":"response.output_text.delta","delta":"OK"}`,
 			`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`,
 		)
@@ -172,7 +173,7 @@ func TestCompatibilityGrantAndUnsupportedOptionsFailBeforeNetwork(t *testing.T) 
 		t.Fatal("non-mock endpoint accepted")
 	}
 	for _, req := range []llm.CompletionRequest{
-		{DynamicBoundary: 1}, {MaxTokens: 10}, {Temperature: new(float64)}, {Stop: []string{"stop"}}, {Tools: []llm.ToolSchema{{Name: "Bash", InputSchema: map[string]any{"type": "object"}}}},
+		{DynamicBoundary: 1}, {MaxTokens: -1}, {Temperature: new(float64)}, {Stop: []string{"stop"}}, {Tools: []llm.ToolSchema{{Name: "Bash", InputSchema: map[string]any{"type": "object"}}}},
 	} {
 		_, err := collect(p, context.Background(), req)
 		var api *APIError
@@ -219,7 +220,7 @@ func TestCompatibilityPreStreamRefreshAndNoFallback(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer renewed" {
 			t.Error("renewed credential missing")
 		}
-		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed"}}`)
+		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":2}}}`)
 	}, token)
 	if _, err := collect(p, context.Background(), llm.CompletionRequest{}); err != nil {
 		t.Fatal(err)
@@ -353,7 +354,7 @@ func TestCompatibilitySequentialCallsAndResumedHistory(t *testing.T) {
 		if len(body.Input) != 5 || body.Input[1].CallID != "a" || body.Input[2].CallID != "b" || body.Input[3].CallID != "a" || body.Input[4].CallID != "b" {
 			t.Errorf("resumed history ordering: %+v", body.Input)
 		}
-		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed"}}`)
+		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":2}}}`)
 	}, nil)
 	tools := []llm.ToolSchema{{Name: "fixture_echo", InputSchema: map[string]any{"type": "object"}}}
 	first, _, usage, err := p.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("synthetic")}, Tools: tools})
@@ -369,27 +370,121 @@ func TestCompatibilitySequentialCallsAndResumedHistory(t *testing.T) {
 	}
 }
 
-func TestCompatibilityPinnedNormaDefaultCapFailsClosed(t *testing.T) {
+func TestCompatibilityPinnedNormaDefaultCapUsesLocalBudget(t *testing.T) {
 	var requests, calls atomic.Int32
-	p, _ := fixtureProvider(t, func(http.ResponseWriter, *http.Request) { requests.Add(1) }, nil)
+	p, _ := fixtureProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		if _, present := payload["max_output_tokens"]; present {
+			t.Error("unsupported API cap was sent")
+		}
+		if requests.Add(1) == 1 {
+			sse(w,
+				`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"fixture_call","name":"fixture_echo"}}`,
+				`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
+				`{"type":"response.function_call_arguments.done","arguments":"{}"}`,
+				`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}`)
+			return
+		}
+		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":2}}}`)
+	}, nil)
 	fixture := actool.Build(actool.Spec{Name: "fixture_echo", Schema: map[string]any{"type": "object"}, Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
 		calls.Add(1)
 		return actool.Text("synthetic"), nil
 	}})
-	sess := agentcore.NewSession(agentcore.Options{Provider: p, Tools: []actool.CoreTool{fixture}, PermissionMode: permission.ModeDefault})
+	sess := agentcore.NewSession(agentcore.Options{Provider: p, Tools: []actool.CoreTool{fixture}, PermissionMode: permission.ModeBypass, DisableBackgroundTasks: true, MaxTurns: 3})
 	defer sess.Close()
 	var terminal error
+	var outputTokens int
 	for ev, err := range sess.Prompt(context.Background(), "synthetic") {
 		if err != nil {
 			terminal = err
 		}
 		if ev.Terminal != nil {
 			terminal = ev.Terminal.Err
+			outputTokens = ev.Terminal.Usage.OutputTokens
 		}
 	}
+	if terminal != nil || requests.Load() != 2 || calls.Load() != 1 || outputTokens != 5 {
+		t.Fatalf("Norma budget compatibility: error=%v requests=%d tools=%d output_tokens=%d", terminal, requests.Load(), calls.Load(), outputTokens)
+	}
+}
+
+func TestCompatibilityLocalBudgetAndIncompleteCallNeverReleaseTool(t *testing.T) {
+	cases := []struct {
+		name, bodyShape string
+		events          []string
+		cap             int
+	}{
+		{"stream bytes", "local_output_budget_exceeded", []string{
+			`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":"fixture_echo"}}`,
+			`{"type":"response.function_call_arguments.delta","delta":"{\"value\":1}"}`,
+			`{"type":"response.function_call_arguments.done","arguments":"{\"value\":1}"}`,
+			`{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":2}}}`,
+		}, 5},
+		{"reported usage", "local_output_budget_exceeded", []string{
+			`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":"fixture_echo"}}`,
+			`{"type":"response.function_call_arguments.done","arguments":"{}"}`,
+			`{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":9}}}`,
+		}, 5},
+		{"missing usage", "local_output_budget_exceeded", []string{
+			`{"type":"response.output_text.delta","delta":"OK"}`,
+			`{"type":"response.completed","response":{"status":"completed"}}`,
+		}, 5},
+		{"default budget missing usage", "local_output_budget_exceeded", []string{
+			`{"type":"response.output_text.delta","delta":"OK"}`,
+			`{"type":"response.completed","response":{"status":"completed"}}`,
+		}, 0},
+		{"missing call completion", "incomplete_tool_arguments", []string{
+			`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":"fixture_echo"}}`,
+			`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
+			`{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":2}}}`,
+		}, 5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := fixtureProvider(t, func(w http.ResponseWriter, _ *http.Request) { sse(w, tc.events...) }, nil)
+			events, err := collect(p, t.Context(), llm.CompletionRequest{MaxTokens: tc.cap, Tools: []llm.ToolSchema{{Name: "fixture_echo", InputSchema: map[string]any{"type": "object"}}}})
+			var api *APIError
+			if !errors.As(err, &api) || api.BodyShape != tc.bodyShape {
+				t.Fatalf("got %v, want %s", err, tc.bodyShape)
+			}
+			for _, ev := range events {
+				if ev.Type == llm.SEToolUseStart || ev.Type == llm.SEToolInputJSON {
+					t.Fatal("tool released on budget or incomplete stream")
+				}
+			}
+		})
+	}
+}
+
+func TestCompatibilityCompleteHonorsLocalBudget(t *testing.T) {
+	p, _ := fixtureProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		if _, present := payload["max_output_tokens"]; present {
+			t.Error("unsupported cap sent")
+		}
+		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}`)
+	}, nil)
+	msg, _, usage, err := p.Complete(t.Context(), llm.CompletionRequest{MaxTokens: 2})
+	if err != nil || msg.Text() != "OK" || usage.OutputTokens != 2 {
+		t.Fatalf("complete: %q %+v %v", msg.Text(), usage, err)
+	}
+}
+
+func TestCompatibilityRejectsHostedOutputItem(t *testing.T) {
+	p, _ := fixtureProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+		sse(w, `{"type":"response.output_item.added","item":{"type":"file_search_call"}}`, `{"type":"response.completed","response":{"status":"completed"}}`)
+	}, nil)
+	_, err := collect(p, t.Context(), llm.CompletionRequest{})
 	var api *APIError
-	if !errors.As(terminal, &api) || api.BodyShape != "unsupported_request_option" || requests.Load() != 0 || calls.Load() != 0 {
-		t.Fatalf("Norma cap did not fail closed: error=%v requests=%d tools=%d", terminal, requests.Load(), calls.Load())
+	if !errors.As(err, &api) || api.BodyShape != "unsupported_output_item" {
+		t.Fatalf("hosted output accepted: %v", err)
 	}
 }
 
@@ -439,7 +534,7 @@ func TestCompatibilityCompleteUsesSSE(t *testing.T) {
 		if json.NewDecoder(r.Body).Decode(&payload) != nil || payload["stream"] != true || payload["store"] != false {
 			t.Error("Complete or Stream sent a non-streaming request")
 		}
-		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed"}}`)
+		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":2}}}`)
 	}, nil)
 	events, err := collect(p, context.Background(), llm.CompletionRequest{})
 	if err != nil {
