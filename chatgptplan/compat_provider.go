@@ -1,0 +1,411 @@
+package chatgptplan
+
+// This package-level prototype implements Norma's provider contract against a
+// loopback mock only. It is not registered with ARTEX's task provider registry.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"iter"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/Autumn-27/norma/llm"
+)
+
+// PrototypeTokenSource models the server-side, account-bound credential
+// resolver. force requests one refresh after a pre-stream 401. Implementations
+// must never return an API key or a different account's token.
+type PrototypeTokenSource func(ctx context.Context, accountID int64, force bool) (string, error)
+
+type PrototypeGrant struct {
+	AccountID int64
+	OwnerID   int64
+	ActorID   int64
+	Consent   bool
+	Scopes    string
+	Model     string
+}
+
+type CompatibilityConfig struct {
+	ResponsesURL string // loopback mock /v1/responses only
+	HTTP         *http.Client
+	Grant        PrototypeGrant
+	Token        PrototypeTokenSource
+}
+
+type CompatibilityProvider struct {
+	endpoint string
+	http     http.Client
+	grant    PrototypeGrant
+	token    PrototypeTokenSource
+}
+
+var _ llm.Provider = (*CompatibilityProvider)(nil)
+var fixtureToolName = regexp.MustCompile(`^fixture_[A-Za-z0-9_]{1,60}$`)
+
+func NewCompatibilityProvider(c CompatibilityConfig) (*CompatibilityProvider, error) {
+	u, err := url.Parse(c.ResponsesURL)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "/v1/responses" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return nil, errors.New("compatibility provider requires a loopback mock Responses URL")
+	}
+	if host, _, err := net.SplitHostPort(u.Host); err != nil || host != "127.0.0.1" {
+		return nil, errors.New("compatibility provider requires a loopback mock Responses URL")
+	}
+	g := c.Grant
+	if g.AccountID <= 0 || g.OwnerID <= 0 || g.ActorID != g.OwnerID || !g.Consent || !HasScope(g.Scopes, PlanScope) || !HasScope(g.Scopes, "resource.invoke") || g.Model == "" || len(g.Model) > 128 || c.Token == nil {
+		return nil, errors.New("compatibility provider requires account ownership, plan permission and explicit consent")
+	}
+	client := http.Client{Transport: &http.Transport{Proxy: nil}}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &CompatibilityProvider{endpoint: c.ResponsesURL, http: client, grant: g, token: c.Token}, nil
+}
+
+type compatItem struct {
+	Type      string `json:"type,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Content   string `json:"content,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+	Output    string `json:"output,omitempty"`
+}
+
+type compatFunction struct {
+	Type        string         `json:"type"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+type compatNamespace struct {
+	Type        string           `json:"type"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	Tools       []compatFunction `json:"tools"`
+}
+
+type compatRequest struct {
+	Model        string            `json:"model"`
+	Instructions string            `json:"instructions,omitempty"`
+	Input        []compatItem      `json:"input"`
+	Tools        []compatNamespace `json:"tools,omitempty"`
+	Store        bool              `json:"store"`
+	Stream       bool              `json:"stream"`
+}
+
+func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte, map[string]bool, error) {
+	if req.MaxTokens != 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
+		return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_request_option"}
+	}
+	body := compatRequest{Model: model, Instructions: strings.Join(req.System, "\n\n"), Input: []compatItem{}, Store: false, Stream: true}
+	for _, m := range req.Messages {
+		if m.Role != llm.RoleUser && m.Role != llm.RoleAssistant {
+			return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_role"}
+		}
+		var text strings.Builder
+		flush := func() {
+			if text.Len() > 0 {
+				body.Input = append(body.Input, compatItem{Role: string(m.Role), Content: text.String()})
+				text.Reset()
+			}
+		}
+		for _, block := range m.Content {
+			switch block.Type {
+			case llm.BlockText:
+				text.WriteString(block.Text)
+			case llm.BlockToolUse:
+				flush()
+				if m.Role != llm.RoleAssistant || block.ID == "" || !fixtureToolName.MatchString(block.Name) || !json.Valid(block.Input) {
+					return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
+				}
+				body.Input = append(body.Input, compatItem{Type: "function_call", CallID: block.ID, Name: block.Name, Namespace: "artex_fixture", Arguments: string(block.Input)})
+			case llm.BlockToolResult:
+				flush()
+				if block.ToolUseID == "" {
+					return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
+				}
+				var result strings.Builder
+				for _, part := range block.Content {
+					if part.Type != llm.BlockText {
+						return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
+					}
+					result.WriteString(part.Text)
+				}
+				body.Input = append(body.Input, compatItem{Type: "function_call_output", CallID: block.ToolUseID, Output: result.String()})
+			default:
+				return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
+			}
+		}
+		flush()
+	}
+	allowed := make(map[string]bool, len(req.Tools))
+	if len(req.Tools) > 0 {
+		ns := compatNamespace{Type: "namespace", Name: "artex_fixture", Description: "Harmless synthetic fixture functions"}
+		for _, tool := range req.Tools {
+			if !fixtureToolName.MatchString(tool.Name) || allowed[tool.Name] || tool.InputSchema == nil {
+				return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_tool"}
+			}
+			allowed[tool.Name] = true
+			ns.Tools = append(ns.Tools, compatFunction{Type: "function", Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema})
+		}
+		body.Tools = []compatNamespace{ns}
+	}
+	encoded, err := json.Marshal(body)
+	return encoded, allowed, err
+}
+
+// Complete satisfies Norma's non-streaming interface while still using the
+// plan route's mandatory streaming HTTP transport. No JSON/non-stream request
+// is ever sent.
+func (p *CompatibilityProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	acc := llm.NewAccumulator()
+	for event, err := range p.Stream(ctx, req) {
+		if err != nil {
+			return llm.Message{}, "", acc.Usage, err
+		}
+		acc.Add(event)
+	}
+	return acc.Message(), acc.StopReason, acc.Usage, nil
+}
+
+func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		body, allowed, err := buildCompatibilityRequest(p.grant.Model, req)
+		if err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			token, err := p.token(ctx, p.grant.AccountID, attempt == 1)
+			if err != nil || token == "" {
+				if err == nil {
+					err = &APIError{Kind: KindAuthentication}
+				}
+				yield(llm.StreamEvent{}, err)
+				return
+			}
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+			if err != nil {
+				yield(llm.StreamEvent{}, err)
+				return
+			}
+			httpReq.Header.Set("Authorization", "Bearer "+token)
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Accept", "text/event-stream")
+			resp, err := p.http.Do(httpReq)
+			if err != nil {
+				yield(llm.StreamEvent{}, err)
+				return
+			}
+			if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+				resp.Body.Close()
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				yield(llm.StreamEvent{}, problemFromBody(resp.StatusCode, raw, requestID(resp.Header.Get("X-Request-Id"))))
+				return
+			}
+			reader := io.Reader(resp.Body)
+			media := responseMediaType(resp.Header.Get("Content-Type"))
+			if media == "missing" {
+				prefix, remainder, ok := readFirstSSEEvent(resp.Body)
+				if !ok {
+					resp.Body.Close()
+					yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, BodyShape: "unexpected_content_type", MediaType: media, BodyFormat: bodyFormat(prefix)})
+					return
+				}
+				reader = io.MultiReader(bytes.NewReader(prefix), remainder)
+			} else if media != "text/event-stream" {
+				resp.Body.Close()
+				yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, BodyShape: "unexpected_content_type", MediaType: media})
+				return
+			}
+			err = consumeCompatibilityStream(ctx, io.LimitReader(reader, 4<<20), allowed, yield)
+			resp.Body.Close()
+			if err != nil {
+				yield(llm.StreamEvent{}, err)
+			}
+			return
+		}
+	}
+}
+
+func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map[string]bool, yield func(llm.StreamEvent, error) bool) error {
+	scan := bufio.NewScanner(body)
+	scan.Buffer(make([]byte, 4096), 1<<20)
+	var data strings.Builder
+	completed, refused, outputSeen := false, false, false
+	toolCount := 0
+	var toolArgs strings.Builder
+	process := func() error {
+		if data.Len() == 0 {
+			return nil
+		}
+		defer data.Reset()
+		var e struct {
+			Type  string `json:"type"`
+			Delta string `json:"delta"`
+			Item  struct {
+				Type      string `json:"type"`
+				CallID    string `json:"call_id"`
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+				Arguments string `json:"arguments"`
+			} `json:"item"`
+			Response struct {
+				Status string `json:"status"`
+				Output []struct {
+					Content []struct {
+						Type string `json:"type"`
+					} `json:"content"`
+				} `json:"output"`
+				Error *struct {
+					Code  string `json:"code"`
+					Param string `json:"param"`
+				} `json:"error"`
+				Usage *struct {
+					InputTokens  int `json:"input_tokens"`
+					OutputTokens int `json:"output_tokens"`
+					InputDetails struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"input_tokens_details"`
+				} `json:"usage"`
+			} `json:"response"`
+			Error *struct {
+				Code  string `json:"code"`
+				Param string `json:"param"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(data.String()), &e) != nil {
+			return &APIError{Kind: KindUpstream, BodyShape: "invalid_stream_event"}
+		}
+		switch e.Type {
+		case "response.output_text.delta":
+			if e.Delta != "" {
+				outputSeen = true
+			}
+			if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: e.Delta}, nil) {
+				return io.EOF
+			}
+		case "response.output_item.added":
+			if e.Item.Type == "function_call" {
+				if toolCount != 0 {
+					return &APIError{Kind: KindUnsupported, BodyShape: "multiple_tool_calls"}
+				}
+				name := strings.TrimPrefix(e.Item.Name, "artex_fixture.")
+				if !allowed[name] || e.Item.CallID == "" || (e.Item.Namespace != "" && e.Item.Namespace != "artex_fixture") {
+					return &APIError{Kind: KindUnsupported, BodyShape: "unlisted_function_call"}
+				}
+				toolCount++
+				outputSeen = true
+				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: e.Item.CallID, ToolName: name}, nil) {
+					return io.EOF
+				}
+				if e.Item.Arguments != "" {
+					toolArgs.WriteString(e.Item.Arguments)
+					if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: e.Item.Arguments}, nil) {
+						return io.EOF
+					}
+				}
+			}
+		case "response.function_call_arguments.delta":
+			if toolCount == 0 {
+				return &APIError{Kind: KindUpstream, BodyShape: "orphan_tool_arguments"}
+			}
+			toolArgs.WriteString(e.Delta)
+			if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: e.Delta}, nil) {
+				return io.EOF
+			}
+		case "response.refusal.delta", "response.refusal.done":
+			refused = true
+		case "response.failed", "error":
+			code, param := "", ""
+			if e.Response.Error != nil {
+				code, param = e.Response.Error.Code, e.Response.Error.Param
+			}
+			if e.Error != nil {
+				code, param = e.Error.Code, e.Error.Param
+			}
+			return classify(200, code, param, "stream", "")
+		case "response.incomplete":
+			return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "stream"}
+		case "response.completed":
+			for _, item := range e.Response.Output {
+				for _, part := range item.Content {
+					if part.Type == "refusal" {
+						refused = true
+					}
+				}
+			}
+			if toolCount > 0 && !json.Valid([]byte(toolArgs.String())) {
+				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "incomplete_tool_arguments"}
+			}
+			if refused {
+				return &APIError{Kind: KindRefusal, Status: 200, BodyShape: "stream"}
+			}
+			if !outputSeen {
+				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "empty_output"}
+			}
+			if e.Response.Status != "" && e.Response.Status != "completed" {
+				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "stream"}
+			}
+			completed = true
+			u := llm.Usage{}
+			if e.Response.Usage != nil {
+				u.InputTokens, u.OutputTokens, u.CacheReadTokens = e.Response.Usage.InputTokens, e.Response.Usage.OutputTokens, e.Response.Usage.InputDetails.CachedTokens
+			}
+			if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn", Usage: u}, nil) {
+				return io.EOF
+			}
+			if !yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil) {
+				return io.EOF
+			}
+		}
+		return nil
+	}
+	for scan.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line := scan.Text()
+		if line == "" {
+			if err := process(); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+			if completed {
+				return nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	if err := scan.Err(); err != nil {
+		return err
+	}
+	if completed {
+		return nil
+	}
+	return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "interrupted_stream"}
+}
