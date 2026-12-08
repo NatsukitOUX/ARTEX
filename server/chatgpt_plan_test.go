@@ -121,8 +121,12 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	}))
 	defer fake.Close()
 	s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Authorize: fake.URL + "/authorize", Token: fake.URL + "/token", JWKS: fake.URL + "/jwks", Revoke: fake.URL + "/revoke", Models: fake.URL + "/models", Responses: fake.URL + "/responses", Issuer: fake.URL}, HTTP: &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	var authToken string
 	req := func(method, path, body string) *http.Request {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		if authToken != "" {
+			r.Header.Set("Authorization", "Bearer "+authToken)
+		}
 		if body != "" {
 			r.Header.Set("Content-Type", "application/json")
 		}
@@ -152,6 +156,11 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 		if profileAuth.Code != 401 {
 			t.Fatalf("profile route needs ARTEX auth: %d", profileAuth.Code)
 		}
+	}
+	s.applyPasswordVersion(1)
+	authToken, err = signJWTVersion(s.jwtKey, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var before int
 	if err := m.pg.QueryRow(`SELECT count(*) FROM llm_profiles`).Scan(&before); err != nil {
@@ -190,8 +199,12 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 		t.Fatalf("account status: %d %s", accounts.Code, accounts.Body.String())
 	}
 	var c db.ChatGPTPlanCredential
-	if err := m.pg.QueryRow(`SELECT id,access_token FROM chatgpt_plan_credentials WHERE client_id=$1`, clientID).Scan(&c.ID, &c.AccessToken); err != nil {
+	var owner string
+	if err := m.pg.QueryRow(`SELECT id,access_token,COALESCE(owner_subject,'') FROM chatgpt_plan_credentials WHERE client_id=$1`, clientID).Scan(&c.ID, &c.AccessToken, &owner); err != nil {
 		t.Fatal(err)
+	}
+	if owner != "ARTEX" {
+		t.Fatalf("OAuth account owner = %q", owner)
 	}
 	if !strings.HasPrefix(c.AccessToken, "enc:v1:") {
 		t.Fatal("access token not sealed")

@@ -1,0 +1,70 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/Autumn-27/artex/chatgptplan"
+	"github.com/Autumn-27/artex/db"
+	"github.com/google/uuid"
+)
+
+// authorizeGuardedLocalRun records the precise local-only scope after the
+// caller obtains explicit per-run consent from the authenticated ARTEX user.
+// It is intentionally not an HTTP endpoint or a task-selector option.
+func (s *Server) authorizeGuardedLocalRun(r *http.Request, runID uuid.UUID, profileID int64, consent bool) error {
+	actor := s.approver(r)
+	if actor == "" || s.m == nil || s.m.pg == nil {
+		return db.ErrChatGPTPlanRunUnauthorized
+	}
+	return s.m.pg.AuthorizeChatGPTPlanRun(r.Context(), runID, actor, s.pwdVersion.Load(), profileID, consent, db.ChatGPTPlanSyntheticScope, time.Now().Add(time.Hour))
+}
+
+// guardedLocalPlanProvider is an internal, mock-only seam. There is deliberately
+// no route or task-engine registration for it. A caller must first persist a
+// per-run consent with AuthorizeChatGPTPlanRun after authenticating the user.
+func (s *Server) guardedLocalPlanProvider(r *http.Request, runID uuid.UUID, mockResponsesURL string) (*chatgptplan.CompatibilityProvider, error) {
+	actor := s.approver(r)
+	if actor == "" || s.m == nil || s.m.pg == nil {
+		return nil, db.ErrChatGPTPlanRunUnauthorized
+	}
+	pg := s.m.pg
+	version := s.pwdVersion.Load()
+	a, err := pg.ResolveChatGPTPlanRun(r.Context(), runID, actor, version)
+	if err != nil {
+		return nil, err
+	}
+	sessionToken := extractToken(r)
+	resolveToken := func(ctx context.Context, accountID int64, force bool) (string, error) {
+		if !s.sessionOK(sessionToken) || s.pwdVersion.Load() != version {
+			return "", db.ErrChatGPTPlanRunUnauthorized
+		}
+		current, err := pg.ResolveChatGPTPlanRun(ctx, runID, actor, version)
+		if err != nil {
+			return "", err
+		}
+		if current.AccountID != accountID || current.ProfileID != a.ProfileID || current.Model != a.Model {
+			return "", db.ErrChatGPTPlanRunUnauthorized
+		}
+		credential, err := pg.ChatGPTPlanCredential(ctx, accountID)
+		if err != nil {
+			return "", err
+		}
+		if credential == nil || credential.OwnerSubject != actor {
+			return "", db.ErrChatGPTPlanRunUnauthorized
+		}
+		if err := s.refreshPlanCredential(ctx, pg, credential, force); err != nil {
+			return "", err
+		}
+		if _, err := pg.ResolveChatGPTPlanRun(ctx, runID, actor, version); err != nil {
+			return "", err
+		}
+		return credential.AccessToken, nil
+	}
+	return chatgptplan.NewCompatibilityProvider(chatgptplan.CompatibilityConfig{
+		ResponsesURL: mockResponsesURL,
+		Grant:        chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: "resource.invoke " + chatgptplan.PlanScope, Model: a.Model},
+		Token:        resolveToken,
+	})
+}

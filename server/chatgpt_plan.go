@@ -17,9 +17,12 @@ import (
 )
 
 type planPendingAttempt struct {
-	Attempt    chatgptplan.Attempt
-	ExistingID int64
-	Subject    string
+	Attempt        chatgptplan.Attempt
+	ExistingID     int64
+	Subject        string
+	Owner          string
+	SessionVersion int64
+	SessionExpires time.Time
 }
 
 func (s *Server) planOAuth() *chatgptplan.Client {
@@ -87,6 +90,16 @@ func planCallbackPort() (string, error) {
 	return strconv.Itoa(n), nil
 }
 func (s *Server) chatgptPlanStart(w http.ResponseWriter, r *http.Request) {
+	owner := s.approver(r)
+	if owner == "" {
+		writeErr(w, 401, "valid ARTEX session required")
+		return
+	}
+	claims, ok := parseSessionJWT(extractToken(r), s.jwtKey)
+	if !ok || claims.ExpiresAt == nil || claims.Pwd != s.pwdVersion.Load() {
+		writeErr(w, 401, "valid ARTEX session required")
+		return
+	}
 	pg := s.planDB(w)
 	if pg == nil {
 		return
@@ -107,6 +120,10 @@ func (s *Server) chatgptPlanStart(w http.ResponseWriter, r *http.Request) {
 		}
 		if old == nil {
 			writeErr(w, 404, "account not found")
+			return
+		}
+		if old.OwnerSubject != "" && old.OwnerSubject != owner {
+			writeErr(w, 403, "account belongs to another ARTEX user")
 			return
 		}
 		clientID, subject = old.ClientID, old.Subject
@@ -141,7 +158,7 @@ func (s *Server) chatgptPlanStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 429, "too many pending authorization attempts")
 		return
 	}
-	s.planPending[a.State] = planPendingAttempt{a, body.CredentialID, subject}
+	s.planPending[a.State] = planPendingAttempt{Attempt: a, ExistingID: body.CredentialID, Subject: subject, Owner: owner, SessionVersion: claims.Pwd, SessionExpires: claims.ExpiresAt.Time}
 	s.planMu.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"authorization_url": authURL, "expires_at": a.ExpiresAt})
@@ -170,6 +187,10 @@ func (s *Server) chatgptPlanCallback(w http.ResponseWriter, r *http.Request) {
 	defer s.planMu.Unlock()
 	if !found || time.Now().After(p.Attempt.ExpiresAt) {
 		http.Error(w, "Authorization attempt expired or invalid", 400)
+		return
+	}
+	if p.Owner == "" || !time.Now().Before(p.SessionExpires) || p.SessionVersion != s.pwdVersion.Load() || s.pwdState.Load() != pwdReady {
+		http.Error(w, "ARTEX session changed", 401)
 		return
 	}
 	if q.Get("error") != "" {
@@ -204,7 +225,7 @@ func (s *Server) chatgptPlanCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Account identity changed", 400)
 		return
 	}
-	c := &db.ChatGPTPlanCredential{ClientID: clientID, Issuer: identity.Issuer, Subject: identity.Subject, Email: identity.Email, Scopes: tokens.Scope, AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken, IDToken: tokens.IDToken, TokenType: tokens.TokenType, ExpiresAt: time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)}
+	c := &db.ChatGPTPlanCredential{OwnerSubject: p.Owner, ClientID: clientID, Issuer: identity.Issuer, Subject: identity.Subject, Email: identity.Email, Scopes: tokens.Scope, AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken, IDToken: tokens.IDToken, TokenType: tokens.TokenType, ExpiresAt: time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)}
 	if err := pg.SaveChatGPTPlanCredential(ctx, c); err != nil {
 		http.Error(w, "Could not save authorization", 503)
 		return

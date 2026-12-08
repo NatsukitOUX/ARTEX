@@ -26,12 +26,12 @@ import (
 type PrototypeTokenSource func(ctx context.Context, accountID int64, force bool) (string, error)
 
 type PrototypeGrant struct {
-	AccountID int64
-	OwnerID   int64
-	ActorID   int64
-	Consent   bool
-	Scopes    string
-	Model     string
+	AccountID    int64
+	OwnerSubject string
+	ActorSubject string
+	Consent      bool
+	Scopes       string
+	Model        string
 }
 
 type CompatibilityConfig struct {
@@ -60,7 +60,7 @@ func NewCompatibilityProvider(c CompatibilityConfig) (*CompatibilityProvider, er
 		return nil, errors.New("compatibility provider requires a loopback mock Responses URL")
 	}
 	g := c.Grant
-	if g.AccountID <= 0 || g.OwnerID <= 0 || g.ActorID != g.OwnerID || !g.Consent || !HasScope(g.Scopes, PlanScope) || !HasScope(g.Scopes, "resource.invoke") || g.Model == "" || len(g.Model) > 128 || c.Token == nil {
+	if g.AccountID <= 0 || g.OwnerSubject == "" || g.ActorSubject != g.OwnerSubject || !g.Consent || !HasScope(g.Scopes, PlanScope) || !HasScope(g.Scopes, "resource.invoke") || g.Model == "" || len(g.Model) > 128 || c.Token == nil {
 		return nil, errors.New("compatibility provider requires account ownership, plan permission and explicit consent")
 	}
 	client := http.Client{Transport: &http.Transport{Proxy: nil}}
@@ -106,10 +106,12 @@ type compatRequest struct {
 }
 
 func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte, map[string]bool, error) {
-	if req.MaxTokens != 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
+	if req.DynamicBoundary != 0 || req.MaxTokens != 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
 		return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_request_option"}
 	}
 	body := compatRequest{Model: model, Instructions: strings.Join(req.System, "\n\n"), Input: []compatItem{}, Store: false, Stream: true}
+	pendingResults := map[string]bool{}
+	seenCallIDs := map[string]bool{}
 	for _, m := range req.Messages {
 		if m.Role != llm.RoleUser && m.Role != llm.RoleAssistant {
 			return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_role"}
@@ -127,15 +129,18 @@ func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte,
 				text.WriteString(block.Text)
 			case llm.BlockToolUse:
 				flush()
-				if m.Role != llm.RoleAssistant || block.ID == "" || !fixtureToolName.MatchString(block.Name) || !json.Valid(block.Input) {
+				if m.Role != llm.RoleAssistant || block.ID == "" || seenCallIDs[block.ID] || !fixtureToolName.MatchString(block.Name) || !json.Valid(block.Input) {
 					return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
 				}
+				pendingResults[block.ID] = true
+				seenCallIDs[block.ID] = true
 				body.Input = append(body.Input, compatItem{Type: "function_call", CallID: block.ID, Name: block.Name, Namespace: "artex_fixture", Arguments: string(block.Input)})
 			case llm.BlockToolResult:
 				flush()
-				if block.ToolUseID == "" {
+				if m.Role != llm.RoleUser || !pendingResults[block.ToolUseID] {
 					return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
 				}
+				delete(pendingResults, block.ToolUseID)
 				var result strings.Builder
 				for _, part := range block.Content {
 					if part.Type != llm.BlockText {
@@ -149,6 +154,9 @@ func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte,
 			}
 		}
 		flush()
+	}
+	if len(pendingResults) != 0 {
+		return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unanswered_history_call"}
 	}
 	allowed := make(map[string]bool, len(req.Tools))
 	if len(req.Tools) > 0 {
@@ -249,17 +257,26 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	var data strings.Builder
 	completed, refused, outputSeen := false, false, false
-	toolCount := 0
-	var toolArgs strings.Builder
+	type streamedCall struct {
+		id, name string
+		index    int
+		args     strings.Builder
+		parts    []string
+		done     bool
+	}
+	var calls []*streamedCall
+	active := -1
 	process := func() error {
 		if data.Len() == 0 {
 			return nil
 		}
 		defer data.Reset()
 		var e struct {
-			Type  string `json:"type"`
-			Delta string `json:"delta"`
-			Item  struct {
+			Type        string `json:"type"`
+			Delta       string `json:"delta"`
+			Arguments   string `json:"arguments"`
+			OutputIndex int    `json:"output_index"`
+			Item        struct {
 				Type      string `json:"type"`
 				CallID    string `json:"call_id"`
 				Name      string `json:"name"`
@@ -303,32 +320,49 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 			}
 		case "response.output_item.added":
 			if e.Item.Type == "function_call" {
-				if toolCount != 0 {
-					return &APIError{Kind: KindUnsupported, BodyShape: "multiple_tool_calls"}
+				if active >= 0 && !calls[active].done {
+					return &APIError{Kind: KindUnsupported, BodyShape: "interleaved_tool_calls"}
 				}
 				name := strings.TrimPrefix(e.Item.Name, "artex_fixture.")
-				if !allowed[name] || e.Item.CallID == "" || (e.Item.Namespace != "" && e.Item.Namespace != "artex_fixture") {
+				if !allowed[name] || e.Item.CallID == "" || (e.Item.Namespace != "" && e.Item.Namespace != "artex_fixture") || e.OutputIndex < 0 {
 					return &APIError{Kind: KindUnsupported, BodyShape: "unlisted_function_call"}
 				}
-				toolCount++
-				outputSeen = true
-				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: e.Item.CallID, ToolName: name}, nil) {
-					return io.EOF
-				}
-				if e.Item.Arguments != "" {
-					toolArgs.WriteString(e.Item.Arguments)
-					if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: e.Item.Arguments}, nil) {
-						return io.EOF
+				for _, call := range calls {
+					if call.id == e.Item.CallID || call.index == e.OutputIndex {
+						return &APIError{Kind: KindUpstream, BodyShape: "duplicate_call_id"}
 					}
+				}
+				calls = append(calls, &streamedCall{id: e.Item.CallID, name: name, index: e.OutputIndex})
+				active = len(calls) - 1
+				outputSeen = true
+				if e.Item.Arguments != "" {
+					calls[active].args.WriteString(e.Item.Arguments)
+					calls[active].parts = append(calls[active].parts, e.Item.Arguments)
 				}
 			}
 		case "response.function_call_arguments.delta":
-			if toolCount == 0 {
+			if active < 0 || calls[active].done || e.OutputIndex != calls[active].index {
 				return &APIError{Kind: KindUpstream, BodyShape: "orphan_tool_arguments"}
 			}
-			toolArgs.WriteString(e.Delta)
-			if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: e.Delta}, nil) {
-				return io.EOF
+			calls[active].args.WriteString(e.Delta)
+			calls[active].parts = append(calls[active].parts, e.Delta)
+		case "response.function_call_arguments.done", "response.output_item.done":
+			if active >= 0 && e.OutputIndex == calls[active].index && (e.Type == "response.function_call_arguments.done" || e.Item.Type == "function_call") {
+				call := calls[active]
+				final := e.Arguments
+				if e.Type == "response.output_item.done" {
+					final = e.Item.Arguments
+				}
+				if final != "" && call.args.Len() == 0 {
+					call.args.WriteString(final)
+					call.parts = append(call.parts, final)
+				} else if final != "" && final != call.args.String() {
+					return &APIError{Kind: KindUpstream, BodyShape: "tool_arguments_mismatch"}
+				}
+				if !json.Valid([]byte(call.args.String())) {
+					return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "incomplete_tool_arguments"}
+				}
+				call.done = true
 			}
 		case "response.refusal.delta", "response.refusal.done":
 			refused = true
@@ -351,8 +385,10 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 					}
 				}
 			}
-			if toolCount > 0 && !json.Valid([]byte(toolArgs.String())) {
-				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "incomplete_tool_arguments"}
+			for _, call := range calls {
+				if !json.Valid([]byte(call.args.String())) {
+					return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "incomplete_tool_arguments"}
+				}
 			}
 			if refused {
 				return &APIError{Kind: KindRefusal, Status: 200, BodyShape: "stream"}
@@ -362,6 +398,20 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 			}
 			if e.Response.Status != "" && e.Response.Status != "completed" {
 				return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "stream"}
+			}
+			// Norma dispatches a streamed tool when the next event arrives.
+			// Hold calls until the terminal success frame has been validated.
+			for _, call := range calls {
+				if err := ctx.Err(); err != nil { return err }
+				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: call.id, ToolName: call.name}, nil) {
+					return io.EOF
+				}
+				for _, part := range call.parts {
+					if err := ctx.Err(); err != nil { return err }
+					if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: part}, nil) {
+						return io.EOF
+					}
+				}
 			}
 			completed = true
 			u := llm.Usage{}

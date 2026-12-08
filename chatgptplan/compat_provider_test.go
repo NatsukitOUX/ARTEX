@@ -14,11 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func fixtureGrant() PrototypeGrant {
-	return PrototypeGrant{AccountID: 7, OwnerID: 4, ActorID: 4, Consent: true, Scopes: "openid resource.invoke chatgpt.tokens.use.direct", Model: "fixture-model"}
+	return PrototypeGrant{AccountID: 7, OwnerSubject: "fixture-user", ActorSubject: "fixture-user", Consent: true, Scopes: "openid resource.invoke chatgpt.tokens.use.direct", Model: "fixture-model"}
 }
 
 func fixtureProvider(t *testing.T, handler http.HandlerFunc, token PrototypeTokenSource) (*CompatibilityProvider, *httptest.Server) {
@@ -157,7 +160,7 @@ func TestCompatibilityGrantAndUnsupportedOptionsFailBeforeNetwork(t *testing.T) 
 		sse(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 	}, nil)
 	for _, mutate := range []func(*PrototypeGrant){
-		func(g *PrototypeGrant) { g.Consent = false }, func(g *PrototypeGrant) { g.ActorID = 8 }, func(g *PrototypeGrant) { g.Scopes = "openid" }, func(g *PrototypeGrant) { g.AccountID = 0 },
+		func(g *PrototypeGrant) { g.Consent = false }, func(g *PrototypeGrant) { g.ActorSubject = "another-user" }, func(g *PrototypeGrant) { g.Scopes = "openid" }, func(g *PrototypeGrant) { g.AccountID = 0 },
 	} {
 		g := fixtureGrant()
 		mutate(&g)
@@ -169,7 +172,7 @@ func TestCompatibilityGrantAndUnsupportedOptionsFailBeforeNetwork(t *testing.T) 
 		t.Fatal("non-mock endpoint accepted")
 	}
 	for _, req := range []llm.CompletionRequest{
-		{MaxTokens: 10}, {Temperature: new(float64)}, {Stop: []string{"stop"}}, {Tools: []llm.ToolSchema{{Name: "Bash", InputSchema: map[string]any{"type": "object"}}}},
+		{DynamicBoundary: 1}, {MaxTokens: 10}, {Temperature: new(float64)}, {Stop: []string{"stop"}}, {Tools: []llm.ToolSchema{{Name: "Bash", InputSchema: map[string]any{"type": "object"}}}},
 	} {
 		_, err := collect(p, context.Background(), req)
 		var api *APIError
@@ -179,6 +182,17 @@ func TestCompatibilityGrantAndUnsupportedOptionsFailBeforeNetwork(t *testing.T) 
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("network calls before validation = %d", calls.Load())
+	}
+}
+
+func TestCompatibilityRejectsOrphanAndUnansweredToolHistory(t *testing.T) {
+	for _, history := range [][]llm.Message{
+		{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("missing", "synthetic", false)}}},
+		{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "call_1", Name: "fixture_echo", Input: json.RawMessage(`{}`)}}}},
+	} {
+		if _, _, err := buildCompatibilityRequest("fixture-model", llm.CompletionRequest{Messages: history}); err == nil {
+			t.Fatalf("invalid history accepted: %+v", history)
+		}
 	}
 }
 
@@ -312,8 +326,93 @@ func TestCompatibilityInterleavedToolsFailClosed(t *testing.T) {
 	}, nil)
 	_, err := collect(p, context.Background(), llm.CompletionRequest{Tools: []llm.ToolSchema{{Name: "fixture_echo", InputSchema: map[string]any{"type": "object"}}}})
 	var api *APIError
-	if !errors.As(err, &api) || api.BodyShape != "multiple_tool_calls" {
+	if !errors.As(err, &api) || api.BodyShape != "interleaved_tool_calls" {
 		t.Fatalf("interleaved calls accepted: %v", err)
+	}
+}
+
+func TestCompatibilitySequentialCallsAndResumedHistory(t *testing.T) {
+	var requests atomic.Int32
+	p, _ := fixtureProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []compatItem `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if requests.Add(1) == 1 {
+			sse(w,
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"a","name":"fixture_echo"}}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"value\":1}"}`,
+				`{"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"value\":1}"}`,
+				`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"b","name":"fixture_echo"}}`,
+				`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","arguments":"{\"value\":2}"}}`,
+				`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":8,"output_tokens":4}}}`)
+			return
+		}
+		if len(body.Input) != 5 || body.Input[1].CallID != "a" || body.Input[2].CallID != "b" || body.Input[3].CallID != "a" || body.Input[4].CallID != "b" {
+			t.Errorf("resumed history ordering: %+v", body.Input)
+		}
+		sse(w, `{"type":"response.output_text.delta","delta":"OK"}`, `{"type":"response.completed","response":{"status":"completed"}}`)
+	}, nil)
+	tools := []llm.ToolSchema{{Name: "fixture_echo", InputSchema: map[string]any{"type": "object"}}}
+	first, _, usage, err := p.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("synthetic")}, Tools: tools})
+	if err != nil || usage.InputTokens != 8 || len(first.ToolUses()) != 2 {
+		t.Fatalf("first turn: %+v %+v %v", first, usage, err)
+	}
+	if string(first.ToolUses()[0].Input) != `{"value":1}` || string(first.ToolUses()[1].Input) != `{"value":2}` {
+		t.Fatalf("arguments: %+v", first.ToolUses())
+	}
+	second, _, _, err := p.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("synthetic"), first, {Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("a", "one", false), llm.ToolResultText("b", "two", false)}}}, Tools: tools})
+	if err != nil || second.Text() != "OK" {
+		t.Fatalf("second turn: %+v %v", second, err)
+	}
+}
+
+func TestCompatibilityPinnedNormaDefaultCapFailsClosed(t *testing.T) {
+	var requests, calls atomic.Int32
+	p, _ := fixtureProvider(t, func(http.ResponseWriter, *http.Request) { requests.Add(1) }, nil)
+	fixture := actool.Build(actool.Spec{Name: "fixture_echo", Schema: map[string]any{"type": "object"}, Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+		calls.Add(1)
+		return actool.Text("synthetic"), nil
+	}})
+	sess := agentcore.NewSession(agentcore.Options{Provider: p, Tools: []actool.CoreTool{fixture}, PermissionMode: permission.ModeDefault})
+	defer sess.Close()
+	var terminal error
+	for ev, err := range sess.Prompt(context.Background(), "synthetic") {
+		if err != nil {
+			terminal = err
+		}
+		if ev.Terminal != nil {
+			terminal = ev.Terminal.Err
+		}
+	}
+	var api *APIError
+	if !errors.As(terminal, &api) || api.BodyShape != "unsupported_request_option" || requests.Load() != 0 || calls.Load() != 0 {
+		t.Fatalf("Norma cap did not fail closed: error=%v requests=%d tools=%d", terminal, requests.Load(), calls.Load())
+	}
+}
+
+func TestCompatibilityFailedStreamNeverReleasesTool(t *testing.T) {
+	for _, terminal := range []string{`{"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}`, `{"type":"response.incomplete"}`, `{"type":"response.refusal.done"}`} {
+		t.Run(terminal, func(t *testing.T) {
+			p, _ := fixtureProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+				sse(w,
+					`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"fixture_call","name":"fixture_echo"}}`,
+					`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
+					terminal,
+					`{"type":"response.completed","response":{"status":"completed"}}`)
+			}, nil)
+			events, err := collect(p, context.Background(), llm.CompletionRequest{Tools: []llm.ToolSchema{{Name: "fixture_echo", InputSchema: map[string]any{"type": "object"}}}})
+			if err == nil {
+				t.Fatal("failed stream accepted")
+			}
+			for _, ev := range events {
+				if ev.Type == llm.SEToolUseStart || ev.Type == llm.SEToolInputJSON {
+					t.Fatalf("tool released before success: %+v", ev)
+				}
+			}
+		})
 	}
 }
 

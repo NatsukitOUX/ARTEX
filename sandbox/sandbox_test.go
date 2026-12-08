@@ -352,8 +352,8 @@ type composeProject struct {
 	} `json:"services"`
 }
 
-// composeRendered renders the sandbox overlay with any ARTEX_DOCKER_SOCK from
-// the host environment removed, then appends extra env entries.
+// composeRendered renders the sandbox overlay with a deterministic socket
+// value, independent of the developer's .env and host environment.
 func composeRendered(t *testing.T, extra ...string) composeProject {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -367,12 +367,25 @@ func composeRendered(t *testing.T, extra ...string) composeProject {
 		env = append(env, kv)
 	}
 	env = append(env, "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken")
+	socketSet := false
+	for _, kv := range extra {
+		if strings.HasPrefix(kv, "ARTEX_DOCKER_SOCK=") {
+			socketSet = true
+		}
+	}
+	if !socketSet {
+		env = append(env, "ARTEX_DOCKER_SOCK=/var/run/docker.sock")
+	}
 	env = append(env, extra...)
 	cmd := exec.Command("docker", "compose", "-f", "../docker-compose.yml", "-f", "../docker-compose.sandbox.yml", "config", "--format", "json")
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	// Podman's docker shim writes a colorized external-provider notice to
+	// stderr even when Compose succeeds. The JSON contract is stdout only;
+	// parsing CombinedOutput would mix that notice into otherwise valid JSON.
+	// Keep json.Unmarshal strict so malformed stdout still fails this fixture.
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("docker compose config failed: %v\n%s", err, out)
+		t.Fatalf("docker compose config failed: %v", err)
 	}
 	var cfg composeProject
 	if err := json.Unmarshal(out, &cfg); err != nil {

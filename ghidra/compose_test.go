@@ -50,9 +50,11 @@ func TestComposeOverlayConfigHasInternalNetworkAndHardening(t *testing.T) {
 	}
 	cmd := exec.Command("docker", "compose", "-f", baseFile, "-f", overlayFile, "config", "--format", "json")
 	cmd.Env = append(os.Environ(), "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken")
-	out, err := cmd.CombinedOutput()
+	// Podman's docker shim may write a colored provider notice to stderr.
+	// Compose JSON is stdout; keep strict parsing without mixing streams.
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("docker compose config failed: %v\n%s", err, out)
+		t.Fatalf("docker compose config failed: %v", err)
 	}
 	var cfg struct {
 		Networks map[string]struct {
@@ -71,7 +73,7 @@ func TestComposeOverlayConfigHasInternalNetworkAndHardening(t *testing.T) {
 		} `json:"services"`
 	}
 	if err := json.Unmarshal(out, &cfg); err != nil {
-		t.Fatalf("parse compose json: %v\n%s", err, out)
+		t.Fatalf("parse compose json: %v", err)
 	}
 	net, ok := cfg.Networks["ghidra-internal"]
 	if !ok || !net.Internal {

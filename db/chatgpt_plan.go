@@ -13,6 +13,7 @@ import (
 // never serialized to an API response, added to a provider pool, or archived.
 type ChatGPTPlanCredential struct {
 	ID           int64     `json:"id"`
+	OwnerSubject string    `json:"-"`
 	ClientID     string    `json:"client_id"`
 	Issuer       string    `json:"-"`
 	Subject      string    `json:"-"`
@@ -49,7 +50,7 @@ func (d *DB) ChatGPTPlanHostID(ctx context.Context) (string, error) {
 func (d *DB) ListChatGPTPlanCredentials(ctx context.Context) ([]ChatGPTPlanCredential, error) {
 	proxyPoolKeyMu.RLock()
 	defer proxyPoolKeyMu.RUnlock()
-	rows, err := d.QueryContext(ctx, `SELECT id,client_id,issuer,subject,email,scopes,access_token,refresh_token,id_token,token_type,expires_at,revision FROM chatgpt_plan_credentials ORDER BY id`)
+	rows, err := d.QueryContext(ctx, `SELECT id,COALESCE(owner_subject,''),client_id,issuer,subject,email,scopes,access_token,refresh_token,id_token,token_type,expires_at,revision FROM chatgpt_plan_credentials ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +58,7 @@ func (d *DB) ListChatGPTPlanCredentials(ctx context.Context) ([]ChatGPTPlanCrede
 	out := []ChatGPTPlanCredential{}
 	for rows.Next() {
 		var c ChatGPTPlanCredential
-		if err := rows.Scan(&c.ID, &c.ClientID, &c.Issuer, &c.Subject, &c.Email, &c.Scopes, &c.AccessToken, &c.RefreshToken, &c.IDToken, &c.TokenType, &c.ExpiresAt, &c.Revision); err != nil {
+		if err := rows.Scan(&c.ID, &c.OwnerSubject, &c.ClientID, &c.Issuer, &c.Subject, &c.Email, &c.Scopes, &c.AccessToken, &c.RefreshToken, &c.IDToken, &c.TokenType, &c.ExpiresAt, &c.Revision); err != nil {
 			return nil, err
 		}
 		if err := openPlanTokens(&c); err != nil {
@@ -72,7 +73,7 @@ func (d *DB) ChatGPTPlanCredential(ctx context.Context, id int64) (*ChatGPTPlanC
 	proxyPoolKeyMu.RLock()
 	defer proxyPoolKeyMu.RUnlock()
 	var c ChatGPTPlanCredential
-	err := d.QueryRowContext(ctx, `SELECT id,client_id,issuer,subject,email,scopes,access_token,refresh_token,id_token,token_type,expires_at,revision FROM chatgpt_plan_credentials WHERE id=$1`, id).Scan(&c.ID, &c.ClientID, &c.Issuer, &c.Subject, &c.Email, &c.Scopes, &c.AccessToken, &c.RefreshToken, &c.IDToken, &c.TokenType, &c.ExpiresAt, &c.Revision)
+	err := d.QueryRowContext(ctx, `SELECT id,COALESCE(owner_subject,''),client_id,issuer,subject,email,scopes,access_token,refresh_token,id_token,token_type,expires_at,revision FROM chatgpt_plan_credentials WHERE id=$1`, id).Scan(&c.ID, &c.OwnerSubject, &c.ClientID, &c.Issuer, &c.Subject, &c.Email, &c.Scopes, &c.AccessToken, &c.RefreshToken, &c.IDToken, &c.TokenType, &c.ExpiresAt, &c.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -116,11 +117,12 @@ func (d *DB) SaveChatGPTPlanCredential(ctx context.Context, c *ChatGPTPlanCreden
 	}
 	// Existing registration identity must never be replaced by an email match
 	// or a new ID token for a different subject.
-	return d.QueryRowContext(ctx, `INSERT INTO chatgpt_plan_credentials(client_id,issuer,subject,email,scopes,access_token,refresh_token,id_token,token_type,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-        ON CONFLICT(client_id) DO UPDATE SET email=EXCLUDED.email,scopes=EXCLUDED.scopes,access_token=EXCLUDED.access_token,refresh_token=EXCLUDED.refresh_token,id_token=EXCLUDED.id_token,expires_at=EXCLUDED.expires_at,revision=chatgpt_plan_credentials.revision+1,updated_at=now()
+	return d.QueryRowContext(ctx, `INSERT INTO chatgpt_plan_credentials(client_id,issuer,subject,email,scopes,access_token,refresh_token,id_token,token_type,expires_at,owner_subject)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''))
+        ON CONFLICT(client_id) DO UPDATE SET email=EXCLUDED.email,scopes=EXCLUDED.scopes,access_token=EXCLUDED.access_token,refresh_token=EXCLUDED.refresh_token,id_token=EXCLUDED.id_token,expires_at=EXCLUDED.expires_at,owner_subject=COALESCE(chatgpt_plan_credentials.owner_subject,EXCLUDED.owner_subject),revision=chatgpt_plan_credentials.revision+1,updated_at=now()
         WHERE chatgpt_plan_credentials.issuer=EXCLUDED.issuer AND chatgpt_plan_credentials.subject=EXCLUDED.subject
-        RETURNING id,revision`, c.ClientID, c.Issuer, c.Subject, c.Email, c.Scopes, access, refresh, id, c.TokenType, c.ExpiresAt).Scan(&c.ID, &c.Revision)
+          AND (chatgpt_plan_credentials.owner_subject IS NULL OR chatgpt_plan_credentials.owner_subject=EXCLUDED.owner_subject)
+        RETURNING id,revision`, c.ClientID, c.Issuer, c.Subject, c.Email, c.Scopes, access, refresh, id, c.TokenType, c.ExpiresAt, c.OwnerSubject).Scan(&c.ID, &c.Revision)
 }
 
 // ReplaceChatGPTPlanTokens is a compare-and-swap for refresh rotation. A stale
