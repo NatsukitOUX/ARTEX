@@ -25,6 +25,12 @@ func (s *Server) authorizeGuardedLocalRun(r *http.Request, runID uuid.UUID, prof
 // no route or task-engine registration for it. A caller must first persist a
 // per-run consent with AuthorizeChatGPTPlanRun after authenticating the user.
 func (s *Server) guardedLocalPlanProvider(r *http.Request, runID uuid.UUID, mockResponsesURL string) (*chatgptplan.CompatibilityProvider, error) {
+	return s.guardedLocalPlanProviderForFixture(r, runID, mockResponsesURL, false)
+}
+
+// guardedLocalPlanProviderForFixture admits the small graph-tool fixture set
+// only for in-process, loopback tests. No HTTP task route invokes it.
+func (s *Server) guardedLocalPlanProviderForFixture(r *http.Request, runID uuid.UUID, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
 	actor := s.approver(r)
 	if actor == "" || s.m == nil || s.m.pg == nil {
 		return nil, db.ErrChatGPTPlanRunUnauthorized
@@ -63,8 +69,9 @@ func (s *Server) guardedLocalPlanProvider(r *http.Request, runID uuid.UUID, mock
 		return credential.AccessToken, nil
 	}
 	return chatgptplan.NewCompatibilityProvider(chatgptplan.CompatibilityConfig{
-		ResponsesURL: mockResponsesURL,
-		Grant:        chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: "resource.invoke " + chatgptplan.PlanScope, Model: a.Model},
-		Token:        resolveToken,
+		ResponsesURL:      mockResponsesURL,
+		LocalGraphFixture: graphFixture,
+		Grant:             chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: "resource.invoke " + chatgptplan.PlanScope, Model: a.Model},
+		Token:             resolveToken,
 	})
 }

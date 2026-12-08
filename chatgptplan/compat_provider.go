@@ -39,13 +39,18 @@ type CompatibilityConfig struct {
 	HTTP         *http.Client
 	Grant        PrototypeGrant
 	Token        PrototypeTokenSource
+	// LocalGraphFixture admits only the named ARTEX graph/WebFetch/TodoWrite
+	// declarations needed to exercise real agents against a loopback mock.
+	// It must never be set by a production task route.
+	LocalGraphFixture bool
 }
 
 type CompatibilityProvider struct {
-	endpoint string
-	http     http.Client
-	grant    PrototypeGrant
-	token    PrototypeTokenSource
+	endpoint          string
+	http              http.Client
+	grant             PrototypeGrant
+	token             PrototypeTokenSource
+	localGraphFixture bool
 }
 
 var _ llm.Provider = (*CompatibilityProvider)(nil)
@@ -70,7 +75,22 @@ func NewCompatibilityProvider(c CompatibilityConfig) (*CompatibilityProvider, er
 		client = *c.HTTP
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &CompatibilityProvider{endpoint: c.ResponsesURL, http: client, grant: g, token: c.Token}, nil
+	return &CompatibilityProvider{endpoint: c.ResponsesURL, http: client, grant: g, token: c.Token, localGraphFixture: c.LocalGraphFixture}, nil
+}
+
+func compatibleToolName(name string, localGraphFixture bool) bool {
+	if fixtureToolName.MatchString(name) {
+		return true
+	}
+	if !localGraphFixture {
+		return false
+	}
+	switch name {
+	case "add_intent", "record_fact", "WebFetch", "TodoWrite":
+		return true
+	default:
+		return false
+	}
 }
 
 type compatItem struct {
@@ -107,8 +127,11 @@ type compatRequest struct {
 	Stream       bool              `json:"stream"`
 }
 
-func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte, map[string]bool, error) {
-	if req.DynamicBoundary != 0 || req.MaxTokens < 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
+func buildCompatibilityRequest(model string, req llm.CompletionRequest, localGraphFixture bool) ([]byte, map[string]bool, error) {
+	// DynamicBoundary is Norma's local prompt-cache hint, not a Responses
+	// request field. Preserve every system segment in instructions; the plan
+	// route does not promise the same cache segmentation.
+	if req.DynamicBoundary < 0 || req.DynamicBoundary > len(req.System) || req.MaxTokens < 0 || req.Temperature != nil || len(req.Stop) != 0 || req.Thinking != "" {
 		return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_request_option"}
 	}
 	body := compatRequest{Model: model, Instructions: strings.Join(req.System, "\n\n"), Input: []compatItem{}, Store: false, Stream: true}
@@ -131,7 +154,7 @@ func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte,
 				text.WriteString(block.Text)
 			case llm.BlockToolUse:
 				flush()
-				if m.Role != llm.RoleAssistant || block.ID == "" || seenCallIDs[block.ID] || !fixtureToolName.MatchString(block.Name) || !json.Valid(block.Input) {
+				if m.Role != llm.RoleAssistant || block.ID == "" || seenCallIDs[block.ID] || !compatibleToolName(block.Name, localGraphFixture) || !json.Valid(block.Input) {
 					return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
 				}
 				pendingResults[block.ID] = true
@@ -162,9 +185,9 @@ func buildCompatibilityRequest(model string, req llm.CompletionRequest) ([]byte,
 	}
 	allowed := make(map[string]bool, len(req.Tools))
 	if len(req.Tools) > 0 {
-		ns := compatNamespace{Type: "namespace", Name: "artex_fixture", Description: "Harmless synthetic fixture functions"}
+		ns := compatNamespace{Type: "namespace", Name: "artex_fixture", Description: "Local synthetic fixture functions"}
 		for _, tool := range req.Tools {
-			if !fixtureToolName.MatchString(tool.Name) || allowed[tool.Name] || tool.InputSchema == nil {
+			if !compatibleToolName(tool.Name, localGraphFixture) || allowed[tool.Name] || tool.InputSchema == nil {
 				return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_tool"}
 			}
 			allowed[tool.Name] = true
@@ -192,7 +215,7 @@ func (p *CompatibilityProvider) Complete(ctx context.Context, req llm.Completion
 
 func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		body, allowed, err := buildCompatibilityRequest(p.grant.Model, req)
+		body, allowed, err := buildCompatibilityRequest(p.grant.Model, req, p.localGraphFixture)
 		if err != nil {
 			yield(llm.StreamEvent{}, err)
 			return

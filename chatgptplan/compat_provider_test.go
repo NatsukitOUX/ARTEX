@@ -72,7 +72,7 @@ func TestCompatibilityRequestSerializesMultiTurnAndNamespace(t *testing.T) {
 		},
 		Tools: []llm.ToolSchema{{Name: "fixture_echo", Description: "Echo a harmless value", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string"}}}}},
 	}
-	body, allowed, err := buildCompatibilityRequest("fixture-model", req)
+	body, allowed, err := buildCompatibilityRequest("fixture-model", req, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,12 +186,45 @@ func TestCompatibilityGrantAndUnsupportedOptionsFailBeforeNetwork(t *testing.T) 
 	}
 }
 
+func TestCompatibilityLocalGraphFixtureToolAllowlist(t *testing.T) {
+	for _, name := range []string{"add_intent", "record_fact", "WebFetch", "TodoWrite"} {
+		if !compatibleToolName(name, true) || compatibleToolName(name, false) {
+			t.Fatalf("fixture tool policy: %s", name)
+		}
+	}
+	for _, name := range []string{"Bash", "run_nmap", "shell_open", "mcp__external__call"} {
+		if compatibleToolName(name, true) {
+			t.Fatalf("unsafe tool admitted: %s", name)
+		}
+	}
+}
+
+func TestCompatibilityDynamicBoundaryPreservesSystemSegments(t *testing.T) {
+	body, _, err := buildCompatibilityRequest("fixture-model", llm.CompletionRequest{System: []string{"stable system", "dynamic task"}, DynamicBoundary: 1}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["instructions"] != "stable system\n\ndynamic task" {
+		t.Fatalf("instructions=%v", payload["instructions"])
+	}
+	if _, present := payload["dynamic_boundary"]; present {
+		t.Fatal("local cache hint sent over wire")
+	}
+	if _, _, err := buildCompatibilityRequest("fixture-model", llm.CompletionRequest{System: []string{"only"}, DynamicBoundary: 2}, false); err == nil {
+		t.Fatal("invalid cache boundary accepted")
+	}
+}
+
 func TestCompatibilityRejectsOrphanAndUnansweredToolHistory(t *testing.T) {
 	for _, history := range [][]llm.Message{
 		{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("missing", "synthetic", false)}}},
 		{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "call_1", Name: "fixture_echo", Input: json.RawMessage(`{}`)}}}},
 	} {
-		if _, _, err := buildCompatibilityRequest("fixture-model", llm.CompletionRequest{Messages: history}); err == nil {
+		if _, _, err := buildCompatibilityRequest("fixture-model", llm.CompletionRequest{Messages: history}, false); err == nil {
 			t.Fatalf("invalid history accepted: %+v", history)
 		}
 	}
