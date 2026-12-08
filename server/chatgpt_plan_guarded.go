@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/chatgptplan"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/google/uuid"
 )
 
@@ -31,22 +33,40 @@ func (s *Server) guardedLocalPlanProvider(r *http.Request, runID uuid.UUID, mock
 // guardedLocalPlanProviderForFixture admits the small graph-tool fixture set
 // only for in-process, loopback tests. No HTTP task route invokes it.
 func (s *Server) guardedLocalPlanProviderForFixture(r *http.Request, runID uuid.UUID, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
+	return s.guardedLocalPlanProviderForTaskFixture(r, runID, 0, mockResponsesURL, graphFixture)
+}
+
+// guardedLocalPlanProviderForTaskFixture requires an exact persisted task
+// binding when taskID is nonzero. It has no production HTTP or task route.
+func (s *Server) guardedLocalPlanProviderForTaskFixture(r *http.Request, runID uuid.UUID, taskID int64, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
 	actor := s.approver(r)
 	if actor == "" || s.m == nil || s.m.pg == nil {
 		return nil, db.ErrChatGPTPlanRunUnauthorized
 	}
 	pg := s.m.pg
 	version := s.pwdVersion.Load()
-	a, err := pg.ResolveChatGPTPlanRun(r.Context(), runID, actor, version)
+	resolveRun := func(ctx context.Context) (*db.ChatGPTPlanRunAuthorization, error) {
+		if taskID != 0 {
+			return pg.ResolveChatGPTPlanTaskRun(ctx, runID, taskID, actor, version)
+		}
+		return pg.ResolveChatGPTPlanRun(ctx, runID, actor, version)
+	}
+	a, err := resolveRun(r.Context())
 	if err != nil {
 		return nil, err
 	}
 	sessionToken := extractToken(r)
 	resolveToken := func(ctx context.Context, accountID int64, force bool) (string, error) {
+		if taskID != 0 {
+			scope, ok := intercept.TargetScopeFromContext(ctx)
+			if !ok || scope.TaskID != strconv.FormatInt(taskID, 10) || scope.Enabled == nil || !scope.Enabled() {
+				return "", db.ErrChatGPTPlanRunUnauthorized
+			}
+		}
 		if !s.sessionOK(sessionToken) || s.pwdVersion.Load() != version {
 			return "", db.ErrChatGPTPlanRunUnauthorized
 		}
-		current, err := pg.ResolveChatGPTPlanRun(ctx, runID, actor, version)
+		current, err := resolveRun(ctx)
 		if err != nil {
 			return "", err
 		}
@@ -63,7 +83,7 @@ func (s *Server) guardedLocalPlanProviderForFixture(r *http.Request, runID uuid.
 		if err := s.refreshPlanCredential(ctx, pg, credential, force); err != nil {
 			return "", err
 		}
-		if _, err := pg.ResolveChatGPTPlanRun(ctx, runID, actor, version); err != nil {
+		if _, err := resolveRun(ctx); err != nil {
 			return "", err
 		}
 		return credential.AccessToken, nil

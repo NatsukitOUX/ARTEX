@@ -25,6 +25,48 @@ type ChatGPTPlanRunAuthorization struct {
 	Scope          string
 	ConsentedAt    time.Time
 	ExpiresAt      time.Time
+	TaskID         sql.NullInt64
+}
+
+// BindChatGPTPlanRunToTask binds a fresh local consent to exactly one task.
+// Rebinding, a missing task, a revoked/expired consent, and an actor/session
+// mismatch fail closed. Task-engine fixtures must resolve through this binding.
+func (d *DB) BindChatGPTPlanRunToTask(ctx context.Context, runID uuid.UUID, taskID int64, actor string, sessionVersion int64) error {
+	if runID == uuid.Nil || taskID <= 0 || actor == "" {
+		return ErrChatGPTPlanRunUnauthorized
+	}
+	res, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_run_authorizations a SET task_id=$2
+		WHERE a.run_id=$1 AND a.task_id IS NULL AND a.actor_subject=$3 AND a.session_version=$4
+		  AND a.revoked_at IS NULL AND a.expires_at>now() AND a.authorization_scope='synthetic_local_fixture'
+		  AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=$2)`, runID, taskID, actor, sessionVersion)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrChatGPTPlanRunUnauthorized
+	}
+	return nil
+}
+
+// ResolveChatGPTPlanTaskRun rechecks the exact task binding on every request.
+// The ordinary run resolver still enforces account ownership, entitlement,
+// profile/model pinning, session version, expiry and revocation.
+func (d *DB) ResolveChatGPTPlanTaskRun(ctx context.Context, runID uuid.UUID, taskID int64, actor string, sessionVersion int64) (*ChatGPTPlanRunAuthorization, error) {
+	if taskID <= 0 {
+		return nil, ErrChatGPTPlanRunUnauthorized
+	}
+	a, err := d.ResolveChatGPTPlanRun(ctx, runID, actor, sessionVersion)
+	if err != nil {
+		return nil, err
+	}
+	if !a.TaskID.Valid || a.TaskID.Int64 != taskID {
+		return nil, ErrChatGPTPlanRunUnauthorized
+	}
+	return a, nil
 }
 
 // AuthorizeChatGPTPlanRun records a fresh, explicit consent decision. The
@@ -57,7 +99,7 @@ func (d *DB) ResolveChatGPTPlanRun(ctx context.Context, runID uuid.UUID, actor s
 		return nil, ErrChatGPTPlanRunUnauthorized
 	}
 	var a ChatGPTPlanRunAuthorization
-	err := d.QueryRowContext(ctx, `SELECT a.run_id,a.actor_subject,a.session_version,a.account_id,a.profile_id,a.model,a.authorization_scope,a.consented_at,a.expires_at
+	err := d.QueryRowContext(ctx, `SELECT a.run_id,a.actor_subject,a.session_version,a.account_id,a.profile_id,a.model,a.authorization_scope,a.consented_at,a.expires_at,a.task_id
 		FROM chatgpt_plan_run_authorizations a
 		JOIN chatgpt_plan_model_profiles p ON p.id=a.profile_id
 		JOIN chatgpt_plan_credentials c ON c.id=a.account_id
@@ -68,7 +110,7 @@ func (d *DB) ResolveChatGPTPlanRun(ctx context.Context, runID uuid.UUID, actor s
 		  AND c.access_token<>'' AND c.refresh_token<>''
 		  AND 'chatgpt.tokens.use.direct'=ANY(string_to_array(c.scopes,' '))
 		  AND 'resource.invoke'=ANY(string_to_array(c.scopes,' '))`, runID, actor, sessionVersion).
-		Scan(&a.RunID, &a.ActorSubject, &a.SessionVersion, &a.AccountID, &a.ProfileID, &a.Model, &a.Scope, &a.ConsentedAt, &a.ExpiresAt)
+		Scan(&a.RunID, &a.ActorSubject, &a.SessionVersion, &a.AccountID, &a.ProfileID, &a.Model, &a.Scope, &a.ConsentedAt, &a.ExpiresAt, &a.TaskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrChatGPTPlanRunUnauthorized
 	}

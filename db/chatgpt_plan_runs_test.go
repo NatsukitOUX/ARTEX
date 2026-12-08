@@ -59,6 +59,29 @@ func TestChatGPTPlanGuardedRunAuthorization(t *testing.T) {
 	if err != nil || a.AccountID != c.ID || a.Model != p.Model || a.Scope != ChatGPTPlanSyntheticScope {
 		t.Fatalf("grant: %+v %v", a, err)
 	}
+	if _, err := d.ResolveChatGPTPlanTaskRun(ctx, run, 1, "ARTEX", 3); !errors.Is(err, ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("unbound run reached task: %v", err)
+	}
+	task, err := d.CreateTaskWithOptions("synthetic task", "local", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.ExecContext(ctx, `DELETE FROM tasks WHERE id=$1`, task.ID)
+	if err := d.BindChatGPTPlanRunToTask(ctx, run, task.ID, "other", 3); !errors.Is(err, ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("foreign task bind: %v", err)
+	}
+	if err := d.BindChatGPTPlanRunToTask(ctx, run, task.ID, "ARTEX", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BindChatGPTPlanRunToTask(ctx, run, task.ID, "ARTEX", 3); !errors.Is(err, ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("consent rebound: %v", err)
+	}
+	if _, err := d.ResolveChatGPTPlanTaskRun(ctx, run, task.ID+1, "ARTEX", 3); !errors.Is(err, ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("wrong task used consent: %v", err)
+	}
+	if _, err := d.ResolveChatGPTPlanTaskRun(ctx, run, task.ID, "ARTEX", 3); err != nil {
+		t.Fatalf("bound task rejected: %v", err)
+	}
 	if _, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_model_profiles SET model='different-model' WHERE id=$1`, p.ID); err != nil {
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,10 +80,24 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	// This rule is persisted in the disposable database and evaluated by the
+	// task's production interceptor. The worker must wait for a human decision
+	// before the synthetic graph-writing tool can run.
+	if _, err := m.pg.CreateInterceptRule("phase9 synthetic graph approval", "tool_name", "string", "fixture_record_fact", "ask", "approve synthetic observation", 1000, true, false, 0, "deny"); err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := task.interceptor.GetEnabledTools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.interceptor.SetEnabledTools(append(enabled, "fixture_record_fact")); err != nil {
+		t.Fatal(err)
+	}
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "Record the synthetic observation"}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
+	var requests, writes atomic.Int32
 	// This real task guard must reject a local HTTP target that the operator
 	// did not add to scope. No request is sent to that target.
 	guardCtx := intercept.WithTaskContext(ctx, task.ID, "worker", nil)
@@ -90,11 +105,59 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 	if blocked, _, _ := task.Guard.Hooks().PreToolUse(guardCtx, "WebFetch", []byte(`{"url":"http://127.0.0.1:9/"}`)); !blocked {
 		t.Fatal("out-of-scope WebFetch was admitted")
 	}
+	// The same production hook and interceptor reject a denied tool call. A
+	// pending decision blocks the caller; a decision on that row cannot execute
+	// the graph mutation after the denial.
+	deniedResult := make(chan bool, 1)
+	go func() {
+		blocked, _, _ := task.Guard.Hooks().PreToolUse(guardCtx, "fixture_record_fact", []byte(`{}`))
+		deniedResult <- blocked
+	}()
+	denialID := phase10PendingApproval(t, m.pg, task.ID, "fixture_record_fact")
+	if writes.Load() != 0 {
+		t.Fatal("synthetic graph write ran while denial was pending")
+	}
+	if err := task.interceptor.Decide(denialID, false, "ARTEX", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case blocked := <-deniedResult:
+		if !blocked {
+			t.Fatal("denied synthetic graph tool was admitted")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("denied tool call did not unblock")
+	}
+	cancelCtx, cancelPending := context.WithCancel(guardCtx)
+	cancelledResult := make(chan bool, 1)
+	go func() {
+		blocked, _, _ := task.Guard.Hooks().PreToolUse(cancelCtx, "fixture_record_fact", []byte(`{}`))
+		cancelledResult <- blocked
+	}()
+	cancelledID := phase10PendingApproval(t, m.pg, task.ID, "fixture_record_fact")
+	cancelPending()
+	select {
+	case blocked := <-cancelledResult:
+		if !blocked || writes.Load() != 0 {
+			t.Fatal("cancelled tool call was admitted")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled approval did not unblock")
+	}
+	if err := task.interceptor.Decide(cancelledID, true, "ARTEX", "127.0.0.1"); !errors.Is(err, intercept.ErrAlreadyDecided) {
+		t.Fatalf("late approval after cancellation: %v", err)
+	}
 	runID := uuid.New()
 	if err := s.authorizeGuardedLocalRun(req, runID, profile.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	var requests, writes atomic.Int32
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.BindChatGPTPlanRunToTask(ctx, runID, taskID, "ARTEX", 1); err != nil {
+		t.Fatal(err)
+	}
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			Tools []struct {
@@ -141,7 +204,10 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 		phase9EngineSSE(w, fmt.Sprintf(`{"type":"response.output_item.added","item":{"type":"function_call","call_id":"%s_%d","name":"%s","namespace":"artex_fixture"}}`, name, requests.Load(), name), fmt.Sprintf(`{"type":"response.function_call_arguments.delta","delta":%q}`, args), fmt.Sprintf(`{"type":"response.function_call_arguments.done","arguments":%q}`, args), `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":8}}}`)
 	}))
 	defer mock.Close()
-	provider, err := s.guardedLocalPlanProviderForFixture(req, runID, mock.URL+"/v1/responses", true)
+	if _, err := s.guardedLocalPlanProviderForTaskFixture(req, runID, taskID+1, mock.URL+"/v1/responses", true); !errors.Is(err, db.ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("another task reused consent: %v", err)
+	}
+	provider, err := s.guardedLocalPlanProviderForTaskFixture(req, runID, taskID, mock.URL+"/v1/responses", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,6 +257,13 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return planner, worker })
 	s.engine.SetReadiness(func() bool { return true })
 	s.engine.Run(ctx, task)
+	approvalID := phase10PendingApproval(t, m.pg, task.ID, "fixture_record_fact")
+	if writes.Load() != 0 {
+		t.Fatal("synthetic graph write ran before approval")
+	}
+	if err := task.interceptor.Decide(approvalID, true, "ARTEX", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.After(12 * time.Second)
 	for m.TaskStatus(task.ID) != "done" {
 		select {
@@ -208,12 +281,21 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 	if sandboxExecs != 0 {
 		t.Fatalf("shell escaped fixture: sandbox execs=%d", sandboxExecs)
 	}
+	modelReq := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("Say exactly OK.")}}
+	before := requests.Load()
+	otherTaskCtx := intercept.WithTargetScope(ctx, phase10OtherTaskScope(taskID+1))
+	if _, _, _, err := provider.Complete(otherTaskCtx, modelReq); err == nil || requests.Load() != before {
+		t.Fatalf("bound provider accepted another task context: err=%v requests=%d", err, requests.Load())
+	}
 	// The same account-bound provider must fail closed on a later task after
 	// consent is revoked. The authoritative resolver has no API-key path.
 	if err := m.pg.RevokeChatGPTPlanRun(ctx, runID, "ARTEX", 1); err != nil {
 		t.Fatal(err)
 	}
-	before := requests.Load()
+	boundCtx := intercept.WithTargetScope(ctx, task.targetScope(0))
+	if _, _, _, err := provider.Complete(boundCtx, modelReq); err == nil || requests.Load() != before {
+		t.Fatalf("revoked consent reached mock server: err=%v requests=%d", err, requests.Load())
+	}
 	beforeCalls := counted.calls.Load()
 	denied, err := m.CreateTaskWithOptions("Revoked synthetic fixture", "No model request may reach the mock server", db.TaskCreateOptions{TargetGate: &on})
 	if err != nil {
@@ -238,6 +320,26 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 	}
 	if frontier, err := denied.Store.ReadyFrontier(10); err != nil || len(frontier) != 0 {
 		t.Fatalf("revoked task dispatched intent: %d %v", len(frontier), err)
+	}
+}
+
+func phase10OtherTaskScope(taskID int64) intercept.TargetScope {
+	return intercept.TargetScope{TaskID: strconv.FormatInt(taskID, 10), Enabled: func() bool { return true }}
+}
+
+func phase10PendingApproval(t *testing.T, pg *db.DB, taskID, toolName string) int64 {
+	t.Helper()
+	deadline := time.After(8 * time.Second)
+	for {
+		var id int64
+		if err := pg.QueryRowContext(t.Context(), `SELECT id FROM intercept_pending WHERE task_id=$1 AND tool_name=$2 AND status='pending' ORDER BY id LIMIT 1`, taskID, toolName).Scan(&id); err == nil {
+			return id
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("pending approval for %s on task %s was not recorded", toolName, taskID)
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 }
 

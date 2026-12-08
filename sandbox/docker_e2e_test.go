@@ -20,10 +20,14 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 
 	wsRoot := t.TempDir()
 	auditRoot := t.TempDir()
+	socketPath := os.Getenv("ARTEX_SANDBOX_TEST_SOCKET")
+	if socketPath == "" {
+		socketPath = "/var/run/docker.sock"
+	}
 	_ = os.Chmod(wsRoot, 0o755)
 	_ = os.Chmod(auditRoot, 0o755)
 	backend := NewDockerBackend(DockerConfig{
-		SocketPath:        "/var/run/docker.sock",
+		SocketPath:        socketPath,
 		WorkerImage:       DefaultWorkerImage,
 		ProxyImage:        DefaultProxyImage,
 		WorkspaceRoot:     wsRoot,
