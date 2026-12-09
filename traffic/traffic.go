@@ -72,6 +72,19 @@ CREATE TABLE IF NOT EXISTS exchange_bodies (
   resp_blob TEXT
 );
 
+-- Only the private authenticated ingress writes this immutable ownership row.
+-- Legacy/manual recorder traffic has no row and retains its existing workflow.
+CREATE TABLE IF NOT EXISTS scoped_exchange_owners (
+  exchange_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  complete INTEGER NOT NULL CHECK (complete IN (0,1)),
+  reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_scoped_owner_task ON scoped_exchange_owners(task_id);
+CREATE TRIGGER IF NOT EXISTS scoped_owner_delete AFTER DELETE ON exchanges
+BEGIN DELETE FROM scoped_exchange_owners WHERE exchange_id=OLD.id; END;
+
 CREATE TABLE IF NOT EXISTS blob_refs (
   hash        TEXT NOT NULL,
   exchange_id TEXT NOT NULL,

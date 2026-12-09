@@ -104,6 +104,24 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	return out, err
 }
 
+// ValidateCaptureLease asks the trusted runner to resolve a current proxy
+// capability to its task. The caller never supplies a task ID for ownership.
+func (c *Client) ValidateCaptureLease(ctx context.Context, token string) (string, error) {
+	var out struct {
+		TaskID string `json:"task_id"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/v1/capture/validate", struct {
+		Token string `json:"token"`
+	}{token}, &out)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateTaskID(out.TaskID); err != nil {
+		return "", err
+	}
+	return out.TaskID, nil
+}
+
 // Exec calls POST /v1/tasks/{id}/exec.
 func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	if err := ValidateTaskID(taskID); err != nil {

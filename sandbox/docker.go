@@ -3,7 +3,10 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,18 +43,59 @@ type DockerConfig struct {
 	// Desktop, and any host where the embedded resolver forwards to a slow
 	// upstream, per-request DNS overhead can exceed the egress proxy's
 	// resolve budget; explicit servers keep it low.
-	TaskDNS []string
+	TaskDNS        []string
+	CaptureEnabled bool // proxy-only Unix ingest mount; worker never receives it
 }
 
 type taskContainers struct {
-	taskID    string
-	workerID  string
-	proxyID   string
-	netName   string
-	scopeHash string
+	taskID         string
+	workerID       string
+	proxyID        string
+	netName        string
+	scopeHash      string
+	leaseMu        sync.RWMutex
+	captureToken   string
+	captureExpires time.Time
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
+}
+
+func (tc *taskContainers) setCaptureLease(token string, expires time.Time) {
+	tc.leaseMu.Lock()
+	tc.captureToken, tc.captureExpires = token, expires
+	tc.leaseMu.Unlock()
+}
+
+func (tc *taskContainers) captureLeaseExpiring() bool {
+	tc.leaseMu.RLock()
+	defer tc.leaseMu.RUnlock()
+	return tc.captureToken == "" || time.Until(tc.captureExpires) < time.Minute
+}
+
+// ValidateCaptureLease resolves a current, unexpired proxy capability to the
+// task fixed by the authenticated runner. No submitted task ID is consulted.
+func (b *DockerBackend) ValidateCaptureLease(token string) (string, bool) {
+	if len(token) != 64 {
+		return "", false
+	}
+	b.mu.Lock()
+	tasks := make([]*taskContainers, 0, len(b.tasks))
+	for _, tc := range b.tasks {
+		tasks = append(tasks, tc)
+	}
+	b.mu.Unlock()
+	for _, tc := range tasks {
+		tc.cleanupMu.Lock()
+		tc.leaseMu.RLock()
+		valid := tc.proxyID != "" && tc.captureToken != "" && time.Now().Before(tc.captureExpires) && subtle.ConstantTimeCompare([]byte(token), []byte(tc.captureToken)) == 1
+		tc.leaseMu.RUnlock()
+		tc.cleanupMu.Unlock()
+		if valid {
+			return tc.taskID, true
+		}
+	}
+	return "", false
 }
 
 // cleanupTimeout bounds Docker calls that must still complete after the
@@ -694,7 +738,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
 
-	if tc.scopeHash == sh {
+	if tc.scopeHash == sh && (!b.cfg.CaptureEnabled || !tc.captureLeaseExpiring()) {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
 		if !proxyOK && tc.proxyID != "" {
 			b.removeContainer(ctx, tc.proxyID)
@@ -734,8 +778,9 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	}
 
 	// Recreate proxy if missing or scope changed.
-	if tc.proxyID == "" || tc.scopeHash != sh {
+	if tc.proxyID == "" || tc.scopeHash != sh || b.cfg.CaptureEnabled && tc.captureLeaseExpiring() {
 		// The old proxy goes first: it must not outlive a failed replacement.
+		tc.setCaptureLease("", time.Time{})
 		b.removeContainer(ctx, proxyName)
 		tc.proxyID = ""
 		never, err := b.proxyNeverList(ctx, netName)
@@ -770,6 +815,22 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
 			},
 		}
+		var captureToken string
+		var captureExpiry time.Time
+		if b.cfg.CaptureEnabled {
+			var secret [32]byte
+			if _, err := rand.Read(secret[:]); err != nil {
+				return nil, err
+			}
+			captureToken = hex.EncodeToString(secret[:])
+			captureExpiry = time.Now().Add(15 * time.Minute)
+			captureRoot := filepath.Join(filepath.Dir(b.resolveHostAuditRoot(ctx)), "egress-ingest")
+			if err := os.MkdirAll(filepath.Join(filepath.Dir(b.cfg.AuditRoot), "egress-ingest"), 0o711); err != nil {
+				return nil, err
+			}
+			proxySpec["Env"] = append(proxySpec["Env"].([]string), "ARTEX_INGEST_SOCKET=/ingest/ingest.sock", "ARTEX_INGEST_TOKEN="+captureToken)
+			proxySpec["HostConfig"].(map[string]any)["Binds"] = append(proxySpec["HostConfig"].(map[string]any)["Binds"].([]string), captureRoot+":/ingest:ro")
+		}
 		// Omit "Dns" when unset so the serialized spec stays byte-identical
 		// to the pre-feature form for ARTEX_TASK_DNS-less deployments.
 		if len(b.cfg.TaskDNS) > 0 {
@@ -789,6 +850,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		}
 		tc.proxyID = pid
 		tc.scopeHash = sh
+		tc.setCaptureLease(captureToken, captureExpiry)
 	}
 
 	// Recover does not know the proxy's scope. After reconciling the proxy,
@@ -1035,6 +1097,7 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	tc.setCaptureLease("", time.Time{})
 	if tc.workerID == "" {
 		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
@@ -1152,6 +1215,7 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	tc.setCaptureLease("", time.Time{})
 
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()

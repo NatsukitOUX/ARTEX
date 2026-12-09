@@ -22,13 +22,27 @@ import (
 )
 
 type Store struct {
-	DB      *db.DB
-	Traffic *traffic.Traffic
-	Dir     string
+	DB            *db.DB
+	Traffic       *traffic.Traffic
+	Dir           string
+	RequireScoped bool  // automated sandbox findings require authenticated task captures
+	OwnerTaskID   int64 // when set, prove_goal accepts only this task's captures
 }
 
 func New(pg *db.DB, tr *traffic.Traffic, dir string) *Store {
 	return &Store{DB: pg, Traffic: tr, Dir: dir}
+}
+
+func (s *Store) Automated() *Store {
+	c := *s
+	c.RequireScoped = true
+	return &c
+}
+
+func (s *Store) AutomatedFor(taskID int64) *Store {
+	c := s.Automated()
+	c.OwnerTaskID = taskID
+	return c
 }
 
 func hashPath(dir, hash string) (string, error) {
@@ -144,7 +158,7 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 	})
 }
 
-func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
+func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
 	refs, err := db.NormalizeTrafficRefs(refs)
 	if err != nil {
 		return nil, err
@@ -160,6 +174,16 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		byID[ref.TrafficID] = ref
 	}
 	err = s.Traffic.ReadEvidence(ctx, ids, func(e traffic.EvidenceExchange) error {
+		if e.Scoped {
+			if !e.Complete {
+				return errors.New("incomplete scoped exchange cannot be finding evidence")
+			}
+			if e.OwnerTaskID != fmt.Sprint(taskID) {
+				return errors.New("scoped exchange belongs to another task")
+			}
+		} else if s.RequireScoped {
+			return errors.New("automated finding requires authenticated task-owned exchange")
+		}
 		rh, err := s.writeBody(e.Request, e.ReqLen, e.ReqHash)
 		if err != nil {
 			return err
@@ -207,6 +231,18 @@ func (s *Store) TrafficExists(ctx context.Context, trafficID string) (bool, erro
 	if s == nil {
 		return false, errors.New("evidence store unavailable")
 	}
+	if s.RequireScoped && s.Traffic == nil {
+		return false, errors.New("traffic store unavailable")
+	}
+	if s.RequireScoped {
+		owner, scoped, err := s.Traffic.ScopedOwner(ctx, trafficID)
+		if err != nil {
+			return false, err
+		}
+		if !scoped || !owner.Complete || s.OwnerTaskID != 0 && owner.TaskID != fmt.Sprint(s.OwnerTaskID) {
+			return false, nil
+		}
+	}
 	return s.Traffic.ExchangeExists(ctx, trafficID)
 }
 
@@ -215,7 +251,7 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
 		}
-		prepared, err := s.prepare(ctx, refs)
+		prepared, err := s.prepare(ctx, in.TaskID, refs)
 		if err != nil {
 			return err
 		}
@@ -230,7 +266,11 @@ func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef)
 		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
 			return err
 		}
-		prepared, err := s.prepare(ctx, refs)
+		var taskID int64
+		if err := tx.QueryRowContext(ctx, `SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil {
+			return err
+		}
+		prepared, err := s.prepare(ctx, taskID, refs)
 		if err != nil {
 			return err
 		}

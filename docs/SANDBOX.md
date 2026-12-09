@@ -48,20 +48,27 @@ from disposable per-task **worker** containers (`artex-worker:local`).
 ## Recording boundary for sandboxed commands
 
 The per-task egress proxy enforces destinations and writes connection audit
-lines; it does not create full HTTP exchanges in the panel's recording proxy.
+lines. When traffic capture is enabled, approved plaintext HTTP also sends a bounded exchange over a
+proxy-only Unix socket to the panel's traffic index. The runner issues a
+15-minute capability to each proxy instance and resolves that capability to
+its task over the authenticated runner API. The worker has neither the socket
+nor the capability. The panel ingress only stores exchanges; it never dials a
+target. A proxy replacement, task kill, or deletion revokes the capability.
 `agent.Worker` builds a recording-proxy environment when capture is enabled,
 but `ExecInSandbox` filters panel-supplied proxy variables before sending the
 command to the runner. The worker therefore uses the proxy variables in its
 container spec, which point at `artex-egress-<id>`, not the panel recorder.
-An approved Bash HTTP request can reach its target without a recorder exchange.
-The Phase 13 real Podman test demonstrates that boundary with a local target.
+An approved Bash HTTP request can still reach its target when ingestion is down,
+but it cannot yield complete traffic evidence. Only a complete, authenticated
+task-owned exchange may support an automated finding. Captures with query
+strings, request bodies, sensitive or unknown headers, interrupted responses,
+or bodies beyond 64 KiB are marked incomplete or rejected. The original task
+proxy remains the only final outbound dialer.
 
-Do not treat the egress JSONL log as a full request/response capture or infer
-a traffic ID from it. The existing evidence store can bind only a real recorder
-exchange; task ownership is not encoded in its current exchange index. The
-production recorder now verifies upstream TLS certificates by default. A
-task-bound recorder path and trusted provenance are required before claiming
-recorded worker HTTP or verified task findings from worker traffic.
+Do not treat the egress JSONL log or HTTPS CONNECT bytes as a full HTTP
+request/response capture. CONNECT remains an opaque tunnel. The production
+recorder continues to verify upstream TLS certificates by default. The task
+capture path does not intercept TLS or expose the global recorder to workers.
 
 ## Running with the sandbox
 

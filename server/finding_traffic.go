@@ -16,12 +16,25 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/server/perm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
 	return evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
+}
+
+func (s *Server) taskAgentEvidenceStore(taskID string) *evidence.Store {
+	store := s.evidenceStore()
+	if s.sandboxMode == sandbox.ModeRequired {
+		id, err := strconv.ParseInt(taskID, 10, 64)
+		if err != nil {
+			id = -1
+		}
+		return store.AutomatedFor(id)
+	}
+	return store
 }
 
 // Add only new optional properties; preserve edited descriptions, existing

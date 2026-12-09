@@ -35,6 +35,7 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/server/perm"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
@@ -228,6 +229,23 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.llmHealth, s.llmHealthSync = newLLMHealthRegistry(ctx, m.pg)
 	for _, o := range opts {
 		o(s)
+	}
+	if s.sandboxMode == sandbox.ModeRequired && m.traffic != nil {
+		if validator, ok := s.sandboxClient.(interface {
+			ValidateCaptureLease(context.Context, string) (string, error)
+		}); ok {
+			ln, err := m.traffic.ServeScopedIngest(filepath.Join(m.dir, "egress-ingest", "ingest.sock"), func(ctx context.Context, token string) (string, error) {
+				if !m.TrafficEnabled() {
+					return "", errors.New("traffic capture is off")
+				}
+				return validator.ValidateCaptureLease(ctx, token)
+			})
+			if err != nil {
+				log.Printf("[traffic] scoped ingest unavailable: %v", err)
+			} else {
+				go func() { <-ctx.Done(); _ = ln.Close() }()
+			}
+		}
 	}
 	s.engine.SetKillSwitchConfig(dataDir, s.execPriv)
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)

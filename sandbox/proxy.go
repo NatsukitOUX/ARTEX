@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -20,6 +21,7 @@ import (
 // backed by the same EgressPolicy (allowlist + DNS pinning + JSONL audit log).
 type EgressProxy struct {
 	Policy     *EgressPolicy
+	Capture    ExchangeSink // optional proxy-only delivery; never dials a target
 	httpServer *http.Server
 	httpLn     net.Listener
 	socksLn    net.Listener
@@ -112,6 +114,26 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.RequestURI = ""
 	outReq.Header.Del("Proxy-Connection")
 	outReq.Header.Del("Proxy-Authorization")
+	var capture ScopedExchange
+	var requestBytes, responseBytes boundedCapture
+	if p.Capture != nil && r.URL.Scheme == "http" {
+		id, idErr := newScopedExchangeID()
+		if idErr == nil {
+			reqHeaders, sensitive := safeCaptureHeaders(outReq.Header)
+			captureURL := *r.URL
+			captureURL.User = nil
+			captureURL.RawQuery = ""
+			captureURL.ForceQuery = false
+			capture = ScopedExchange{ID: id, Method: r.Method, URL: captureURL.String(), RequestHeaders: reqHeaders}
+			capture.Complete = !sensitive && r.URL.RawQuery == "" && r.URL.User == nil && r.ContentLength == 0
+			if !capture.Complete {
+				capture.Reason = "sensitive or nonempty request"
+			}
+			if outReq.Body != nil {
+				outReq.Body = io.NopCloser(io.TeeReader(outReq.Body, &requestBytes))
+			}
+		}
+	}
 
 	tr := &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
@@ -121,6 +143,12 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		if capture.ID != "" {
+			capture.Complete = false
+			capture.Reason = "upstream HTTP error"
+			capture.RequestBody = nil
+			_ = p.Capture.Capture(context.WithoutCancel(r.Context()), capture)
+		}
 		p.Policy.logDecision(host, port, addr.String(), "http", "error", 0)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -132,8 +160,52 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	n, _ := io.Copy(w, resp.Body)
+	var output io.Writer = w
+	if capture.ID != "" {
+		output = io.MultiWriter(w, &responseBytes)
+	}
+	n, copyErr := io.Copy(output, resp.Body)
+	if capture.ID != "" {
+		capture.Status = resp.StatusCode
+		var responseSensitive bool
+		capture.ResponseHeaders, responseSensitive = safeCaptureHeaders(resp.Header)
+		if responseSensitive {
+			capture.Complete = false
+			capture.Reason = "sensitive response header"
+		}
+		if capture.Complete {
+			capture.RequestBody = requestBytes.Bytes()
+		}
+		capture.ResponseBody = responseBytes.Bytes()
+		if requestBytes.overflow || responseBytes.overflow || copyErr != nil || n != resp.ContentLength && resp.ContentLength >= 0 {
+			capture.Complete = false
+			capture.Reason = "truncated or interrupted HTTP body"
+		}
+		if !capture.Complete {
+			capture.RequestBody = nil
+		}
+		_ = p.Capture.Capture(context.WithoutCancel(r.Context()), capture)
+	}
 	p.Policy.logDecision(host, port, addr.String(), "http", "allow", n)
+}
+
+type boundedCapture struct {
+	bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedCapture) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := MaxCaptureBody - b.Len()
+	if remaining < n {
+		b.overflow = true
+		if remaining > 0 {
+			_, _ = b.Buffer.Write(p[:remaining])
+		}
+		return n, nil
+	}
+	_, _ = b.Buffer.Write(p)
+	return n, nil
 }
 
 // ServeSOCKS5 accepts RFC 1928 SOCKS5 TCP CONNECT connections on ln using the same Policy.

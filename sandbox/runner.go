@@ -50,6 +50,7 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec", rs.withAuth(rs.handleExec))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/kill", rs.withAuth(rs.handleKill))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}", rs.withAuth(rs.handleDelete))
+	rs.mux.HandleFunc("POST /v1/capture/validate", rs.withAuth(rs.handleCaptureValidate))
 	return rs, nil
 }
 
@@ -89,6 +90,29 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRunnerJSON(w, http.StatusOK, resp)
+}
+
+func (rs *RunnerServer) handleCaptureValidate(w http.ResponseWriter, r *http.Request) {
+	validator, ok := rs.backend.(interface{ ValidateCaptureLease(string) (string, bool) })
+	if !ok {
+		writeRunnerErr(w, http.StatusNotFound, "capture unavailable")
+		return
+	}
+	var in struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256)).Decode(&in); err != nil {
+		writeRunnerErr(w, http.StatusBadRequest, "invalid capture token")
+		return
+	}
+	taskID, valid := validator.ValidateCaptureLease(in.Token)
+	if !valid {
+		writeRunnerErr(w, http.StatusUnauthorized, "invalid capture token")
+		return
+	}
+	writeRunnerJSON(w, http.StatusOK, struct {
+		TaskID string `json:"task_id"`
+	}{taskID})
 }
 
 func (rs *RunnerServer) handleExec(w http.ResponseWriter, r *http.Request) {

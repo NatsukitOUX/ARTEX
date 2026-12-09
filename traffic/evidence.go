@@ -21,6 +21,8 @@ import (
 // remove a blob between its index lookup and its evidence copy.
 type EvidenceExchange struct {
 	ID, URL, Method, ContentType string
+	OwnerTaskID                  string
+	Scoped, Complete             bool
 	TS                           int64
 	Status                       int
 	ReqHead, RespHead            string
@@ -65,6 +67,11 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 
 func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
+	owner, scoped, err := t.ScopedOwner(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	e.Scoped, e.OwnerTaskID, e.Complete = scoped, owner.TaskID, owner.Complete
 	var legacy string
 	if err := t.db.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?`, id).
 		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
@@ -72,7 +79,7 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 	}
 	var req, resp []byte
 	var reqBlob, respBlob sql.NullString
-	err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
+	err = t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
 		Scan(&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && legacy != "" {
 		if !filepath.IsLocal(legacy) {

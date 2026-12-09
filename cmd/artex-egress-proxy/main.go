@@ -51,6 +51,9 @@ func main() {
 		policy.Never = append(policy.Never, pfx.Masked())
 	}
 	proxy := sandbox.NewEgressProxy(policy)
+	if socket, token := strings.TrimSpace(os.Getenv("ARTEX_INGEST_SOCKET")), strings.TrimSpace(os.Getenv("ARTEX_INGEST_TOKEN")); socket != "" && token != "" {
+		proxy.Capture = sandbox.NewUnixExchangeSink(socket, token)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/capture"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/traffic/rewrite"
@@ -50,6 +51,47 @@ func evidenceFixture(t *testing.T) (*Store, db.RecordFindingInput, string) {
 	store := New(pg, tr, filepath.Join(dir, "evidence"))
 	in := db.RecordFindingInput{TaskID: task.ID, ExplorationID: task.ExplorationID, Worker: "test", VulnClass: "TEST", Name: "Evidence fixture", Severity: "low", Summary: "local test"}
 	return store, in, dir
+}
+
+func TestScopedEvidenceOwnerAndCompleteness(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx := context.Background()
+	e := capture.Exchange{ID: "scoped-11111111111111111111111111111111", Method: "GET", URL: "http://synthetic.test/proof", Status: 200,
+		ResponseBody: []byte("PHASE15_SYNTHETIC_PROOF"), Complete: true}
+	if _, err := s.Traffic.RecordScoped(ctx, fmt.Sprint(in.TaskID), e); err != nil {
+		t.Fatal(err)
+	}
+	auto := s.Automated()
+	ref := []db.TrafficRef{{TrafficID: e.ID, Role: "proof"}}
+	recorded, err := auto.Record(ctx, in, ref)
+	if err != nil || len(recorded.Traffic.Bindings) != 1 {
+		t.Fatalf("owned binding: %+v %v", recorded, err)
+	}
+	bound, err := auto.Bind(ctx, recorded.FindingID, ref)
+	if err != nil || len(bound.Bindings) != 1 {
+		t.Fatalf("idempotent bind: %+v %v", bound, err)
+	}
+	other, err := s.DB.CreateTask("other scoped evidence", "local", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.DB.DeleteFindingsByTask(other.ID); _ = s.DB.DeleteTask(other.ID) })
+	in.TaskID, in.ExplorationID = other.ID, other.ExplorationID
+	if _, err := auto.Record(ctx, in, ref); err == nil {
+		t.Fatal("cross-task record accepted")
+	}
+	incomplete := e
+	incomplete.ID, incomplete.Complete, incomplete.Reason = "scoped-22222222222222222222222222222222", false, "interrupted"
+	if _, err := s.Traffic.RecordScoped(ctx, fmt.Sprint(other.ID), incomplete); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auto.Record(ctx, in, []db.TrafficRef{{TrafficID: incomplete.ID}}); err == nil {
+		t.Fatal("incomplete record accepted")
+	}
+	seedExchange(t, s, "manual-legacy", []byte("manual"), false)
+	if _, err := auto.Record(ctx, in, []db.TrafficRef{{TrafficID: "manual-legacy"}}); err == nil {
+		t.Fatal("unowned automated record accepted")
+	}
 }
 
 func seedExchange(t *testing.T, s *Store, id string, body []byte, spill bool) {
@@ -493,7 +535,7 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 	if _, err := tr.DB().Exec(`DROP TABLE exchange_rewrites`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.prepare(ctx, []db.TrafficRef{{TrafficID: plainID, Role: "proof"}}); err == nil || !strings.Contains(err.Error(), "rewrite provenance") {
+	if _, err := store.prepare(ctx, 0, []db.TrafficRef{{TrafficID: plainID, Role: "proof"}}); err == nil || !strings.Contains(err.Error(), "rewrite provenance") {
 		t.Fatalf("prepare with broken exchange_rewrites = %v, want rewrite provenance error", err)
 	}
 }
