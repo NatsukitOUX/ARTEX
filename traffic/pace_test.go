@@ -28,7 +28,9 @@ func startProxy(t *testing.T, extra ...mproxy.Addon) (*Traffic, *sink, string) {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	tr, err := Open(t.TempDir(), addr)
+	// These legacy stream/replay fixtures use httptest's untrusted TLS leaf.
+	// Production Open verifies the upstream certificate.
+	tr, err := OpenWithUpstreamVerification(t.TempDir(), addr, false)
 	if err != nil {
 		t.Fatal(err)
 	}

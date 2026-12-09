@@ -21,10 +21,11 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 )
 
-func newNativeReceiptTestServer(t *testing.T) *Server {
+func newNativeReceiptTestServer(t *testing.T, untrustedLocalTLS ...bool) *Server {
 	t.Helper()
 	addr := recordingProxyTestAddr(t)
-	tr, err := traffic.Open(t.TempDir(), addr)
+	verifyUpstream := len(untrustedLocalTLS) == 0 || !untrustedLocalTLS[0]
+	tr, err := traffic.OpenWithUpstreamVerification(t.TempDir(), addr, verifyUpstream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +299,7 @@ func TestNativeHTTPReceiptConcurrentTLS(t *testing.T) {
 	previous := egress.CurrentProfile()
 	t.Cleanup(func() { egress.SetProfile(previous) })
 	egress.SetProfile(egress.Profile{Name: "test", RPS: 1000, Burst: 8, MaxGlobal: 8, MaxPerHost: 8})
-	s := newNativeReceiptTestServer(t)
+	s := newNativeReceiptTestServer(t, true)
 	entered := make(chan int32, 2)
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })

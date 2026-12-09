@@ -45,6 +45,24 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
    names. Logs one JSON line per connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
 
+## Recording boundary for sandboxed commands
+
+The per-task egress proxy enforces destinations and writes connection audit
+lines; it does not create full HTTP exchanges in the panel's recording proxy.
+`agent.Worker` builds a recording-proxy environment when capture is enabled,
+but `ExecInSandbox` filters panel-supplied proxy variables before sending the
+command to the runner. The worker therefore uses the proxy variables in its
+container spec, which point at `artex-egress-<id>`, not the panel recorder.
+An approved Bash HTTP request can reach its target without a recorder exchange.
+The Phase 13 real Podman test demonstrates that boundary with a local target.
+
+Do not treat the egress JSONL log as a full request/response capture or infer
+a traffic ID from it. The existing evidence store can bind only a real recorder
+exchange; task ownership is not encoded in its current exchange index. The
+production recorder now verifies upstream TLS certificates by default. A
+task-bound recorder path and trusted provenance are required before claiming
+recorded worker HTTP or verified task findings from worker traffic.
+
 ## Running with the sandbox
 
 The runner, worker and proxy are part of `docker-compose.yml` and

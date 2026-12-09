@@ -31,11 +31,17 @@ func TestPodmanRecordingChainProbe(t *testing.T) {
 	}
 	ctx := t.Context()
 	var hits atomic.Int32
+	var unrecordedHits atomic.Int32
 	targetListener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/phase13-normal-worker-path" {
+			unrecordedHits.Add(1)
+			_, _ = w.Write([]byte("PHASE13_NORMAL_PATH"))
+			return
+		}
 		if r.URL.Path != "/phase12-condition" {
 			http.NotFound(w, r)
 			return
@@ -116,6 +122,16 @@ func TestPodmanRecordingChainProbe(t *testing.T) {
 	})
 	if err != nil || identity.ExitCode != 0 || !strings.Contains(identity.Stdout, "10001\n10001\n10001:10001 700") || !strings.Contains(identity.Stdout, "NoNewPrivs:\t1") || !strings.Contains(identity.Stdout, "CapEff:\t0000000000000000") || !strings.Contains(identity.Stdout, "2147483648\n512\n200000 100000") {
 		t.Fatalf("worker identity or limits changed: result=%+v err=%v", identity, err)
+	}
+	standard, err := client.Exec(ctx, taskID, ExecRequest{
+		Argv:    []string{"curl", "-sS", "-m", "10", target.URL + "/phase13-normal-worker-path"},
+		Workdir: "/workspace", TimeoutMS: 15000, ScopeCIDRs: []string{ip + "/32"},
+	})
+	if err != nil || standard.ExitCode != 0 || !strings.Contains(standard.Stdout, "PHASE13_NORMAL_PATH") || unrecordedHits.Load() != 1 {
+		t.Fatalf("normal worker egress did not reach synthetic target: result=%+v err=%v hits=%d", standard, err, unrecordedHits.Load())
+	}
+	if count, err := recorder.Count(); err != nil || count != 0 {
+		t.Fatalf("normal worker egress unexpectedly used recorder: count=%d err=%v", count, err)
 	}
 	proxyURL := "http://" + recorderAddr
 	result, err := client.Exec(ctx, taskID, ExecRequest{

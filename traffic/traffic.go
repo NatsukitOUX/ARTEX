@@ -301,6 +301,21 @@ type Traffic struct {
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
+	return OpenWithUpstreamVerification(dir, addr, true)
+}
+
+// OpenWithUpstreamVerification exists for synthetic fixtures with untrusted
+// local certificates. Production callers must use Open, which verifies the
+// target's upstream certificate. A false value should never be used for a
+// network-facing recorder.
+func OpenWithUpstreamVerification(dir, addr string, verifyUpstream bool) (*Traffic, error) {
+	if !verifyUpstream {
+		host, _, err := net.SplitHostPort(addr)
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil || !ip.IsLoopback() {
+			return nil, errors.New("unverified upstream TLS is restricted to a loopback fixture listener")
+		}
+	}
 	// A symlinked dir or _ca, or a symlinked or hard-linked CA file, would lead
 	// the writes below and go-mitmproxy's own out of dir: refuse it before anything
 	// is created (cakey_unix.go).
@@ -358,7 +373,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	}
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
-		SslInsecure: true,
+		SslInsecure: !verifyUpstream,
 		NewCaFunc:   func() (cert.CA, error) { return ca, nil },
 	})
 	if err != nil {
