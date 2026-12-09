@@ -38,6 +38,8 @@ func newFakeProxyDocker(t *testing.T) (*DockerBackend, *fakeProxyDocker) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		switch r.Method + " " + r.URL.Path {
+		case "GET /version":
+			_, _ = w.Write([]byte(`{"Components":[{"Name":"Docker Engine"}]}`))
 		case "GET /networks":
 			if f.nets == "" {
 				w.WriteHeader(http.StatusInternalServerError)

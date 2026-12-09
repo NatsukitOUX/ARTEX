@@ -21,6 +21,13 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    `--pids-limit 512`, `--memory 2g`, `--cpus 2`, bounded `tmpfs` on `/tmp` and
    `/home/exec`, mounted **only** with `/app/data/tasks/<id>:/workspace:rw`, and
    attached **only** to the per-task `internal: true` network `artex-task-<id>`.
+
+   On Podman 5.4, the runner uses [Podman's `U` tmpfs ownership option](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#mounttypetype-type-specific-option) for the
+   private `0700` scratch mounts. Podman rejects the Docker `uid=10001,gid=10001`
+   tmpfs syntax. The runner detects `Podman Engine` through the engine version
+   endpoint and retains Docker's numeric ownership options for Docker Engine.
+   The worker user, mount sizes, `noexec` pycache mounts, and isolation settings
+   are the same on both engines.
 4. **`artex-egress-<id>` (`artex-egress-proxy:local`)**: Attached to
    `artex-task-<id>` and `egress-net`. Enforces the task's domain suffix and CIDR
    allowlists (deny by default, blocking RFC1918, loopback, link-local, metadata

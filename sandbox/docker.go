@@ -156,6 +156,45 @@ func (b *DockerBackend) Ping(ctx context.Context) error {
 	return nil
 }
 
+// podmanEngine identifies the runtime before choosing tmpfs ownership syntax.
+// Docker accepts uid/gid mount options; Podman 5.4 accepts U instead, including
+// through its Docker-compatible create endpoint. An unreadable version fails
+// closed rather than submitting a worker with unowned private scratch space.
+func (b *DockerBackend) podmanEngine(ctx context.Context) (bool, error) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/version", nil)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return false, fmt.Errorf("%w: engine version HTTP %d", ErrDockerUnavailable, resp.StatusCode)
+	}
+	var version struct {
+		Components []struct{ Name string } `json:"Components"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&version); err != nil {
+		return false, fmt.Errorf("%w: decode engine version: %v", ErrDockerUnavailable, err)
+	}
+	for _, component := range version.Components {
+		if component.Name == "Podman Engine" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func privateWorkerTmpfs(podman bool) (home, pycache string) {
+	home = fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID)
+	pycache = fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID)
+	if podman {
+		// Podman 5.4's U assigns the mount to the configured container user.
+		// Its --tmpfs parser rejects uid= and gid=, including via the Docker API.
+		home = "rw,nosuid,size=128m,mode=0700,U"
+		pycache = "rw,noexec,nosuid,size=64m,mode=0700,U"
+	}
+	return
+}
+
 // WorkerCount returns the number of tracked task workers.
 func (b *DockerBackend) WorkerCount() int {
 	b.mu.Lock()
@@ -761,6 +800,11 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 	// Create worker container strictly matching CONTRACT.md §4.
 	if tc.workerID == "" {
+		podman, err := b.podmanEngine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		privateTmpfs, pycacheTmpfs := privateWorkerTmpfs(podman)
 		b.removeContainer(ctx, workerName)
 		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
 		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
@@ -803,10 +847,10 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				// the prebuilt stdlib entries stay on the read-only rootfs.
 				"Tmpfs": map[string]string{
 					"/tmp":                             "rw,noexec,nosuid,size=512m",
-					"/home/exec":                       fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
-					WorkerPycachePrefix + "/workspace": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
-					WorkerPycachePrefix + "/tmp":       fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
-					WorkerPycachePrefix + "/home/exec": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
+					"/home/exec":                       privateTmpfs,
+					WorkerPycachePrefix + "/workspace": pycacheTmpfs,
+					WorkerPycachePrefix + "/tmp":       pycacheTmpfs,
+					WorkerPycachePrefix + "/home/exec": pycacheTmpfs,
 				},
 				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
 				"NetworkMode": netName,

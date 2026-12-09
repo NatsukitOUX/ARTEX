@@ -28,6 +28,8 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
+		case "GET /version":
+			_, _ = w.Write([]byte(`{"Components":[{"Name":"Docker Engine"}]}`))
 		case "GET /networks/artex-task-6":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Labels": labels})
 		case "GET /networks/egress-net":

@@ -82,6 +82,24 @@ func TestChatGPTPlanGuardedRunAuthorization(t *testing.T) {
 	if _, err := d.ResolveChatGPTPlanTaskRun(ctx, run, task.ID, "ARTEX", 3); err != nil {
 		t.Fatalf("bound task rejected: %v", err)
 	}
+	// A fresh database handle models process recovery: the task binding is
+	// persisted and still requires the original principal and session.
+	restarted, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.ResolveChatGPTPlanTaskRun(ctx, run, task.ID, "ARTEX", 3); err != nil {
+		t.Fatalf("restart lost task authorization: %v", err)
+	}
+	if _, err := restarted.ResolveChatGPTPlanTaskRun(ctx, run, task.ID, "other", 3); !errors.Is(err, ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("restart accepted another principal: %v", err)
+	}
+	if _, err := restarted.ResolveChatGPTPlanTaskRun(ctx, run, task.ID+1, "ARTEX", 3); !errors.Is(err, ErrChatGPTPlanRunUnauthorized) {
+		t.Fatalf("restart accepted another task: %v", err)
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_model_profiles SET model='different-model' WHERE id=$1`, p.ID); err != nil {
 		t.Fatal(err)
 	}

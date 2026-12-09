@@ -39,7 +39,7 @@ func TestArtexPotArtifactClassesStayContained(t *testing.T) {
 	_ = os.Chmod(wsRoot, 0o755)
 	_ = os.Chmod(auditRoot, 0o755)
 	backend := NewDockerBackend(DockerConfig{
-		SocketPath:        "/var/run/docker.sock",
+		SocketPath:        os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"),
 		WorkerImage:       DefaultWorkerImage,
 		ProxyImage:        DefaultProxyImage,
 		WorkspaceRoot:     wsRoot,
@@ -57,6 +57,13 @@ func TestArtexPotArtifactClassesStayContained(t *testing.T) {
 	taskA := fmt.Sprintf("artexpot-a-%d", time.Now().Unix()%100000)
 	taskB := fmt.Sprintf("artexpot-b-%d", time.Now().Unix()%100000)
 	t.Cleanup(func() {
+		// Rootless Podman maps worker uid 10001 to a subordinate host uid.
+		// Restore only this disposable workspace's directory traversal so
+		// testing.TempDir can remove files created by the worker.
+		_, _ = backend.Exec(context.Background(), taskA, ExecRequest{
+			Argv:    []string{"find", "/workspace", "-type", "d", "-exec", "chmod", "0777", "{}", "+"},
+			Workdir: "/workspace", TimeoutMS: 15000,
+		})
 		_ = backend.Delete(context.Background(), taskA)
 		_ = backend.Delete(context.Background(), taskB)
 		backend.removeNetwork(context.Background(), "artex-test-egress-net")

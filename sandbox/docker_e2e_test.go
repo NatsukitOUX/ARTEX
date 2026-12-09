@@ -3,9 +3,13 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -41,6 +45,16 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	if err := backend.Ping(ctx); err != nil {
 		t.Fatalf("docker ping failed: %v", err)
 	}
+	runner, err := NewRunnerServer("phase11-disposable-runner-token", "phase11", backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerHTTP := httptest.NewServer(runner.Handler())
+	defer runnerHTTP.Close()
+	client := NewClient(runnerHTTP.URL, "phase11-disposable-runner-token")
+	if health, err := client.Health(ctx); err != nil || !health.OK {
+		t.Fatalf("runner health: %+v %v", health, err)
+	}
 
 	taskA := fmt.Sprintf("e2ea-%d", time.Now().Unix()%100000)
 	taskB := fmt.Sprintf("e2eb-%d", time.Now().Unix()%100000)
@@ -71,9 +85,31 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	}
 
 	// 1) UID/GID 10001, read-only rootfs, no keys/config/DB env.
-	res, err := backend.Exec(ctx, taskA, ExecRequest{
+	res, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv: []string{"bash", "-c", `
 			id -u; id -g
+			grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 39
+			grep -Eq '^CapEff:[[:space:]]+0000000000000000$' /proc/self/status || exit 40
+			grep -Eq '^CapBnd:[[:space:]]+0000000000000000$' /proc/self/status || exit 41
+			echo PRIVILEGES_DROPPED
+			[ "$(cat /sys/fs/cgroup/memory.max)" = '2147483648' ] || exit 36
+			[ "$(cat /sys/fs/cgroup/pids.max)" = '512' ] || exit 37
+			[ "$(cat /sys/fs/cgroup/cpu.max)" = '200000 100000' ] || exit 38
+			echo CGROUP_LIMITS
+			for path in /home/exec /usr/local/lib/artex-pycache/workspace /usr/local/lib/artex-pycache/tmp /usr/local/lib/artex-pycache/home/exec; do
+				[ "$(stat -c '%u:%g %a' "$path")" = '10001:10001 700' ] || exit 31
+				touch "$path/owner-probe" || exit 32
+				rm "$path/owner-probe"
+			done
+			echo PRIVATE_TMPFS_OWNED
+			for path in /usr/local/lib/artex-pycache/workspace /usr/local/lib/artex-pycache/tmp /usr/local/lib/artex-pycache/home/exec; do
+				findmnt -no OPTIONS -T "$path" | grep -qw noexec || exit 33
+			done
+			for path in /tmp /home/exec /usr/local/lib/artex-pycache/workspace /usr/local/lib/artex-pycache/tmp /usr/local/lib/artex-pycache/home/exec; do
+				findmnt -no OPTIONS -T "$path" | grep -qw nosuid || exit 34
+			done
+			findmnt -no OPTIONS -T /tmp | grep -qw noexec || exit 35
+			echo PYCACHE_NOEXEC
 			test ! -e /app/keys/jwt.key && echo "NO_JWT_KEY"
 			test ! -e /app/keys/secret.key && echo "NO_SECRET_KEY"
 			test ! -e /app/config.json && echo "NO_CONFIG_JSON"
@@ -87,14 +123,14 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 		t.Fatalf("exec containment check failed: %v", err)
 	}
 	t.Logf("worker containment stdout:\n%s", res.Stdout)
-	for _, want := range []string{"10001", "NO_JWT_KEY", "NO_SECRET_KEY", "NO_CONFIG_JSON", "ROOTFS_RO", "ENV_CLEAN"} {
+	for _, want := range []string{"10001", "PRIVILEGES_DROPPED", "CGROUP_LIMITS", "PRIVATE_TMPFS_OWNED", "PYCACHE_NOEXEC", "NO_JWT_KEY", "NO_SECRET_KEY", "NO_CONFIG_JSON", "ROOTFS_RO", "ENV_CLEAN"} {
 		if !strings.Contains(res.Stdout, want) {
 			t.Fatalf("missing containment assertion %q in stdout:\n%s\nstderr:\n%s", want, res.Stdout, res.Stderr)
 		}
 	}
 
 	// 2) Cannot reach metadata (169.254.169.254), arbitrary IP (1.1.1.1), SOCKS5, or direct IP bypass.
-	netRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	netRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv: []string{"bash", "-c", fmt.Sprintf(`
 			code_imds=$(curl -sS -m 5 -o /dev/null -w '%%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null || echo "ERR")
 			echo "IMDS=$code_imds"
@@ -130,6 +166,36 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	if !strings.Contains(netRes.Stdout, "DIRECT=BLOCKED") {
 		t.Fatalf("worker bypassed proxy via direct IP: %s", netRes.Stdout)
 	}
+	// An explicitly selected local host address is a synthetic target. The
+	// proxy must pass only this approved address and audit the connection.
+	if targetIP := os.Getenv("ARTEX_SANDBOX_TEST_TARGET_IP"); targetIP != "" {
+		if net.ParseIP(targetIP) == nil || net.ParseIP(targetIP).IsLoopback() {
+			t.Fatalf("test target must be a non-loopback local IP, got %q", targetIP)
+		}
+		listener, err := net.Listen("tcp", net.JoinHostPort(targetIP, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var targetHits atomic.Int32
+		target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write([]byte("PHASE11_SYNTHETIC_HTTP"))
+		}))
+		target.Listener = listener
+		target.Start()
+		defer target.Close()
+		allowed, err := client.Exec(ctx, taskA, ExecRequest{
+			Argv:    []string{"curl", "-sS", "-m", "8", "--proxy", "http://artex-egress-" + taskA + ":3128", target.URL + "/synthetic"},
+			Workdir: "/workspace", TimeoutMS: 15000, ScopeCIDRs: []string{targetIP + "/32"},
+		})
+		if err != nil || allowed.ExitCode != 0 || !strings.Contains(allowed.Stdout, "PHASE11_SYNTHETIC_HTTP") || targetHits.Load() != 1 {
+			t.Fatalf("approved synthetic HTTP: result=%+v err=%v hits=%d", allowed, err, targetHits.Load())
+		}
+		logBytes, err := os.ReadFile(filepath.Join(taskAAuditDir, "egress.jsonl"))
+		if err != nil || !strings.Contains(string(logBytes), `"decision":"allow"`) || !strings.Contains(string(logBytes), targetIP) {
+			t.Fatalf("synthetic HTTP not audited: err=%v log=%s", err, logBytes)
+		}
+	}
 
 	// 2b) Tamper-proof audit log: proxy writes to proxy-only /audit/egress.jsonl,
 	//     and worker cannot see, truncate, or forge it.
@@ -141,7 +207,7 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	if !strings.Contains(string(auditBefore), `"decision":"deny"`) || !strings.Contains(string(auditBefore), `"169.254.169.254"`) || !strings.Contains(string(auditBefore), `"1.1.1.1"`) {
 		t.Fatalf("unexpected proxy-only egress.jsonl contents:\n%s", string(auditBefore))
 	}
-	tamperRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	tamperRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv: []string{"bash", "-c", `
 			test ! -e /audit/egress.jsonl && echo "NO_AUDIT_MOUNT"
 			test ! -e /workspace/egress.jsonl && echo "NO_WS_AUDIT"
@@ -163,7 +229,7 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	}
 
 	// 3) Cannot see another task's workspace.
-	wsRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	wsRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv: []string{"bash", "-c", fmt.Sprintf(`
 			echo "TASK_A_DATA" > /workspace/a.txt
 			test ! -e /workspace/secret-b.txt && echo "NO_TASK_B_IN_WS"
@@ -183,7 +249,7 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	//     the reviewed source, is not loaded, and the stdlib cache comes from the image.
 	//     A user-site .pth does not run. The -E runs ignore the worker env and prove
 	//     the fixtures are live.
-	pycRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	pycRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv: []string{"bash", "-c", `
 			mkdir -p /workspace/pyc && cd /workspace/pyc
 			printf "print('GOOD')\n" > mod.py
@@ -247,7 +313,7 @@ open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._co
 
 	doneCh := make(chan ExecResponse, 1)
 	go func() {
-		r, _ := backend.Exec(ctx, taskA, ExecRequest{
+		r, _ := client.Exec(ctx, taskA, ExecRequest{
 			Argv: []string{"bash", "-c", `
 				rm -rf /tmp/.artex-pgids /tmp/* 2>/dev/null || true
 				setsid sh -c 'sleep 300' </dev/null >/dev/null 2>&1 &
@@ -272,7 +338,7 @@ open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._co
 	}
 
 	killStart := time.Now()
-	if err := backend.Kill(ctx, taskA); err != nil {
+	if _, err := client.Kill(ctx, taskA); err != nil {
 		t.Fatalf("Kill(%s) failed: %v", taskA, err)
 	}
 	select {
@@ -287,7 +353,7 @@ open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._co
 	t.Logf("adversarial kill-switch (setsid + rm /tmp + nohup + trap-TERM daemon + egress loop) completed in %s", killElapsed)
 
 	// Verify ZERO non-PID-1 uid-10001 processes remain in the worker container (excluding our ps check itself).
-	psRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	psRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv:      []string{"bash", "-c", `ps -eo pid=,uid=,stat=,comm= | awk '$1 != 1 && $2 == 10001 && $3 !~ /^[ZX]/ && $4 != "artex-exec-wrap" && $4 != "bash" && $4 != "ps" && $4 != "awk" { print }'`},
 		Workdir:   "/workspace",
 		TimeoutMS: 15000,
@@ -309,7 +375,7 @@ open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._co
 	t.Logf("post-Kill egress audit lines stable at %d (zero post-Kill egress)", linesSettled)
 
 	// Reuse same container + workspace after Kill.
-	reuseRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	reuseRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv:      []string{"bash", "-c", "cat /workspace/a.txt"},
 		Workdir:   "/workspace",
 		TimeoutMS: 15000,
@@ -324,7 +390,7 @@ open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._co
 	backend.mu.Unlock()
 	backend.removeContainer(ctx, deadWorkerID)
 
-	recRes, err := backend.Exec(ctx, taskA, ExecRequest{
+	recRes, err := client.Exec(ctx, taskA, ExecRequest{
 		Argv:      []string{"bash", "-c", "cat /workspace/a.txt"},
 		Workdir:   "/workspace",
 		TimeoutMS: 15000,
@@ -334,7 +400,7 @@ open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._co
 	}
 
 	// 5) Delete removes containers/network while keeping evidence and audit log on disk.
-	if err := backend.Delete(ctx, taskA); err != nil {
+	if _, err := client.Delete(ctx, taskA); err != nil {
 		t.Fatalf("Delete(%s) failed: %v", taskA, err)
 	}
 	if raw, err := os.ReadFile(filepath.Join(wsRoot, taskA, "a.txt")); err != nil || strings.TrimSpace(string(raw)) != "TASK_A_DATA" {

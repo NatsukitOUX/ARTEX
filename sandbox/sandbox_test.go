@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -538,6 +539,8 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
+		case r.Method == http.MethodGet && p == "/version":
+			_, _ = w.Write([]byte(`{"Components":[{"Name":"Docker Engine"}]}`))
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/artex-task-"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Internal": true,
@@ -610,9 +613,25 @@ func TestDockerBackendWorkerPythonBytecodeEnv(t *testing.T) {
 	var mu sync.Mutex
 	var workerEnv []string
 	var workerTmpfs map[string]string
+	var workerSpec struct {
+		User       string
+		HostConfig struct {
+			ReadonlyRootfs bool
+			CapDrop        []string
+			SecurityOpt    []string
+			PidsLimit      int64
+			Memory         int64
+			NanoCpus       int64
+			NetworkMode    string
+			Binds          []string
+			Tmpfs          map[string]string
+		}
+	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
+		case r.Method == http.MethodGet && p == "/version":
+			_, _ = w.Write([]byte(`{"Components":[{"Name":"Docker Engine"}]}`))
 		case r.Method == http.MethodGet && p == "/networks":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"Name": "egress-net", "Driver": "bridge", "IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1"}}}},
@@ -629,12 +648,25 @@ func TestDockerBackendWorkerPythonBytecodeEnv(t *testing.T) {
 			if strings.HasPrefix(r.URL.Query().Get("name"), "artex-worker-") {
 				var spec struct {
 					Env        []string
-					HostConfig struct{ Tmpfs map[string]string }
+					User       string
+					HostConfig struct {
+						ReadonlyRootfs bool
+						CapDrop        []string
+						SecurityOpt    []string
+						PidsLimit      int64
+						Memory         int64
+						NanoCpus       int64
+						NetworkMode    string
+						Binds          []string
+						Tmpfs          map[string]string
+					}
 				}
 				_ = json.NewDecoder(r.Body).Decode(&spec)
 				mu.Lock()
 				workerEnv = spec.Env
 				workerTmpfs = spec.HostConfig.Tmpfs
+				workerSpec.User = spec.User
+				workerSpec.HostConfig = spec.HostConfig
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "worker-1"})
 				return
@@ -670,7 +702,16 @@ func TestDockerBackendWorkerPythonBytecodeEnv(t *testing.T) {
 	mu.Lock()
 	env := workerEnv
 	tmpfs := workerTmpfs
+	spec := workerSpec
 	mu.Unlock()
+	if spec.User != "10001:10001" || !spec.HostConfig.ReadonlyRootfs ||
+		!slices.Equal(spec.HostConfig.CapDrop, []string{"ALL"}) ||
+		!slices.Equal(spec.HostConfig.SecurityOpt, []string{"no-new-privileges:true"}) ||
+		spec.HostConfig.PidsLimit != 512 || spec.HostConfig.Memory != 2<<30 ||
+		spec.HostConfig.NanoCpus != 2_000_000_000 || spec.HostConfig.NetworkMode != "artex-task-tpy" ||
+		len(spec.HostConfig.Binds) != 1 || !strings.HasSuffix(spec.HostConfig.Binds[0], ":/workspace:rw") {
+		t.Fatalf("worker isolation spec changed: %+v", spec)
+	}
 	for _, want := range []string{
 		"PYTHONPYCACHEPREFIX=/usr/local/lib/artex-pycache",
 		"PYTHONDONTWRITEBYTECODE=1",

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -258,6 +259,27 @@ func TestChatGPTPlanRealEngineSyntheticLifecycle(t *testing.T) {
 	s.engine.SetReadiness(func() bool { return true })
 	s.engine.Run(ctx, task)
 	approvalID := phase10PendingApproval(t, m.pg, task.ID, "fixture_record_fact")
+	// The pending approval is durable: a fresh process connection still sees it
+	// as pending before the operator decides. Recovery must not auto-approve it.
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recoveredStatus string
+	if err := recovered.QueryRowContext(ctx, `SELECT status FROM intercept_pending WHERE id=$1 AND task_id=$2`, approvalID, task.ID).Scan(&recoveredStatus); err != nil {
+		_ = recovered.Close()
+		t.Fatal(err)
+	}
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if recoveredStatus != "pending" {
+		t.Fatalf("restart connection saw approval status %q", recoveredStatus)
+	}
 	if writes.Load() != 0 {
 		t.Fatal("synthetic graph write ran before approval")
 	}

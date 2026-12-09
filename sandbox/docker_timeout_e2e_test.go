@@ -28,7 +28,7 @@ func TestDockerTimeoutRemovesDetachedChild(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	b := NewDockerBackend(DockerConfig{WorkspaceRoot: ws, HostWorkspaceRoot: ws, AuditRoot: au, HostAuditRoot: au,
+	b := NewDockerBackend(DockerConfig{SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkspaceRoot: ws, HostWorkspaceRoot: ws, AuditRoot: au, HostAuditRoot: au,
 		TaskNetPrefix: "artex-test-task-", EgressNet: egressNet})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -48,7 +48,9 @@ func TestDockerTimeoutRemovesDetachedChild(t *testing.T) {
 child="import time; f=open('/workspace/timeout-canary','ab',buffering=0); [(f.write(b'x'),time.sleep(.05)) for _ in range(200)]"
 subprocess.Popen([sys.executable,'-c',child],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 time.sleep(10)`
-	res, err := b.Exec(ctx, id, ExecRequest{Argv: []string{"python3", "-c", script}, Workdir: "/workspace", TimeoutMS: 1000})
+	// Give a loaded rootless engine time to launch the child before the wrapper's
+	// deadline. The child itself runs for ten seconds, so it must still be killed.
+	res, err := b.Exec(ctx, id, ExecRequest{Argv: []string{"python3", "-c", script}, Workdir: "/workspace", TimeoutMS: 3000})
 	if err != nil || !res.TimedOut {
 		t.Fatalf("response=%+v error=%v", res, err)
 	}
@@ -88,7 +90,7 @@ func TestDockerCommandExit124KeepsWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	b := NewDockerBackend(DockerConfig{WorkspaceRoot: ws, HostWorkspaceRoot: ws, AuditRoot: au, HostAuditRoot: au,
+	b := NewDockerBackend(DockerConfig{SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkspaceRoot: ws, HostWorkspaceRoot: ws, AuditRoot: au, HostAuditRoot: au,
 		TaskNetPrefix: "artex-test-task-", EgressNet: egressNet})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
