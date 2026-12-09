@@ -55,6 +55,9 @@ type SandboxRunInfo struct {
 	TaskDir      string // panel host path for /app/data/tasks/<id>
 	ScopeDomains []string
 	ScopeCIDRs   []string
+	// BeforeExec is installed by the trusted engine. It durably marks guarded
+	// task actions before a runner or WebFetch HTTP call; model input cannot set it.
+	BeforeExec func(context.Context, RunInfo) error
 	// ResolveScope, when non-nil, refreshes ScopeDomains and ScopeCIDRs on each
 	// sandbox execution or policy check so operator scope approvals and
 	// revocations apply immediately inside an already-running intent or round.
@@ -136,6 +139,11 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+	}
+	if info.BeforeExec != nil {
+		if err := info.BeforeExec(ctx, RunInfoFrom(ctx)); err != nil {
+			return sandbox.ExecResponse{}, err
+		}
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	// A run deadline or task cancellation says nothing about runner health.
@@ -309,6 +317,7 @@ type sandboxScopeWebFetchTool struct {
 	actool.CoreTool
 	policy   *sandbox.EgressPolicy
 	policyFn func(context.Context) *sandbox.EgressPolicy
+	runCtx   context.Context
 }
 
 func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
@@ -328,6 +337,19 @@ func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessa
 		}
 		if err := pol.CheckURL(ctx, in.URL); err != nil {
 			return actool.Errorf(fmt.Sprintf("Error: sandbox WebFetch blocked: %v", err)), nil
+		}
+		info, ok := SandboxRunInfoFromContext(ctx)
+		if !ok {
+			info, ok = SandboxRunInfoFromContext(t.runCtx)
+		}
+		if ok && info.BeforeExec != nil {
+			run := RunInfoFrom(ctx)
+			if run.TaskID == 0 {
+				run = RunInfoFrom(t.runCtx)
+			}
+			if err := info.BeforeExec(ctx, run); err != nil {
+				return actool.Errorf(fmt.Sprintf("Error: WebFetch action journal unavailable: %v", err)), nil
+			}
 		}
 	}
 	return t.CoreTool.Call(ctx, input, tc)

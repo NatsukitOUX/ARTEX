@@ -48,7 +48,7 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 		DialContext: dialer, DisableDirectRetry: disableDirect})
 	var wrapped actool.CoreTool = governedFetch{webFetch}
 	if SandboxRequired() {
-		wrapped = &sandboxScopeWebFetchTool{CoreTool: wrapped, policyFn: policyFn}
+		wrapped = &sandboxScopeWebFetchTool{CoreTool: wrapped, policyFn: policyFn, runCtx: ctx}
 	}
 	return append(tools[:len(tools):len(tools)], wrapped)
 }

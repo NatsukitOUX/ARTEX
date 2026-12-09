@@ -380,10 +380,9 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 }
 
 // SetIntentState updates an intent node's state.
-// ResetRunningIntents returns any intent left in 'running' back to 'open' so it
-// is re-claimed. Called on startup: a 'running' intent with no live worker (a
-// backend restart or crashed worker goroutine left it stuck) would otherwise spin
-// forever in the UI. Workers resume from their transcript, so reopening is safe.
+// ResetRunningIntents returns expired claims to the frontier. A guarded Plan
+// intent with a recorded sandbox dispatch goes to 'paused' instead: transcript
+// replay cannot prove whether the external action already reached the target.
 //
 // Only an expired claim is taken over: last_heartbeat_at older than
 // IntentClaimTTL, or NULL (a legacy row claimed before the lease columns
@@ -394,9 +393,21 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 // periodically, so a claim that was still live at startup is taken over once it
 // expires.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
+	hold, err := s.db.Exec(`UPDATE exploration_nodes n SET state='paused', blocked_reason='Sandbox action outcome uncertain after interruption; operator reconciliation required', unclaim_token=NULL
+WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state='running'
+  AND (n.last_heartbeat_at IS NULL OR n.last_heartbeat_at < now() - $2 * INTERVAL '1 second')
+  AND EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=n.id)`, s.expID, IntentClaimTTL.Seconds())
+	if err != nil {
+		return 0, err
+	}
+	held, err := hold.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
 WHERE exploration_id=$1 AND kind='intent' AND state='running'
-  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
+	  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')
+	  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id)`, s.expID, IntentClaimTTL.Seconds())
 	if err != nil {
 		return 0, err
 	}
@@ -404,7 +415,7 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'
 	if err != nil {
 		return 0, err
 	}
-	return n, nil
+	return n + held, nil
 }
 
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
@@ -415,7 +426,8 @@ func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='open', completed_at=NULL, blocked_reason=NULL
 WHERE id=$1 AND exploration_id=$2 AND kind='intent'
-  AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
+  AND state IN ('blocked','exhausted','stopped')
+  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id)`, id, s.expID)
 	if err != nil {
 		return false, err
 	}
@@ -428,7 +440,8 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked'
+  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id)`, s.expID)
 	if err != nil {
 		return 0, err
 	}
@@ -441,7 +454,8 @@ func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	_, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'
+  AND ($1 NOT IN ('open','running') OR NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id))`, state, id, s.expID, terminal)
 	return err
 }
 
@@ -452,7 +466,8 @@ func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state st
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4
+  AND ($1 NOT IN ('open','running') OR NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id))`, state, id, s.expID, expected, terminal)
 	if err != nil {
 		return false, err
 	}
@@ -1406,7 +1421,9 @@ func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (string, err
 		return "", err
 	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open' AND `+intentReadySQL, owner, id, s.expID, token)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'
+  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id)
+  AND `+intentReadySQL, owner, id, s.expID, token)
 	if err != nil {
 		return "", err
 	}
@@ -1427,7 +1444,8 @@ func (s *ExplorationStore) ClaimPausedIntentToken(id int64) (string, error) {
 	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='running', blocked_reason=NULL, content_version=content_version+1, completed_at=NULL, unclaim_token=$3, last_heartbeat_at=now()
-WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`, id, s.expID, token)
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'
+  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id)`, id, s.expID, token)
 	if err != nil {
 		return "", err
 	}

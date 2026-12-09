@@ -223,6 +223,13 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 			fresh := taskSandboxRunInfo(pg, e.sandboxDataDir, taskID)
 			return fresh.ScopeDomains, fresh.ScopeCIDRs
 		}
+		info.BeforeExec = func(callCtx context.Context, run agent.RunInfo) error {
+			tid, err := strconv.ParseInt(taskID, 10, 64)
+			if err != nil || tid <= 0 {
+				return db.ErrChatGPTPlanActionReconciliation
+			}
+			return pg.MarkChatGPTPlanSandboxDispatch(callCtx, tid, run.TaskID, run.ExplorationID, run.IntentID)
+		}
 	}
 	return agent.WithSandboxRunInfo(ctx, info)
 }

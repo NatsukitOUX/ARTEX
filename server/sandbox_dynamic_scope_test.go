@@ -71,6 +71,9 @@ func (c *fakeScopeConn) Begin() (driver.Tx, error) { return nil, errors.New("not
 func (c *fakeScopeConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
+	if strings.Contains(query, "FROM chatgpt_plan_run_authorizations") {
+		return &fakeScopeRows{cols: []string{"exists"}, data: [][]driver.Value{{false}}}, nil
+	}
 
 	if strings.Contains(query, "FROM task_scope ") {
 		var tid int64

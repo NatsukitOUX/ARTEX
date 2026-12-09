@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -142,6 +144,22 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
+		tid, parseErr := strconv.ParseInt(t.ID, 10, 64)
+		if parseErr != nil {
+			return out, parseErr
+		}
+		// Task controls can outlive the Server's startup context in test and
+		// shutdown paths. A fresh bounded context keeps the ownership check
+		// authoritative without inheriting an unrelated cancellation.
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer checkCancel()
+		pending, checkErr := s.m.pg.HasUnreconciledChatGPTPlanAction(checkCtx, tid)
+		if checkErr != nil {
+			return out, checkErr
+		}
+		if pending {
+			return out, db.ErrChatGPTPlanActionReconciliation
+		}
 		// Admission lifts the pause through Engine.Resume, or keeps it as the
 		// queue barrier until the task is dequeued. Then the operator's resume
 		// also clears the planner recovery state.

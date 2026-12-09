@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -167,6 +168,24 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	}
 	if wasTerminal && s.engine.budgetBlocksPlan(t.ID) {
 		return false, fmt.Errorf("task %s run budget is exhausted", t.ID)
+	}
+	// This common admission path includes task revival outside the single-task
+	// resume endpoint. Production managers always have a DB; nil is used only
+	// by unit fixtures that check the preceding lifecycle guards.
+	if s.m.pg != nil {
+		tid, parseErr := strconv.ParseInt(t.ID, 10, 64)
+		if parseErr != nil {
+			return false, parseErr
+		}
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer checkCancel()
+		pending, checkErr := s.m.pg.HasUnreconciledChatGPTPlanAction(checkCtx, tid)
+		if checkErr != nil {
+			return false, checkErr
+		}
+		if pending {
+			return false, db.ErrChatGPTPlanActionReconciliation
+		}
 	}
 	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
 	wasQueued := lifecycle.Queued

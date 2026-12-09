@@ -100,6 +100,67 @@ func TestChatGPTPlanGuardedRunAuthorization(t *testing.T) {
 	if err := restarted.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// A runner dispatch is durable before the external action. A crashed worker
+	// cannot be reclaimed from its transcript, even if its heartbeat expires.
+	store := d.Exploration(task.ExplorationID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "isolated HTTP action"}, 1, nil, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err := store.ClaimIntentToken(intentID, "worker"); err != nil || token == "" {
+		t.Fatalf("claim intent: token=%q err=%v", token, err)
+	}
+	if err := d.MarkChatGPTPlanSandboxDispatch(ctx, task.ID, task.ID, task.ExplorationID+1, intentID); !errors.Is(err, ErrChatGPTPlanActionReconciliation) {
+		t.Fatalf("foreign exploration marked an action: %v", err)
+	}
+	if err := d.MarkChatGPTPlanSandboxDispatch(ctx, task.ID, task.ID+1, task.ExplorationID, intentID); !errors.Is(err, ErrChatGPTPlanActionReconciliation) {
+		t.Fatalf("foreign run identity marked an action: %v", err)
+	}
+	if err := d.MarkChatGPTPlanSandboxDispatch(ctx, task.ID, task.ID, task.ExplorationID, intentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkChatGPTPlanSandboxDispatch(ctx, task.ID, task.ID, task.ExplorationID, intentID); !errors.Is(err, ErrChatGPTPlanActionReconciliation) {
+		t.Fatalf("repeated dispatch must require reconciliation: %v", err)
+	}
+	otherIntentID, err := store.AddIntent(map[string]any{"summary": "competing HTTP action"}, 1, nil, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherToken, err := store.ClaimIntentToken(otherIntentID, "worker-2")
+	if err != nil || otherToken == "" {
+		t.Fatalf("second claim=%q err=%v", otherToken, err)
+	}
+	if err := d.MarkChatGPTPlanSandboxDispatch(ctx, task.ID, task.ID, task.ExplorationID, otherIntentID); !errors.Is(err, ErrChatGPTPlanActionReconciliation) {
+		t.Fatalf("second intent dispatched across unresolved action: %v", err)
+	}
+	if err := store.SettleIntentClaim(otherIntentID, otherToken, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE exploration_nodes SET last_heartbeat_at=now()-INTERVAL '3 minutes' WHERE id=$1`, intentID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.ResetRunningIntents(); err != nil || n != 1 {
+		t.Fatalf("recover action: n=%d err=%v", n, err)
+	}
+	if node, err := store.GetNode(intentID); err != nil || node.State != "paused" {
+		t.Fatalf("uncertain intent=%+v err=%v", node, err)
+	}
+	if token, err := store.ClaimPausedIntentToken(intentID); err != nil || token != "" {
+		t.Fatalf("replayed uncertain action: token=%q err=%v", token, err)
+	}
+	if held, err := d.HasUnreconciledChatGPTPlanAction(ctx, task.ID); err != nil || !held {
+		t.Fatalf("reconciliation hold=%v err=%v", held, err)
+	}
+	reopened, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := reopened.HasUnreconciledChatGPTPlanAction(ctx, task.ID); err != nil || !held {
+		t.Fatalf("new process lost reconciliation hold=%v err=%v", held, err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_model_profiles SET model='different-model' WHERE id=$1`, p.ID); err != nil {
 		t.Fatal(err)
 	}

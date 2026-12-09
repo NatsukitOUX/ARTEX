@@ -398,13 +398,26 @@ func (s *Server) restoreTaskRuntimes() {
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
+		// A guarded Plan action can have reached its target before the panel
+		// lost the runner acknowledgement. Do not automatically replay its
+		// transcript or admit another action on this task after a restart.
+		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			pending, checkErr := m.pg.HasUnreconciledChatGPTPlanAction(s.ctx, tid)
+			if checkErr != nil || pending {
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+				if pauseErr := m.SetTaskPaused(t.ID, true); pauseErr != nil {
+					log.Printf("[engine] task %s failed to persist action-recovery hold: %v", t.ID, pauseErr)
+				}
+				log.Printf("[engine] task %s held for sandbox action reconciliation (check=%v)", t.ID, checkErr)
+			}
+		}
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, err := t.Store.ResetRunningIntents(); err != nil {
 			log.Printf("[engine] task %s reset leftover running intents: %v", t.ID, err)
 		} else if n > 0 {
-			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
+			log.Printf("[engine] task %s recovered %d expired intent claims (guarded actions remain paused)", t.ID, n)
 		}
 		if n, err := t.Store.FlushActivityOutbox(); err != nil {
 			log.Printf("[activity] task %s outbox: %v", t.ID, err)
