@@ -567,6 +567,7 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 		if tc != nil {
 			workDir = tc.WorkingDir
 			env = tc.Env
+			ctx = agent.WithSandboxToolUse(ctx, tc.ToolUseID)
 		}
 		sresp, serr := agent.ExecInSandbox(ctx, []string{"bash", "-c", cmd}, workDir, spec.TimeoutMs, env)
 		if serr != nil {

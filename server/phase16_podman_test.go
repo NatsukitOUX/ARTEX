@@ -28,7 +28,23 @@ import (
 // the local Phase 15 images, and a non-loopback address reachable by Podman.
 // It uses the same server, runner, proxy, and ingestion implementations as the
 // panel, with only the OpenAI Responses endpoint replaced by a scripted model.
+//
+// The fixture's HTTP tool does not pass its tool-use id to the sandbox call, so
+// the tool call/approval edge of the lineage is never recorded: the model's
+// prove_goal must be refused and the finding must stay unverifiable.
 func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
+	phase16ModelDrivenPodman(t, false)
+}
+
+// TestPhase17DModelDrivenLineagePodman is the same engine-driven task with the
+// HTTP tool forwarding its tool-use id, as ARTEX's own sandbox tools do. Every
+// lineage edge is then recorded by the production code paths, the database
+// verifier accepts the finding and prove_goal closes the goal.
+func TestPhase17DModelDrivenLineagePodman(t *testing.T) {
+	phase16ModelDrivenPodman(t, true)
+}
+
+func phase16ModelDrivenPodman(t *testing.T, forwardToolUse bool) {
 	if os.Getenv("ARTEX_PHASE16_E2E") != "1" {
 		t.Skip("requires disposable PostgreSQL and rootless Podman")
 	}
@@ -78,7 +94,7 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 	}
 	backend := sandbox.NewDockerBackend(sandbox.DockerConfig{
 		SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkerImage: sandbox.DefaultWorkerImage,
-		ProxyImage: "artex-egress-proxy:phase15", WorkspaceRoot: filepath.Join(root, "tasks"), HostWorkspaceRoot: filepath.Join(root, "tasks"),
+		ProxyImage: "artex-egress-proxy:phase17d", WorkspaceRoot: filepath.Join(root, "tasks"), HostWorkspaceRoot: filepath.Join(root, "tasks"),
 		AuditRoot: filepath.Join(root, "egress-audit"), HostAuditRoot: filepath.Join(root, "egress-audit"),
 		TaskNetPrefix: "artex-p16-task-", EgressNet: "artex-p16-egress-net", CaptureEnabled: true,
 	})
@@ -282,7 +298,10 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 			}
 		}
 		if role == "worker" {
-			out = append(out, actool.Build(actool.Spec{Name: "fixture_http_get", Schema: map[string]any{"type": "object"}, Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			out = append(out, actool.Build(actool.Spec{Name: "fixture_http_get", Schema: map[string]any{"type": "object"}, Run: func(ctx context.Context, _ json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+				if forwardToolUse && tc != nil {
+					ctx = agent.WithSandboxToolUse(ctx, tc.ToolUseID)
+				}
 				resp, err := agent.ExecInSandbox(ctx, []string{"curl", "-fsS", "--max-time", "10", target.URL + "/proof"}, "", 15000, nil)
 				if err != nil {
 					return actool.Result{}, err
@@ -309,13 +328,16 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 	if err := task.interceptor.Decide(approvalID, true, "ARTEX", "127.0.0.1"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.After(25 * time.Second)
-	for !proofRejected.Load() {
+	deadline := time.After(40 * time.Second)
+	for !proofRejected.Load() && (!forwardToolUse || m.TaskStatus(task.ID) != "done") {
 		select {
 		case <-deadline:
-			t.Fatalf("provenance rejection did not reach model: status=%s calls=%d operations=%d", m.TaskStatus(task.ID), calls.Load(), operations.Load())
+			t.Fatalf("task did not reach its expected proof outcome: status=%s calls=%d operations=%d rejected=%v", m.TaskStatus(task.ID), calls.Load(), operations.Load(), proofRejected.Load())
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+	if forwardToolUse == proofRejected.Load() {
+		t.Fatalf("prove_goal rejected=%v with tool call edge recorded=%v", proofRejected.Load(), forwardToolUse)
 	}
 	s.engine.Pause(task.ID, agent.AbortPausedOnReload)
 	if operations.Load() != 1 {
@@ -365,14 +387,46 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 		t.Fatalf("binding lacks persisted integrity metadata: %+v", binding)
 	}
 	goal, err := task.Store.GetNode(goalID)
-	if err != nil || goal == nil || goal.State == "met" {
-		t.Fatalf("incomplete provenance closed goal: goal=%+v err=%v", goal, err)
+	if err != nil || goal == nil || (goal.State == "met") != forwardToolUse {
+		t.Fatalf("goal state does not follow lineage (complete=%v): goal=%+v err=%v", forwardToolUse, goal, err)
 	}
-	if finding.VerificationStatus == db.VerificationVerified {
-		t.Fatal("incomplete lineage verified finding")
+	lineageComplete, err := m.pg.FindingPlanLineageComplete(ctx, findingID)
+	if err != nil || lineageComplete != forwardToolUse {
+		t.Fatalf("lineage complete=%v want %v err=%v", lineageComplete, forwardToolUse, err)
 	}
-	if err := m.pg.SetFindingVerification(findingID, db.VerificationVerified, 3, "synthetic quote"); err == nil {
-		t.Fatal("incomplete lineage promotion accepted")
+	capture, recorded, err := m.pg.ChatGPTPlanExecutionCapture(ctx, rows[0].ID)
+	if err != nil || !recorded || capture.ExecutionID != owner.ExecutionID || owner.ExecutionID == "" || capture.Digest != owner.Digest {
+		t.Fatalf("exchange is not linked to its execution: capture=%+v owner=%+v err=%v", capture, owner, err)
+	}
+	if admitted, err := m.pg.ChatGPTPlanRunnerAdmission(ctx, capture.TaskID, capture.IntentID); err != nil || admitted != capture.ExecutionID {
+		t.Fatalf("capture execution %s is not the admitted execution %q: %v", capture.ExecutionID, admitted, err)
+	}
+	var sessions, calls17 int
+	if err := m.pg.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM chatgpt_plan_execution_sessions WHERE execution_id=$1::uuid AND exclusive AND sealed),
+ (SELECT count(*) FROM chatgpt_plan_action_calls WHERE task_id=$2 AND intent_id=$3 AND approval_id=$4)`, capture.ExecutionID, capture.TaskID, capture.IntentID, approvalID).Scan(&sessions, &calls17); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls := 0
+	if forwardToolUse {
+		wantCalls = 1
+	}
+	if sessions != 1 || calls17 != wantCalls {
+		t.Fatalf("sealed sessions=%d tool-call edges=%d, want 1 and %d", sessions, calls17, wantCalls)
+	}
+	if !forwardToolUse {
+		if finding.VerificationStatus == db.VerificationVerified {
+			t.Fatal("incomplete lineage verified finding")
+		}
+		if err := m.pg.SetFindingVerification(findingID, db.VerificationVerified, 3, "synthetic quote"); err == nil {
+			t.Fatal("incomplete lineage promotion accepted")
+		}
+	} else {
+		if status, note := s.assessFindingVerification(ctx, findingID, 3, []string{"PHASE16_SYNTHETIC_PROOF"}); status != db.VerificationVerified {
+			t.Fatalf("server verifier rejected complete lineage: %s %s", status, note)
+		}
+		if err := m.pg.SetFindingVerification(findingID, db.VerificationVerified, 3, "PHASE16_SYNTHETIC_PROOF"); err != nil {
+			t.Fatalf("complete lineage could not be stored as verified: %v", err)
+		}
 	}
 	var approvedStatus string
 	if err := m.pg.QueryRowContext(ctx, `SELECT status FROM intercept_pending WHERE id=$1 AND task_id=$2`, approvalID, task.ID).Scan(&approvedStatus); err != nil || approvedStatus != "allowed" {

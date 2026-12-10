@@ -98,11 +98,6 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rs *RunnerServer) handleCaptureValidate(w http.ResponseWriter, r *http.Request) {
-	validator, ok := rs.backend.(interface{ ValidateCaptureLease(string) (string, bool) })
-	if !ok {
-		writeRunnerErr(w, http.StatusNotFound, "capture unavailable")
-		return
-	}
 	var in struct {
 		Token string `json:"token"`
 	}
@@ -110,14 +105,26 @@ func (rs *RunnerServer) handleCaptureValidate(w http.ResponseWriter, r *http.Req
 		writeRunnerErr(w, http.StatusBadRequest, "invalid capture token")
 		return
 	}
-	taskID, valid := validator.ValidateCaptureLease(in.Token)
+	var lease CaptureLease
+	var valid bool
+	switch validator := rs.backend.(type) {
+	case interface {
+		ValidateCaptureSession(string) (CaptureLease, bool)
+	}:
+		lease, valid = validator.ValidateCaptureSession(in.Token)
+	case interface {
+		ValidateCaptureLease(string) (string, bool)
+	}:
+		lease.TaskID, valid = validator.ValidateCaptureLease(in.Token)
+	default:
+		writeRunnerErr(w, http.StatusNotFound, "capture unavailable")
+		return
+	}
 	if !valid {
 		writeRunnerErr(w, http.StatusUnauthorized, "invalid capture token")
 		return
 	}
-	writeRunnerJSON(w, http.StatusOK, struct {
-		TaskID string `json:"task_id"`
-	}{taskID})
+	writeRunnerJSON(w, http.StatusOK, lease)
 }
 
 func (rs *RunnerServer) handleExec(w http.ResponseWriter, r *http.Request) {

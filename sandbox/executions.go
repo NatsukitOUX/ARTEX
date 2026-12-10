@@ -33,8 +33,12 @@ type ExecutionReceipt struct {
 	ProxyID            string `json:"proxy_id,omitempty"`
 	BackendExecutionID string `json:"backend_execution_id,omitempty"`
 	ResponseDigest     string `json:"response_digest,omitempty"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
+	// CaptureExclusive and CaptureSealed are the runner's persisted statement
+	// about the execution-exclusive proxy session; see CaptureSession.
+	CaptureExclusive bool   `json:"capture_exclusive,omitempty"`
+	CaptureSealed    bool   `json:"capture_sealed,omitempty"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 type ExecutionStore struct{ db *sql.DB }
@@ -73,6 +77,16 @@ func OpenExecutionStore(path string) (*ExecutionStore, error) {
 	if err != nil {
 		d.Close()
 		return nil, err
+	}
+	for _, column := range []string{"capture_exclusive", "capture_sealed"} {
+		var present int
+		if err = d.QueryRow(`SELECT count(*) FROM pragma_table_info('executions') WHERE name=?`, column).Scan(&present); err == nil && present == 0 {
+			_, err = d.Exec(`ALTER TABLE executions ADD COLUMN ` + column + ` INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err != nil {
+			d.Close()
+			return nil, err
+		}
 	}
 	return &ExecutionStore{db: d}, nil
 }
@@ -135,7 +149,7 @@ func (s *ExecutionStore) Reserve(ctx context.Context, taskID, key string, req Ex
 
 func (s *ExecutionStore) Get(ctx context.Context, taskID, id string) (ExecutionReceipt, error) {
 	var r ExecutionReceipt
-	err := s.db.QueryRowContext(ctx, `SELECT id,task_id,action_key,request_digest,state,worker_id,proxy_id,backend_execution_id,response_digest,created_at,updated_at FROM executions WHERE task_id=? AND id=?`, taskID, id).Scan(&r.ID, &r.TaskID, &r.ActionKey, &r.RequestDigest, &r.State, &r.WorkerID, &r.ProxyID, &r.BackendExecutionID, &r.ResponseDigest, &r.CreatedAt, &r.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT id,task_id,action_key,request_digest,state,worker_id,proxy_id,backend_execution_id,response_digest,capture_exclusive,capture_sealed,created_at,updated_at FROM executions WHERE task_id=? AND id=?`, taskID, id).Scan(&r.ID, &r.TaskID, &r.ActionKey, &r.RequestDigest, &r.State, &r.WorkerID, &r.ProxyID, &r.BackendExecutionID, &r.ResponseDigest, &r.CaptureExclusive, &r.CaptureSealed, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -181,9 +195,26 @@ func (s *ExecutionStore) Execute(ctx context.Context, taskID, id string, req Exe
 	if b == nil {
 		return ExecResponse{}, errors.New("execution backend unavailable")
 	}
-	out, err := b.Exec(ctx, taskID, req)
+	// A backend that can isolate the execution's egress runs it in an
+	// execution-exclusive proxy session. Otherwise the command still runs, with
+	// no capture session, and nothing downstream can treat its traffic as
+	// execution-specific.
+	var out ExecResponse
+	if capturing, ok := b.(CaptureExecutor); ok {
+		out, err = capturing.ExecCapture(ctx, taskID, id, req)
+	} else {
+		out, err = b.Exec(ctx, taskID, req)
+	}
 	if err != nil {
 		return ExecResponse{}, err
+	}
+	var exclusive, sealed bool
+	if session := out.CaptureSession; session != nil {
+		if session.ExecutionID != id {
+			out.CaptureSession = nil
+		} else {
+			exclusive, sealed = session.Exclusive, session.Sealed
+		}
 	}
 	hash, err := ExecResponseDigest(out)
 	if err != nil {
@@ -193,7 +224,7 @@ func (s *ExecutionStore) Execute(ctx context.Context, taskID, id string, req Exe
 	// operation does not authorize or restart work.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	res, err = s.db.ExecContext(saveCtx, `UPDATE executions SET state='completed',worker_id=?,proxy_id=?,backend_execution_id=?,response_digest=?,updated_at=? WHERE task_id=? AND id=? AND state='started'`, out.WorkerID, out.ProxyID, out.BackendExecutionID, hash, time.Now().UTC().Format(time.RFC3339Nano), taskID, id)
+	res, err = s.db.ExecContext(saveCtx, `UPDATE executions SET state='completed',worker_id=?,proxy_id=?,backend_execution_id=?,response_digest=?,capture_exclusive=?,capture_sealed=?,updated_at=? WHERE task_id=? AND id=? AND state='started'`, out.WorkerID, out.ProxyID, out.BackendExecutionID, hash, exclusive, sealed, time.Now().UTC().Format(time.RFC3339Nano), taskID, id)
 	if err != nil {
 		return ExecResponse{}, fmt.Errorf("persist execution completion: %w", err)
 	}

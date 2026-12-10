@@ -479,6 +479,9 @@ func (t *Traffic) initIndex() error {
 	if err := ensureExchangeRewritesHookColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureScopedOwnerExecutionColumn(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		slog.Warn("[traffic] full-text index unavailable; body search will be disabled", "err", err)
 		return nil
@@ -505,6 +508,24 @@ func (t *Traffic) TamperHooks() *HookSet {
 		return nil
 	}
 	return t.tamperHooks.Load()
+}
+
+// ensureScopedOwnerExecutionColumn adds the execution an exclusive proxy
+// session delivered an exchange for. Existing rows keep an empty value (task-shared proxy).
+func ensureScopedOwnerExecutionColumn(ctx context.Context, conn *sql.Conn) error {
+	var present int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('scoped_exchange_owners') WHERE name='execution_id'`).Scan(&present); err != nil {
+		return err
+	}
+	if present == 0 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE scoped_exchange_owners ADD COLUMN execution_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// The owner row is written once. Ownership and execution never change.
+	_, err := conn.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS scoped_owner_immutable BEFORE UPDATE ON scoped_exchange_owners
+BEGIN SELECT RAISE(ABORT, 'scoped exchange ownership is immutable'); END`)
+	return err
 }
 
 func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) error {

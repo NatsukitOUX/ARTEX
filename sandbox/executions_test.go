@@ -282,3 +282,80 @@ func TestExecutionResponseDigestVerifiesReturnedResult(t *testing.T) {
 		t.Fatal("output mutation not detected", err)
 	}
 }
+
+type captureBackend struct {
+	receiptBackend
+	session func(executionID string) *CaptureSession
+	seen    []string
+}
+
+func (b *captureBackend) ExecCapture(ctx context.Context, taskID, executionID string, req ExecRequest) (ExecResponse, error) {
+	b.seen = append(b.seen, executionID)
+	out, err := b.receiptBackend.Exec(ctx, taskID, req)
+	if err == nil {
+		out.CaptureSession = b.session(executionID)
+	}
+	return out, err
+}
+
+// The ledger persists the backend's capture-session statement only for the
+// execution it admitted, and reports nothing for backends without the ability.
+func TestExecutionCaptureSessionIsPersistedPerExecution(t *testing.T) {
+	for name, c := range map[string]struct {
+		session               func(string) *CaptureSession
+		wantSession           bool
+		wantExclusive, sealed bool
+	}{
+		"exclusive sealed": {func(id string) *CaptureSession {
+			return &CaptureSession{ExecutionID: id, WorkerID: "worker-real-fixture", ProxyID: "proxy-real-fixture", Exclusive: true, Sealed: true}
+		}, true, true, true},
+		"not sealed": {func(id string) *CaptureSession {
+			return &CaptureSession{ExecutionID: id, WorkerID: "worker-real-fixture", ProxyID: "proxy-real-fixture", Exclusive: true}
+		}, true, true, false},
+		"session of another execution": {func(string) *CaptureSession {
+			return &CaptureSession{ExecutionID: "00000000-0000-4000-8000-000000000000", WorkerID: "w", ProxyID: "p", Exclusive: true, Sealed: true}
+		}, false, false, false},
+		"no session": {func(string) *CaptureSession { return nil }, false, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, path, req := executionFixture(t)
+			b := &captureBackend{session: c.session}
+			receipt, err := s.Reserve(t.Context(), "task-a", "intent-1", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := s.Execute(t.Context(), "task-a", receipt.ID, req, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(b.seen) != 1 || b.seen[0] != receipt.ID {
+				t.Fatalf("backend was given %v, want the admitted execution %s", b.seen, receipt.ID)
+			}
+			if (out.CaptureSession != nil) != c.wantSession {
+				t.Fatalf("returned session=%+v", out.CaptureSession)
+			}
+			reopened, err := OpenExecutionStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			stored, err := reopened.Get(t.Context(), "task-a", receipt.ID)
+			if err != nil || stored.State != "completed" || stored.CaptureExclusive != c.wantExclusive || stored.CaptureSealed != c.sealed {
+				t.Fatalf("persisted receipt=%+v err=%v", stored, err)
+			}
+		})
+	}
+	// A backend without the ability runs the command and states nothing.
+	s, _, req := executionFixture(t)
+	receipt, err := s.Reserve(t.Context(), "task-a", "intent-1", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.Execute(t.Context(), "task-a", receipt.ID, req, &receiptBackend{})
+	if err != nil || out.CaptureSession != nil {
+		t.Fatalf("plain backend: %+v %v", out, err)
+	}
+	if stored, _ := s.Get(t.Context(), "task-a", receipt.ID); stored.CaptureExclusive || stored.CaptureSealed {
+		t.Fatalf("plain backend recorded a capture session: %+v", stored)
+	}
+}

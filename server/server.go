@@ -234,15 +234,40 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		o(s)
 	}
 	if s.sandboxMode == sandbox.ModeRequired && m.traffic != nil {
-		if validator, ok := s.sandboxClient.(interface {
+		socket := filepath.Join(m.dir, "egress-ingest", "ingest.sock")
+		var ln net.Listener
+		var err error
+		ingest := true
+		switch validator := s.sandboxClient.(type) {
+		case interface {
+			ValidateCaptureSession(context.Context, string) (sandbox.CaptureLease, error)
+		}:
+			// The runner resolves the proxy capability to a task and, for an
+			// execution-exclusive session, to the execution. The association is
+			// stored with the exchange and in PostgreSQL; nothing delivered by
+			// the proxy or sent by a worker contributes to it.
+			ln, err = m.traffic.ServeScopedSessionIngest(socket, func(ctx context.Context, token string) (traffic.ScopedLease, error) {
+				if !m.TrafficEnabled() {
+					return traffic.ScopedLease{}, errors.New("traffic capture is off")
+				}
+				lease, err := validator.ValidateCaptureSession(ctx, token)
+				return traffic.ScopedLease{TaskID: lease.TaskID, ExecutionID: lease.ExecutionID}, err
+			}, func(ctx context.Context, lease traffic.ScopedLease, exchangeID, digest string, complete bool) error {
+				return m.pg.RecordChatGPTPlanExecutionCapture(ctx, lease.TaskID, lease.ExecutionID, exchangeID, digest, complete)
+			})
+		case interface {
 			ValidateCaptureLease(context.Context, string) (string, error)
-		}); ok {
-			ln, err := m.traffic.ServeScopedIngest(filepath.Join(m.dir, "egress-ingest", "ingest.sock"), func(ctx context.Context, token string) (string, error) {
+		}:
+			ln, err = m.traffic.ServeScopedIngest(socket, func(ctx context.Context, token string) (string, error) {
 				if !m.TrafficEnabled() {
 					return "", errors.New("traffic capture is off")
 				}
 				return validator.ValidateCaptureLease(ctx, token)
 			})
+		default:
+			ingest = false
+		}
+		if ingest {
 			if err != nil {
 				log.Printf("[traffic] scoped ingest unavailable: %v", err)
 			} else {

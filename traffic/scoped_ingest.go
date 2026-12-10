@@ -31,7 +31,28 @@ func (l *scopedListener) Close() error {
 	return err
 }
 
+// SessionValidator is LeaseValidator for runners that also resolve the
+// execution an execution-exclusive proxy session belongs to.
+type SessionValidator func(context.Context, string) (ScopedLease, error)
+
+// ExecutionCaptureRecorder persists the exchange-to-execution association
+// outside the traffic index. It is called for first deliveries and for
+// identical redeliveries, so it must be idempotent. An error is reported to the
+// proxy and leaves the association unrecorded, which downstream verification
+// treats as missing lineage.
+type ExecutionCaptureRecorder func(ctx context.Context, lease ScopedLease, exchangeID, digest string, complete bool) error
+
 func (t *Traffic) ScopedIngestHandler(validate LeaseValidator) http.Handler {
+	if validate == nil {
+		return t.ScopedSessionIngestHandler(nil, nil)
+	}
+	return t.ScopedSessionIngestHandler(func(ctx context.Context, token string) (ScopedLease, error) {
+		taskID, err := validate(ctx, token)
+		return ScopedLease{TaskID: taskID}, err
+	}, nil)
+}
+
+func (t *Traffic) ScopedSessionIngestHandler(validate SessionValidator, record ExecutionCaptureRecorder) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/exchange" {
 			http.NotFound(w, r)
@@ -46,8 +67,8 @@ func (t *Traffic) ScopedIngestHandler(validate LeaseValidator) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		taskID, err := validate(r.Context(), strings.TrimPrefix(auth, "Bearer "))
-		if err != nil || taskID == "" || len(taskID) > 64 {
+		lease, err := validate(r.Context(), strings.TrimPrefix(auth, "Bearer "))
+		if err != nil || lease.TaskID == "" || len(lease.TaskID) > 64 || len(lease.ExecutionID) > 64 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -69,10 +90,16 @@ func (t *Traffic) ScopedIngestHandler(validate LeaseValidator) http.Handler {
 			http.Error(w, "invalid exchange", http.StatusBadRequest)
 			return
 		}
-		replayed, err := t.RecordScoped(r.Context(), taskID, e)
+		replayed, digest, err := t.RecordScopedLease(r.Context(), lease, e)
 		if err != nil {
 			http.Error(w, "exchange rejected", http.StatusBadRequest)
 			return
+		}
+		if lease.ExecutionID != "" && record != nil {
+			if err := record(r.Context(), lease, e.ID, digest, e.Complete); err != nil {
+				http.Error(w, "execution lineage not recorded", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if replayed {
 			w.WriteHeader(http.StatusOK)
@@ -88,6 +115,19 @@ func (t *Traffic) ServeScopedIngest(socket string, validate LeaseValidator) (net
 	if t == nil || validate == nil {
 		return nil, errors.New("scoped ingest unavailable")
 	}
+	return t.serveScopedIngest(socket, t.ScopedIngestHandler(validate))
+}
+
+// ServeScopedSessionIngest is ServeScopedIngest with execution-aware
+// validation and an optional lineage recorder.
+func (t *Traffic) ServeScopedSessionIngest(socket string, validate SessionValidator, record ExecutionCaptureRecorder) (net.Listener, error) {
+	if t == nil || validate == nil {
+		return nil, errors.New("scoped ingest unavailable")
+	}
+	return t.serveScopedIngest(socket, t.ScopedSessionIngestHandler(validate, record))
+}
+
+func (t *Traffic) serveScopedIngest(socket string, handler http.Handler) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(socket), 0o711); err != nil {
 		return nil, err
 	}
@@ -112,7 +152,7 @@ func (t *Traffic) ServeScopedIngest(socket string, validate LeaseValidator) (net
 		ln.Close()
 		return nil, err
 	}
-	srv := &http.Server{Handler: t.ScopedIngestHandler(validate), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() { _ = srv.Serve(ln) }()
 	return &scopedListener{Listener: ln, server: srv}, nil
 }

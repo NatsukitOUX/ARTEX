@@ -145,6 +145,25 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	if blocked {
 		return db.VerificationBlocked, db.PlanProvenanceBlockedReason
 	}
+	guarded, err := s.m.pg.FindingIsGuardedPlan(ctx, findingID)
+	if err != nil {
+		return db.VerificationBlocked, "execution provenance lookup unavailable"
+	}
+	if guarded {
+		// The database verifier accepted the lineage. The traffic index keeps
+		// its own record of each exchange's execution; both must agree for
+		// every bound exchange before any content rule is evaluated.
+		bound, err := s.m.pg.GetFindingTraffic(ctx, findingID)
+		if err != nil || bound == nil || len(bound.Bindings) == 0 {
+			return db.VerificationBlocked, db.PlanProvenanceBlockedReason
+		}
+		store := s.evidenceStore()
+		for _, b := range bound.Bindings {
+			if err := store.ExecutionCaptureConsistent(ctx, b.Snapshot.SourceTrafficID); err != nil {
+				return db.VerificationBlocked, db.PlanProvenanceBlockedReason
+			}
+		}
+	}
 	finding, err := s.m.pg.GetFinding(findingID)
 	if err != nil {
 		return db.VerificationNotAssessed, "finding read error: " + err.Error()

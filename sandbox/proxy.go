@@ -355,6 +355,14 @@ func (p *EgressProxy) ListenAndServe(ctx context.Context, httpAddr, socksAddr st
 	}
 	select {
 	case <-ctx.Done():
+		// Let in-flight plain-HTTP handlers finish, including their capture
+		// delivery, before the listeners close. The runner seals an
+		// execution-exclusive session by stopping this process gracefully.
+		if p.httpServer != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_ = p.httpServer.Shutdown(shutdownCtx)
+			cancel()
+		}
 		_ = p.Close()
 		return nil
 	case err := <-errCh:

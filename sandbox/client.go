@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"net/url"
@@ -122,6 +123,28 @@ func (c *Client) ValidateCaptureLease(ctx context.Context, token string) (string
 		return "", err
 	}
 	return out.TaskID, nil
+}
+
+// ValidateCaptureSession additionally returns the durable execution an
+// execution-exclusive proxy session belongs to. Both values come from the
+// authenticated runner; nothing in the exchange can set them.
+func (c *Client) ValidateCaptureSession(ctx context.Context, token string) (CaptureLease, error) {
+	var out CaptureLease
+	err := c.doJSON(ctx, http.MethodPost, "/v1/capture/validate", struct {
+		Token string `json:"token"`
+	}{token}, &out)
+	if err != nil {
+		return CaptureLease{}, err
+	}
+	if err := ValidateTaskID(out.TaskID); err != nil {
+		return CaptureLease{}, err
+	}
+	if out.ExecutionID != "" {
+		if _, err := uuid.Parse(out.ExecutionID); err != nil {
+			return CaptureLease{}, ErrBadRequest
+		}
+	}
+	return out, nil
 }
 
 // Exec calls POST /v1/tasks/{id}/exec.

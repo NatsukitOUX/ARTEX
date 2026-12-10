@@ -173,6 +173,15 @@ func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef)
 		ids[i] = ref.TrafficID
 		byID[ref.TrafficID] = ref
 	}
+	if s.RequireScoped {
+		// The two records of which execution delivered an exchange must agree
+		// before it becomes automated evidence.
+		for _, id := range ids {
+			if err := s.ExecutionCaptureConsistent(ctx, id); err != nil {
+				return nil, err
+			}
+		}
+	}
 	err = s.Traffic.ReadEvidence(ctx, ids, func(e traffic.EvidenceExchange) error {
 		if e.Scoped {
 			if !e.Complete {
@@ -242,8 +251,44 @@ func (s *Store) TrafficExists(ctx context.Context, trafficID string) (bool, erro
 		if !scoped || !owner.Complete || s.OwnerTaskID != 0 && owner.TaskID != fmt.Sprint(s.OwnerTaskID) {
 			return false, nil
 		}
+		if err := s.ExecutionCaptureConsistent(ctx, trafficID); err != nil {
+			if errors.Is(err, ErrExecutionCaptureMismatch) {
+				return false, nil
+			}
+			return false, err
+		}
 	}
 	return s.Traffic.ExchangeExists(ctx, trafficID)
+}
+
+// ErrExecutionCaptureMismatch reports that the traffic index and PostgreSQL
+// disagree about which execution delivered an exchange.
+var ErrExecutionCaptureMismatch = errors.New("exchange execution lineage is inconsistent")
+
+// ExecutionCaptureConsistent compares the two independent records of an
+// exchange's execution: the owner row the traffic index wrote in the exchange's
+// own transaction, and the PostgreSQL lineage row. Either both are absent (a
+// task-shared proxy) or both name the same task, execution and exchange digest.
+func (s *Store) ExecutionCaptureConsistent(ctx context.Context, trafficID string) error {
+	if s == nil || s.Traffic == nil || s.DB == nil {
+		return errors.New("evidence store unavailable")
+	}
+	owner, scoped, err := s.Traffic.ScopedOwner(ctx, trafficID)
+	if err != nil {
+		return err
+	}
+	capture, recorded, err := s.DB.ChatGPTPlanExecutionCapture(ctx, trafficID)
+	if err != nil {
+		return err
+	}
+	if !recorded && (!scoped || owner.ExecutionID == "") {
+		return nil
+	}
+	if !recorded || !scoped || owner.ExecutionID != capture.ExecutionID || owner.Digest != capture.Digest ||
+		owner.TaskID != fmt.Sprint(capture.TaskID) || owner.Complete != capture.Complete {
+		return ErrExecutionCaptureMismatch
+	}
+	return nil
 }
 
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {

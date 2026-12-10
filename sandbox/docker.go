@@ -56,6 +56,12 @@ type taskContainers struct {
 	leaseMu        sync.RWMutex
 	captureToken   string
 	captureExpires time.Time
+	// captureExecution is the durable execution the current proxy instance was
+	// created for; empty for a task-shared proxy. Guarded by leaseMu.
+	captureExecution string
+	// execMu orders commands against execution-exclusive capture sessions:
+	// ordinary commands share it, a capture session holds it exclusively.
+	execMu sync.RWMutex
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -76,8 +82,15 @@ func (tc *taskContainers) captureLeaseExpiring() bool {
 // ValidateCaptureLease resolves a current, unexpired proxy capability to the
 // task fixed by the authenticated runner. No submitted task ID is consulted.
 func (b *DockerBackend) ValidateCaptureLease(token string) (string, bool) {
+	lease, ok := b.ValidateCaptureSession(token)
+	return lease.TaskID, ok
+}
+
+// ValidateCaptureSession also reports the execution an exclusive proxy session
+// belongs to. The association is fixed by the runner when it creates the proxy.
+func (b *DockerBackend) ValidateCaptureSession(token string) (CaptureLease, bool) {
 	if len(token) != 64 {
-		return "", false
+		return CaptureLease{}, false
 	}
 	b.mu.Lock()
 	tasks := make([]*taskContainers, 0, len(b.tasks))
@@ -89,13 +102,130 @@ func (b *DockerBackend) ValidateCaptureLease(token string) (string, bool) {
 		tc.cleanupMu.Lock()
 		tc.leaseMu.RLock()
 		valid := tc.proxyID != "" && tc.captureToken != "" && time.Now().Before(tc.captureExpires) && subtle.ConstantTimeCompare([]byte(token), []byte(tc.captureToken)) == 1
+		execution := tc.captureExecution
 		tc.leaseMu.RUnlock()
 		tc.cleanupMu.Unlock()
 		if valid {
-			return tc.taskID, true
+			return CaptureLease{TaskID: tc.taskID, ExecutionID: execution}, true
 		}
 	}
-	return "", false
+	return CaptureLease{}, false
+}
+
+func (tc *taskContainers) setCaptureExecution(id string) {
+	tc.leaseMu.Lock()
+	tc.captureExecution = id
+	tc.leaseMu.Unlock()
+}
+
+func (b *DockerBackend) taskEntry(taskID string) *taskContainers {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tc := b.tasks[taskID]
+	if tc == nil {
+		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
+		b.tasks[taskID] = tc
+	}
+	return tc
+}
+
+// ExecCapture runs one command inside an execution-exclusive proxy session.
+//
+// The task's execution lock is held exclusively, so no other command of the
+// task runs concurrently. The worker and the proxy are both recreated first: no
+// process of an earlier command survives into the session, and no connection of
+// an earlier proxy instance exists. The new proxy's ingest capability is bound
+// to executionID before the worker can reach it. Afterwards the proxy is
+// stopped gracefully so in-flight capture deliveries finish, and only then is
+// the capability revoked and the proxy removed. Traffic a leftover process
+// attempts later has no proxy and no capability to be attributed to.
+func (b *DockerBackend) ExecCapture(ctx context.Context, taskID, executionID string, req ExecRequest) (ExecResponse, error) {
+	if !b.cfg.CaptureEnabled {
+		// No capture path exists on this runner: run the command as before and
+		// report no session, so nothing can be attributed to the execution.
+		return b.Exec(ctx, taskID, req)
+	}
+	if executionID == "" {
+		return ExecResponse{}, ErrBadRequest
+	}
+	tc := b.taskEntry(taskID)
+	tc.execMu.Lock()
+	defer tc.execMu.Unlock()
+
+	tc.cleanupMu.Lock()
+	b.mu.Lock()
+	current := b.tasks[taskID] == tc
+	b.mu.Unlock()
+	if !current {
+		tc.cleanupMu.Unlock()
+		return ExecResponse{}, fmt.Errorf("%w: task %s was deleted", ErrNotFound, taskID)
+	}
+	tc.setCaptureLease("", time.Time{})
+	tc.setCaptureExecution("")
+	resetErr := errors.Join(
+		b.removeContainer(ctx, "artex-egress-"+taskID),
+		b.removeContainer(ctx, "artex-worker-"+taskID),
+	)
+	if resetErr == nil {
+		tc.proxyID, tc.scopeHash = "", ""
+		b.mu.Lock()
+		tc.workerID = ""
+		b.mu.Unlock()
+		// Bound before ensureTask creates the proxy and its capability.
+		tc.setCaptureExecution(executionID)
+	}
+	tc.cleanupMu.Unlock()
+	if resetErr != nil {
+		return ExecResponse{}, fmt.Errorf("execution capture reset for task %s: %w", taskID, resetErr)
+	}
+
+	resp, execErr := b.exec(ctx, taskID, req)
+
+	// Seal. cleanupMu is not held while the proxy drains: capture validation
+	// takes it, and the proxy validates each delivery during its shutdown.
+	tc.cleanupMu.Lock()
+	proxyID := tc.proxyID
+	tc.leaseMu.RLock()
+	stillBound := tc.captureToken != "" && tc.captureExecution == executionID
+	tc.leaseMu.RUnlock()
+	tc.cleanupMu.Unlock()
+	sealed := false
+	if proxyID != "" && stillBound {
+		sc, cancel := cleanupContext(ctx)
+		sealed = b.stopContainer(sc, proxyID, 6) == nil
+		cancel()
+	}
+	tc.cleanupMu.Lock()
+	tc.setCaptureLease("", time.Time{})
+	tc.setCaptureExecution("")
+	rc, cancel := cleanupContext(ctx)
+	if proxyID != "" && b.removeContainer(rc, proxyID) == nil && tc.proxyID == proxyID {
+		tc.proxyID, tc.scopeHash = "", ""
+	}
+	cancel()
+	tc.cleanupMu.Unlock()
+	if execErr != nil {
+		return ExecResponse{}, execErr
+	}
+	resp.CaptureSession = &CaptureSession{
+		ExecutionID: executionID, WorkerID: resp.WorkerID, ProxyID: resp.ProxyID,
+		Exclusive: resp.ProxyID != "" && resp.ProxyID == proxyID, Sealed: sealed,
+	}
+	return resp, nil
+}
+
+// stopContainer asks the engine for a graceful stop (SIGTERM, then SIGKILL
+// after graceSeconds). 304 means it had already stopped.
+func (b *DockerBackend) stopContainer(ctx context.Context, id string, graceSeconds int) error {
+	resp, err := b.dockerDo(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/stop?t="+strconv.Itoa(graceSeconds), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		return nil
+	}
+	return fmt.Errorf("stop container %s: HTTP %d", id, resp.StatusCode)
 }
 
 // cleanupTimeout bounds Docker calls that must still complete after the
@@ -950,6 +1080,13 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
+	tc := b.taskEntry(taskID)
+	tc.execMu.RLock()
+	defer tc.execMu.RUnlock()
+	return b.exec(ctx, taskID, req)
+}
+
+func (b *DockerBackend) exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
 	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs)
 	if err != nil {

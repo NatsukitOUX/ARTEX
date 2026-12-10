@@ -107,13 +107,29 @@ func TestResumePlanningQueuedTaskKeepsAdmissionBarrier(t *testing.T) {
 	defer restoreConcurrencySetting(t, g.m)()
 	task := g.newTask(t, db.TaskCreateOptions{})
 	t.Cleanup(func() { g.s.engine.StopTask(task.ID) })
-	if err := g.m.SetTaskStatus(task.ID, "running"); err != nil {
+	// Build the queued state under the scheduler lock. Server.New starts one
+	// reconcileConcurrency asynchronously and the scheduler ticks another; a
+	// reconcile that lands between these steps legitimately changes them: with
+	// the limit off it promotes every queued task, and with the limit on it
+	// parks a running task that has no LLM as a bootstrap entry. Holding concMu
+	// makes any reconcile see either the untouched task or the finished state.
+	// A task is only queued while the limit is on, and this fixture has no LLM,
+	// so the finished state is stable until the limit is turned off below.
+	g.s.concMu.Lock()
+	err := g.m.SetConcurrency(true, 1)
+	if err == nil {
+		err = g.m.SetTaskStatus(task.ID, "running")
+	}
+	if err == nil {
+		err = g.m.EnqueueTask(task.ID, "resume")
+	}
+	if err == nil {
+		g.s.engine.Pause(task.ID, agent.AbortPausedByOrchestrator)
+	}
+	g.s.concMu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := g.m.EnqueueTask(task.ID, "resume"); err != nil {
-		t.Fatal(err)
-	}
-	g.s.engine.Pause(task.ID, agent.AbortPausedByOrchestrator)
 	seedNeedsAttention(t, g, task)
 
 	code, body := g.do(t, "POST", "/api/tasks/"+task.ID+"/control", `{"action":"resume_planning"}`)

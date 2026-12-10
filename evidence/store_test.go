@@ -539,3 +539,38 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 		t.Fatalf("prepare with broken exchange_rewrites = %v, want rewrite provenance error", err)
 	}
 }
+
+// An exchange the traffic index attributes to an execution is usable as
+// automated evidence only when PostgreSQL holds the same attribution.
+func TestExecutionCaptureWithoutLineageRowIsRefused(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx := context.Background()
+	e := capture.Exchange{ID: "scoped-33333333333333333333333333333333", Method: "GET", URL: "http://synthetic.test/proof", Status: 200,
+		ResponseBody: []byte("PHASE17D_SYNTHETIC_PROOF"), Complete: true}
+	lease := traffic.ScopedLease{TaskID: fmt.Sprint(in.TaskID), ExecutionID: "33333333-3333-4333-8333-333333333333"}
+	if _, _, err := s.Traffic.RecordScopedLease(ctx, lease, e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExecutionCaptureConsistent(ctx, e.ID); !errors.Is(err, ErrExecutionCaptureMismatch) {
+		t.Fatalf("execution-attributed exchange without lineage row: %v", err)
+	}
+	if _, err := s.AutomatedFor(in.TaskID).Record(ctx, in, []db.TrafficRef{{TrafficID: e.ID, Role: "proof"}}); err == nil {
+		t.Fatal("exchange with unconfirmed execution attribution accepted as evidence")
+	}
+	// The lineage row cannot be created for an execution the runner never admitted.
+	if err := s.DB.RecordChatGPTPlanExecutionCapture(ctx, lease.TaskID, lease.ExecutionID, e.ID, strings.Repeat("a", 64), true); !errors.Is(err, db.ErrChatGPTPlanLineage) {
+		t.Fatalf("capture recorded for an unadmitted execution: %v", err)
+	}
+	// Task-shared captures (API-key workflows) carry no execution and stay usable.
+	shared := e
+	shared.ID = "scoped-44444444444444444444444444444444"
+	if _, err := s.Traffic.RecordScoped(ctx, fmt.Sprint(in.TaskID), shared); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExecutionCaptureConsistent(ctx, shared.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AutomatedFor(in.TaskID).Record(ctx, in, []db.TrafficRef{{TrafficID: shared.ID, Role: "proof"}}); err != nil {
+		t.Fatalf("task-shared capture refused: %v", err)
+	}
+}

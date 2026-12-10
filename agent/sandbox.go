@@ -67,6 +67,24 @@ type SandboxRunInfo struct {
 	ResolveScope func() (domains, cidrs []string)
 }
 
+type sandboxToolUseKey struct{}
+
+// WithSandboxToolUse records the id of the model tool call a sandbox execution
+// answers. Tools set it from their ToolContext; it is never read from tool
+// arguments. Guarded dispatch uses it to link the action to its approval.
+func WithSandboxToolUse(ctx context.Context, toolUseID string) context.Context {
+	if toolUseID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sandboxToolUseKey{}, toolUseID)
+}
+
+// SandboxToolUseFrom returns the tool-use id set by WithSandboxToolUse.
+func SandboxToolUseFrom(ctx context.Context) string {
+	id, _ := ctx.Value(sandboxToolUseKey{}).(string)
+	return id
+}
+
 type sandboxCtxKey struct{}
 
 // WithSandboxRunInfo attaches per-task sandbox metadata to ctx.
@@ -188,6 +206,7 @@ func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *a
 	if tc != nil {
 		workDir = tc.WorkingDir
 		env = tc.Env
+		ctx = WithSandboxToolUse(ctx, tc.ToolUseID)
 	}
 	resp, err := ExecInSandbox(ctx, []string{"bash", "-c", in.Command}, workDir, in.TimeoutMS, env)
 	if err != nil {

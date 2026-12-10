@@ -76,7 +76,7 @@ func TestPodmanScopedCapture(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := pg.InitSecrets(t.TempDir()); err != nil { t.Fatal(err) }
+		if err := pg.InitSecrets(podmanSecretDir(t)); err != nil { t.Fatal(err) }
 		for i := 0; i < 2; i++ {
 			task, err := pg.CreateTask(fmt.Sprintf("phase15 podman task %d", i), "isolated synthetic target", nil, 0, 0)
 			if err != nil {

@@ -79,7 +79,7 @@ func TestExecutionRunnerProcessRecoveryPodman(t *testing.T) {
 			start := func() int {
 				t.Helper()
 				cmd := exec.Command(binary)
-				cmd.Env = append(os.Environ(), "ARTEX_RUNNER_ADDR="+addr, "ARTEX_RUNNER_TOKEN="+token, "ARTEX_RUNNER_BACKEND=docker", "DOCKER_HOST=unix://"+os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), "ARTEX_WORKER_IMAGE="+DefaultWorkerImage, "ARTEX_EGRESS_PROXY_IMAGE=artex-egress-proxy:phase15", "ARTEX_WORKSPACE_ROOT="+filepath.Join(root, "tasks"), "ARTEX_HOST_WORKSPACE_ROOT="+filepath.Join(root, "tasks"), "ARTEX_AUDIT_ROOT="+filepath.Join(root, "egress-audit"), "ARTEX_HOST_AUDIT_ROOT="+filepath.Join(root, "egress-audit"), "ARTEX_RUNNER_EXECUTION_DB="+filepath.Join(root, "ledger", "executions.sqlite"), "ARTEX_TASK_NET_PREFIX=artex-p17-receipt-", "ARTEX_EGRESS_NET=artex-p17-receipt-egress")
+				cmd.Env = append(os.Environ(), "ARTEX_RUNNER_ADDR="+addr, "ARTEX_RUNNER_TOKEN="+token, "ARTEX_RUNNER_BACKEND=docker", "DOCKER_HOST=unix://"+os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), "ARTEX_WORKER_IMAGE="+DefaultWorkerImage, "ARTEX_EGRESS_PROXY_IMAGE="+executionCaptureProxyImage, "ARTEX_WORKSPACE_ROOT="+filepath.Join(root, "tasks"), "ARTEX_HOST_WORKSPACE_ROOT="+filepath.Join(root, "tasks"), "ARTEX_AUDIT_ROOT="+filepath.Join(root, "egress-audit"), "ARTEX_HOST_AUDIT_ROOT="+filepath.Join(root, "egress-audit"), "ARTEX_RUNNER_EXECUTION_DB="+filepath.Join(root, "ledger", "executions.sqlite"), "ARTEX_TASK_NET_PREFIX=artex-p17-receipt-", "ARTEX_EGRESS_NET=artex-p17-receipt-egress")
 				log, err := os.CreateTemp(root, "runner-*.log")
 				if err != nil {
 					t.Fatal(err)

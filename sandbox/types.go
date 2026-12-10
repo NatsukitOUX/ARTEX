@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -92,13 +93,16 @@ type ExecResponse struct {
 	BackendExecutionID string `json:"backend_execution_id,omitempty"`
 	WorkerID           string `json:"worker_id,omitempty"`
 	// ProxyID is the proxy observed at backend dispatch, not an exclusive capture lease.
-	ProxyID    string `json:"proxy_id,omitempty"`
-	ExitCode   int    `json:"exit_code"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	Truncated  bool   `json:"truncated"`
-	TimedOut   bool   `json:"timed_out"`
-	DurationMS int64  `json:"duration_ms"`
+	ProxyID string `json:"proxy_id,omitempty"`
+	// CaptureSession is set only by the durable execution path when the backend
+	// ran the command inside an execution-exclusive proxy session.
+	CaptureSession *CaptureSession `json:"capture_session,omitempty"`
+	ExitCode       int             `json:"exit_code"`
+	Stdout         string          `json:"stdout"`
+	Stderr         string          `json:"stderr"`
+	Truncated      bool            `json:"truncated"`
+	TimedOut       bool            `json:"timed_out"`
+	DurationMS     int64           `json:"duration_ms"`
 }
 
 // KillResponse is the response body for POST /v1/tasks/{id}/kill.
@@ -159,4 +163,32 @@ func PanelConfigFromEnv() (PanelConfig, error) {
 // IsUnavailable reports whether err indicates the sandbox runner or Docker cannot be reached.
 func IsUnavailable(err error) bool {
 	return errors.Is(err, ErrRunnerUnavailable) || errors.Is(err, ErrDockerUnavailable)
+}
+
+// CaptureSession is the runner's statement about one execution-exclusive proxy
+// session. The runner creates a fresh worker and a fresh egress proxy for the
+// execution, holds the task's exclusive execution lock for its whole duration,
+// and binds the proxy's ingest capability to ExecutionID. Exclusive is true only
+// when that isolation was established; Sealed is true only when the proxy was
+// stopped gracefully (in-flight capture deliveries drained) before its
+// capability was revoked. Neither is supplied or influenced by the worker.
+type CaptureSession struct {
+	ExecutionID string `json:"execution_id"`
+	WorkerID    string `json:"worker_id"`
+	ProxyID     string `json:"proxy_id"`
+	Exclusive   bool   `json:"exclusive"`
+	Sealed      bool   `json:"sealed"`
+}
+
+// CaptureLease is what the runner resolves a proxy ingest capability to. A
+// legacy task-shared proxy has no ExecutionID.
+type CaptureLease struct {
+	TaskID      string `json:"task_id"`
+	ExecutionID string `json:"execution_id,omitempty"`
+}
+
+// CaptureExecutor is implemented by backends that can run one command inside an
+// execution-exclusive proxy session.
+type CaptureExecutor interface {
+	ExecCapture(ctx context.Context, taskID, executionID string, req ExecRequest) (ExecResponse, error)
 }
