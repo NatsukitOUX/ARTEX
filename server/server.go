@@ -51,6 +51,8 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	handlerOnce sync.Once
+	handler     http.Handler
 	planMu      sync.Mutex
 	planPending map[string]planPendingAttempt
 	planClient  *chatgptplan.Client // nil selects official endpoints; tests inject a mock
@@ -399,10 +401,15 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		// A guarded Plan action can have reached its target before the panel
-		// lost the runner acknowledgement. Do not automatically replay its
-		// transcript or admit another action on this task after a restart.
+		// lost the runner acknowledgement. Even before dispatch, its provider
+		// and approval continuation cannot yet be reconstructed safely. Hold
+		// every restored Plan task instead of replaying or replanning it.
 		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			pending, checkErr := m.pg.HasUnreconciledChatGPTPlanAction(s.ctx, tid)
+			checkErr := m.pg.HoldRecoveredChatGPTPlanTask(s.ctx, tid)
+			pending := false
+			if checkErr == nil {
+				pending, checkErr = m.pg.HasUnreconciledChatGPTPlanAction(s.ctx, tid)
+			}
 			if checkErr != nil || pending {
 				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
 				if pauseErr := m.SetTaskPaused(t.ID, true); pauseErr != nil {
@@ -1191,7 +1198,8 @@ func (s *Server) apiRoutes() *apiMux {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.handlerFor(s.apiRoutes())
+	s.handlerOnce.Do(func() { s.handler = s.handlerFor(s.apiRoutes()) })
+	return s.handler
 }
 
 // handlerFor builds the production handler around an API mux. Handler uses

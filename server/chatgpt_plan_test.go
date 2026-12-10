@@ -32,7 +32,9 @@ func TestChatGPTPlanServerLifecycleWithMockOAuth(t *testing.T) {
 	if m.pg == nil {
 		db.SkipNoPG(t)
 	}
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer stopTestServer(t, s, cancel)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +343,9 @@ func TestChatGPTPlanTerminalRefreshRetainsRegistration(t *testing.T) {
 		fmt.Fprint(w, `{"error":"invalid_grant"}`)
 	}))
 	defer fake.Close()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer stopTestServer(t, s, cancel)
 	s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Issuer: "https://auth.example", Token: fake.URL + "/token"}, HTTP: &http.Client{Timeout: time.Second}}
 	c := &db.ChatGPTPlanCredential{ClientID: fmt.Sprintf("oaiapp_terminal_%d", time.Now().UnixNano()), Issuer: "https://auth.example", Subject: "subject-1", Scopes: chatgptplan.Scope, AccessToken: "expired-access", RefreshToken: "expired-refresh", IDToken: "old-id", TokenType: "Bearer", ExpiresAt: time.Now().Add(-time.Hour)}
 	if err := m.pg.SaveChatGPTPlanCredential(context.Background(), c); err != nil {

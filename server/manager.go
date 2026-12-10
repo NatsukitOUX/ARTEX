@@ -1129,6 +1129,9 @@ func (m *Manager) UpdateProxyPoolEntry(id int64, edit pgdb.ProxyPoolEdit) (pgdb.
 }
 
 func (m *Manager) Close() error {
+	// Join enrichment before closing its database. Do not hold m.mu: an
+	// in-flight HTTP probe may still be resolving m.ProxyAddr.
+	m.enrich.Close()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {

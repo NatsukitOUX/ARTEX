@@ -27,7 +27,9 @@ func TestChatGPTPlanGuardedLocalRunLifecycle(t *testing.T) {
 	if m.pg == nil {
 		db.SkipNoPG(t)
 	}
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer stopTestServer(t, s, cancel)
 	s.applyPasswordVersion(1)
 	token, err := signJWTVersion(s.jwtKey, 1)
 	if err != nil {

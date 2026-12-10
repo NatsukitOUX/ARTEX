@@ -73,10 +73,11 @@ type Engine struct {
 	// ARTEX_SANDBOX=required mode, nil otherwise. It is set once, before jobs.
 	sandboxPolicy func(context.Context) *sandbox.EgressPolicy
 
-	jobs   chan job
-	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
-	once   sync.Once
-	closed chan struct{}
+	jobs    chan job
+	cool    sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
+	once    sync.Once
+	closed  chan struct{}
+	workers sync.WaitGroup
 }
 
 const (
@@ -102,7 +103,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		closed: make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
-		go e.worker()
+		e.workers.Go(e.worker)
 	}
 	return e
 }
@@ -340,10 +341,20 @@ func (e *Engine) Close() {
 		return
 	}
 	e.once.Do(func() { close(e.closed) })
+	e.workers.Wait()
+	if e.client != nil {
+		e.client.CloseIdleConnections()
+	}
 }
 
 func (e *Engine) worker() {
 	for {
+		// Closing takes priority over queued best-effort work.
+		select {
+		case <-e.closed:
+			return
+		default:
+		}
 		select {
 		case <-e.closed:
 			return
