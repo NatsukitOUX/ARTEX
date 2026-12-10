@@ -257,10 +257,15 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	// A verified finding keeps its POE level and note. An inconclusive, failed or
 	// stopped retest never downgrades anything; its verdict stays in finding_retests.
 	// The human disposition (status) is not touched here.
+	// A guarded Plan finding is never promoted (execution provenance is
+	// incomplete); the retest still finishes and keeps its own verdict. The
+	// database trigger from migration 0037 remains the backstop.
 	if finalStatus == "completed" && (verdict == "reproduced" || verdict == "fixed") {
 		note := fmt.Sprintf("retest #%d: %s — %s", id, verdict, truncateRunes(summary, retestNoteSummaryRunes))
 		if _, err := tx.Exec(`UPDATE findings SET verification_status='verified', verification_note=$2
-			WHERE id=$1 AND verification_status IN ('unverified','not_assessed','blocked')`, findingID, note); err != nil {
+			WHERE id=$1 AND verification_status IN ('unverified','not_assessed','blocked')
+			AND NOT chatgpt_plan_task_is_guarded(task_id)
+			AND NOT EXISTS(SELECT 1 FROM chatgpt_plan_finding_holds h WHERE h.finding_id=findings.id)`, findingID, note); err != nil {
 			return err
 		}
 	}

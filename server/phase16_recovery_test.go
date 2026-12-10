@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/google/uuid"
@@ -76,6 +77,8 @@ func TestPhase16RestartHoldsUnacknowledgedAction(t *testing.T) {
 	defer func() { setupTokenOut = oldSetupOut }()
 	serverCtx, cancel := context.WithCancel(ctx)
 	stub := &stubSandboxClient{health: sandbox.HealthResponse{OK: true, Docker: true}}
+	previousExecutor := agent.CurrentSandboxExecutor()
+	defer agent.SetSandboxExecutor(previousExecutor)
 	s := New(serverCtx, restarted, t.TempDir(), root, t.TempDir(), WithSandbox(stub, sandbox.ModeRequired))
 	defer stopTestServer(t, s, cancel)
 	restored, ok := restarted.Task(task.ID)

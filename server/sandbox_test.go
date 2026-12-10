@@ -268,6 +268,11 @@ func TestTaskSandboxRunInfoIncludesCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTaskWithOptions: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := pg.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+	})
 
 	info := taskSandboxRunInfo(pg, t.TempDir(), strconv.FormatInt(task.ID, 10))
 	domJoined := strings.Join(info.ScopeDomains, ",")

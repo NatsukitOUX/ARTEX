@@ -38,6 +38,20 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pg.Close() })
 
+	// Every task belongs to this fixture. Leaving these rows behind makes every
+	// later Server.New recover ten unrelated tasks and scan /proc for each one.
+	createTask := func(description, goal string, opts db.TaskCreateOptions) (*db.Task, error) {
+		task, err := pg.CreateTaskWithOptions(description, goal, opts)
+		if err == nil {
+			t.Cleanup(func() {
+				if err := pg.DeleteTask(task.ID); err != nil {
+					t.Errorf("delete fixture task %d: %v", task.ID, err)
+				}
+			})
+		}
+		return task, err
+	}
+
 	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired})
 	t.Cleanup(func() { agent.SetSandboxExecutor(nil) })
 
@@ -161,7 +175,7 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	// (AddAutoScope) + agent-added company -> ALL DENIED across proxy,
 	// WebFetch, and shared browser.
 	// -----------------------------------------------------------------------
-	tUnscoped, err := pg.CreateTaskWithOptions("unscoped-drift-"+suffix, "goal", db.TaskCreateOptions{})
+	tUnscoped, err := createTask("unscoped-drift-"+suffix, "goal", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatalf("CreateTaskWithOptions unscoped: %v", err)
 	}
@@ -281,7 +295,7 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCompanyWithScope opComp: %v", err)
 	}
-	tOpComp, err := pg.CreateTaskWithOptions("op-company-"+suffix, "goal", db.TaskCreateOptions{
+	tOpComp, err := createTask("op-company-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs: []int64{opCompID},
 	})
 	if err != nil {
@@ -313,7 +327,7 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	// -----------------------------------------------------------------------
 	oldRetargetHost := "old-inst-" + suffix + ".test"
 	newRetargetHost := "new-inst-" + suffix + ".test"
-	tRetarget, err := pg.CreateTaskWithOptions("retarget-"+suffix, "Test https://"+oldRetargetHost, db.TaskCreateOptions{})
+	tRetarget, err := createTask("retarget-"+suffix, "Test https://"+oldRetargetHost, db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatalf("CreateTaskWithOptions retarget: %v", err)
 	}
@@ -340,13 +354,13 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	// the empty allowlist that made every connection from a chat-spawned task
 	// 403. Provenance stays agent; the approval column records that the
 	// consent predates the spawn.
-	tCaller, err := pg.CreateTaskWithOptions("caller-"+suffix, "goal", db.TaskCreateOptions{
+	tCaller, err := createTask("caller-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs: []int64{opCompID},
 	})
 	if err != nil {
 		t.Fatalf("CreateTaskWithOptions caller: %v", err)
 	}
-	tAgentSpawn, err := pg.CreateTaskWithOptions("agent-spawn-"+suffix, "goal", db.TaskCreateOptions{
+	tAgentSpawn, err := createTask("agent-spawn-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs:           []int64{opCompID},
 		CompanyScopeByAgent:  true,
 		CompanyScopeCallerID: tCaller.ID,
@@ -381,13 +395,13 @@ VALUES ($1, 'domain', $2, $2, false)`, halfID, "agent-row-"+suffix+".test"); err
 	}
 	// Keep the trust boundary satisfied here, so this case tests the
 	// half-approved inventory itself and not an unreachable company.
-	tHalfCaller, err := pg.CreateTaskWithOptions("half-caller-"+suffix, "goal", db.TaskCreateOptions{
+	tHalfCaller, err := createTask("half-caller-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs: []int64{halfID},
 	})
 	if err != nil {
 		t.Fatalf("CreateTaskWithOptions half-caller: %v", err)
 	}
-	tHalf, err := pg.CreateTaskWithOptions("half-spawn-"+suffix, "goal", db.TaskCreateOptions{
+	tHalf, err := createTask("half-spawn-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs:           []int64{halfID},
 		CompanyScopeByAgent:  true,
 		CompanyScopeCallerID: tHalfCaller.ID,
@@ -406,13 +420,13 @@ VALUES ($1, 'domain', $2, $2, false)`, halfID, "agent-row-"+suffix+".test"); err
 	if err != nil {
 		t.Fatalf("CreateCompanyWithScope emptyComp: %v", err)
 	}
-	tEmptyCaller, err := pg.CreateTaskWithOptions("empty-caller-"+suffix, "goal", db.TaskCreateOptions{
+	tEmptyCaller, err := createTask("empty-caller-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs: []int64{emptyID},
 	})
 	if err != nil {
 		t.Fatalf("CreateTaskWithOptions empty-caller: %v", err)
 	}
-	tEmpty, err := pg.CreateTaskWithOptions("empty-spawn-"+suffix, "goal", db.TaskCreateOptions{
+	tEmpty, err := createTask("empty-spawn-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs:           []int64{emptyID},
 		CompanyScopeByAgent:  true,
 		CompanyScopeCallerID: tEmptyCaller.ID,
@@ -429,7 +443,7 @@ VALUES ($1, 'domain', $2, $2, false)`, halfID, "agent-row-"+suffix+".test"); err
 	// through, so nothing is auto-approved silently - the child keeps the
 	// empty allowlist until the operator confirms the link (#841, review
 	// 6154399166).
-	tNoCaller, err := pg.CreateTaskWithOptions("nocaller-"+suffix, "goal", db.TaskCreateOptions{
+	tNoCaller, err := createTask("nocaller-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs:          []int64{opCompID},
 		CompanyScopeByAgent: true,
 	})

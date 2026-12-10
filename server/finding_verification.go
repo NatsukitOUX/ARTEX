@@ -138,6 +138,13 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 // its bound traffic and the quotes the agent supplied. poe is the declared POE
 // level (0 when absent). It never returns "verified" unless every rule passes.
 func (s *Server) assessFindingVerification(ctx context.Context, findingID int64, poe int, quotes []string) (status, note string) {
+	blocked, err := s.m.pg.FindingPlanProvenanceBlocked(ctx, findingID)
+	if err != nil {
+		return db.VerificationBlocked, "execution provenance lookup unavailable"
+	}
+	if blocked {
+		return db.VerificationBlocked, db.PlanProvenanceBlockedReason
+	}
 	finding, err := s.m.pg.GetFinding(findingID)
 	if err != nil {
 		return db.VerificationNotAssessed, "finding read error: " + err.Error()

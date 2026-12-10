@@ -98,6 +98,8 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 	oldSetupOut := setupTokenOut
 	setupTokenOut = io.Discard
 	defer func() { setupTokenOut = oldSetupOut }()
+	previousExecutor := agent.CurrentSandboxExecutor()
+	defer agent.SetSandboxExecutor(previousExecutor)
 	s := New(ctx, m, t.TempDir(), root, t.TempDir(), WithSandbox(client, sandbox.ModeRequired))
 	var cleanupTask *Task
 	defer func() {
@@ -172,6 +174,7 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 	}
 
 	var calls atomic.Int32
+	var proofRejected atomic.Bool
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			Tools []struct {
@@ -182,6 +185,7 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 			Input []struct {
 				Type   string `json:"type"`
 				CallID string `json:"call_id"`
+				Output string `json:"output"`
 			} `json:"input"`
 			MaxOutputTokens *int `json:"max_output_tokens"`
 		}
@@ -206,6 +210,9 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 		for _, item := range payload.Input {
 			if item.Type == "function_call_output" {
 				last = item.CallID
+				if strings.HasPrefix(item.CallID, "fixture_prove_goal_") && strings.Contains(item.Output, db.PlanProvenanceBlockedReason) {
+					proofRejected.Store(true)
+				}
 			}
 		}
 		name, args := "", ""
@@ -303,13 +310,14 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.After(25 * time.Second)
-	for m.TaskStatus(task.ID) != "done" {
+	for !proofRejected.Load() {
 		select {
 		case <-deadline:
-			t.Fatalf("task did not finish: status=%s calls=%d operations=%d", m.TaskStatus(task.ID), calls.Load(), operations.Load())
+			t.Fatalf("provenance rejection did not reach model: status=%s calls=%d operations=%d", m.TaskStatus(task.ID), calls.Load(), operations.Load())
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	s.engine.Pause(task.ID, agent.AbortPausedOnReload)
 	if operations.Load() != 1 {
 		t.Fatalf("target operations=%d, want one", operations.Load())
 	}
@@ -357,8 +365,14 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 		t.Fatalf("binding lacks persisted integrity metadata: %+v", binding)
 	}
 	goal, err := task.Store.GetNode(goalID)
-	if err != nil || goal == nil || goal.State != "met" {
-		t.Fatalf("goal proof did not complete: goal=%+v err=%v", goal, err)
+	if err != nil || goal == nil || goal.State == "met" {
+		t.Fatalf("incomplete provenance closed goal: goal=%+v err=%v", goal, err)
+	}
+	if finding.VerificationStatus == db.VerificationVerified {
+		t.Fatal("incomplete lineage verified finding")
+	}
+	if err := m.pg.SetFindingVerification(findingID, db.VerificationVerified, 3, "synthetic quote"); err == nil {
+		t.Fatal("incomplete lineage promotion accepted")
 	}
 	var approvedStatus string
 	if err := m.pg.QueryRowContext(ctx, `SELECT status FROM intercept_pending WHERE id=$1 AND task_id=$2`, approvalID, task.ID).Scan(&approvedStatus); err != nil || approvedStatus != "allowed" {

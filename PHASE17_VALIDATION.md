@@ -1,4 +1,178 @@
-# Phase 17 continuation from df09b2cd
+# Phase 17 continuation from 2f9657e2
+
+## Decision and scope
+
+**NO-GO for restricted local task-selector integration. Phase 17 is incomplete.**
+The provider remains hidden. This checkout already contained `df09b2cd` and
+`2f9657e2` after the requested base `2c7635f7`; both are preserved.
+
+This continuation closes the previously documented acceptance of Plan finding
+proof without execution lineage, and repairs server test isolation. It does not
+claim six live panel restart checkpoints or safe operator retry. No live OpenAI
+inference, production target, unrestricted tool, provider fallback, or selector
+integration was enabled.
+
+## Verification gate
+
+Migration `0037_chatgpt_plan_verification_gate.sql` classifies guarded tasks from
+immutable task identity, run authorization, or the original dispatch journal.
+Its PostgreSQL trigger rejects every INSERT/UPDATE that would store a guarded
+finding as `verified`, including direct SQL retest/import paths. Deleting the
+OAuth account does not remove this gate. Ordinary provider findings retain their
+existing verification behavior.
+
+`chatgpt_plan_finding_holds` keeps the classification per finding, independent of
+the task: findings outlive task deletion (`findings.task_id` is `ON DELETE SET
+NULL`) while every row that classifies the task cascades away. A hold is written
+when a guarded finding is inserted or updated, when a task identity is bound
+(existing findings), when a finding is reassigned away from a guarded task, and
+by a `BEFORE DELETE` trigger on `tasks` for any finding not yet held. Hold rows
+reject UPDATE, and reject DELETE while their finding exists; they disappear only
+through the cascade from a deleted finding. `FinishFindingRetest` skips the
+`verified` promotion for a guarded or held finding, so a reproduced/fixed retest
+still completes and keeps its own verdict instead of failing on the trigger.
+
+Limits of this control: it is enforced inside PostgreSQL against application
+writers. A database role that can drop triggers, truncate the hold table or
+delete `chatgpt_plan_task_identity` rows directly is outside its threat model.
+Migration 0037 was amended before its first commit; a disposable database that
+applied the earlier uncommitted text must be recreated (checksum mismatch).
+
+`FindingPlanProvenanceBlocked` feeds the report verifier and finding proof
+checker. The latter now also requires the finding, node, task and caller's
+exploration to agree. Unverified observations, reports and task-owned bindings
+remain available for operator investigation; neither an operator assessment nor
+a runner admission opens the gate. This is a conservative rejection policy,
+**not a completed lineage verifier**. Historical findings are not rewritten by
+this migration; evaluating their proof again is blocked if they are guarded.
+
+The combined mock-model/Podman fixture retains approval, scoped HTTP execution,
+authenticated capture, PostgreSQL binding, digest and duplicate-dispatch checks.
+Its stronger expected outcome is now refusal of `prove_goal`, with that refusal
+returned to the mock model and the goal left unmet. The former positive Phase 16
+proof result is no longer an acceptable Phase 17 outcome.
+
+## Restart and reconciliation blockers
+
+The production executable still lacks an authenticated test-only admission seam
+for a mock Plan task and a durable suspended model/tool continuation. A seeded
+approval row is not a live suspended tool call. Safe resumption needs the exact
+call, approval, consent/session identity and linked new attempt to be persisted
+before dispatch. This continuation does not add a production bypass to simulate
+these conditions.
+
+| Requested panel checkpoint | Result / limitation |
+| --- | --- |
+| Before human approval | Live panel/model termination not validated. Recovery conservatively holds restored Plan tasks. |
+| Approval pending | Actual panel seeded pending/denied/allowed recovery fixture exists; this is not live waiter recovery. |
+| Approved, before execution | Runner reservation fencing is covered separately; combined live panel boundary missing. |
+| HTTP effect before acknowledgement | Real runner SIGKILL fixture covers uncertainty and target operation count; live panel boundary missing. |
+| Ingestion before binding | Ingestion replay and transactional binding covered separately; live panel SIGKILL missing. |
+| Finding and binding complete | Combined fixture retains an unverified finding/binding; live panel SIGKILL missing. |
+
+Existing operator review uses ARTEX authentication, current session checks and
+original immutable task ownership. It displays task approvals, calls, journal
+state, server-linked runner receipts and task evidence. The append-only assessment
+records operator, session version, outcome, timestamp and justification; unique
+(task, intent) insertion fences repeated/concurrent decisions. Outcomes distinguish
+confirmed completed, confirmed not executed and uncertain **operator assertions**.
+All remain blocked. There is no positive retry/release endpoint. A runner's
+`not_executed` cancellation can fence an unstarted reservation but does not restore
+a lost tool continuation. Safe retry still needs a new linked attempt with fresh
+consent, scope and approval checks. No automatic replay is introduced.
+
+## Provenance inventory and precise missing edges
+
+Migration 0036 preserves task → original ARTEX actor → consent UUID → account,
+profile and model (without credentials), and intent/journal → runner execution
+UUID plus normalized request digest. The runner's private durable SQLite ledger
+preserves admission state, worker/proxy/backend IDs and response digest. The
+traffic index preserves authenticated task ownership and immutable exchange
+payload digest; PostgreSQL evidence snapshots/bindings retain request/response
+body hashes and task ownership.
+
+Missing: immutable exact model-call/approval → journal edge; execution-exclusive
+proxy/capture identity; exchange → execution edge; a transactionally verified
+complete chain to each finding/binding. A shared task proxy can carry concurrent
+or background traffic after a command returns. Matching timestamps, task IDs,
+commands or a completed runner receipt cannot safely fill these edges. A full
+lineage schema and verifier are still required before opening the new gate.
+Task B cannot prove Task A's finding through the database proof checker; existing
+scoped evidence protections also continue to reject cross-task binding.
+
+No exactly-once external execution claim is made. Database idempotency and a
+runner admission fence do not resolve a lost acknowledgement of an external
+side effect.
+
+## Current validation results
+
+Run on 2026-12-10 against this working tree (base `2f9657e2`) with a disposable
+PostgreSQL 16 container, fresh database prefixes, mock Responses, synthetic
+credentials, rootless Podman and the isolated synthetic target `192.168.122.1`.
+No live inference and no production target. The earlier continuation was
+interrupted before its regressions finished; nothing below is carried over from
+that interrupted run.
+
+| Check | Result |
+| --- | --- |
+| Full PostgreSQL server suite, original 12-minute deadline, run alone | **Passed in 304.038s**: 886 top-level tests passed, 43 existing opt-in/platform skips, 0 failed. |
+| All 36 Go source-package paths, PostgreSQL unset | Passed (31 packages with tests; database tests skip). Server 52.146s, traffic 72.521s. `go test ./...` still cannot traverse `data/exec-home`. |
+| Full PostgreSQL db / agent / evidence / intercept | Passed: 219.363s / 98.875s / 5.800s / 31.313s. Includes migration upgrade/replay coverage and the existing API-key provider and retest regressions. |
+| Provenance gate tests (`db`, PostgreSQL, also under `-race`) | Passed: `TestPlanIncompleteProvenanceCannotVerify`, `TestPlanBindingHoldsExistingFindings`, `TestPlanLateGuardHoldsFindingsOnDeleteAndReassign`. |
+| Migration 0037 | Applied on fresh databases by every PostgreSQL run above; replayed by hand on a migrated database without error; all four gate triggers present; zero guarded findings without a hold afterwards. |
+| Focused race, PostgreSQL: db / agent (`Plan\|Phase1[67]\|Provenance\|Retest\|Verif\|ScopeDrift\|SandboxRunInfo\|Recovery\|Reconcil`) | Passed: 21.028s / 35.402s. |
+| Focused race, PostgreSQL: server, same filter | **1 failure in 3 runs.** `TestResumePlanningQueuedTaskKeepsAdmissionBarrier` failed once (`task_resume_planning_test.go:121`: got `status:running queued:false`, want queued) while the db and agent race packages ran in parallel. Two reruns of the same filter passed (64.714s, 69.219s), as did five isolated `-race` runs and the full non-race suite. The test (ordinary queue admission, no Plan code, not touched by this change) is recorded as an unresolved intermittent; no timeout or assertion was changed. |
+| Full race: enrich / sandbox / traffic / evidence / chatgptplan | Passed: 4.811s / 16.712s / 396.161s / 6.720s / 4.301s. |
+| Rootless Podman containment, detached-child termination, exit-124, scoped capture + PostgreSQL | Passed, 57.623s for the sandbox package run including the runner fixture below. |
+| Actual runner process SIGKILL (`TestExecutionRunnerProcessRecoveryPodman`) | Passed, 12.99s: reserved (0 target operations), side effect before acknowledgement (1), completed (1); replay refused in each. Three runner boundaries, not six panel checkpoints. |
+| Actual panel process SIGKILL (`TestPhase17PanelProcessRecovery`) | Passed, 9.01s: rebuilt `cmd/artex`, exit 137, new PID, pending/denied/allowed decisions and recovery holds preserved. Seeded persisted state, not a live suspended tool call. |
+| Combined mock-model / Podman / PostgreSQL task (`TestPhase16ModelDrivenPodmanHTTP`) | Passed, 14.37s, with the new expected outcome: one target operation, finding and binding stored unverified, `prove_goal` refused with the provenance reason returned to the mock model, goal not met, direct promotion rejected. |
+| Frontend (Node 22.23.3) | `tsc --noEmit` passed. Auth 40, provider compatibility 10, scope approval 11, task egress 5, traffic stream 7, reducers 156 passed. No browser interaction or visual QA. |
+| API-key provider compatibility | Covered by the all-package, PostgreSQL and frontend runs above; ordinary-provider verification and retest promotion are asserted unchanged. No provider routing or selector change; no `web/` file is modified. |
+| `gofmt`, `go vet ./db ./server`, `git diff --check` | Clean. |
+| Helm rendering, Kubernetes durability, Compose parse | Not rerun in this continuation. |
+
+### Server-suite timeout root cause
+
+The 12-minute overrun was cumulative fixture work. Eleven ordinary task rows
+leaked into the package database: ten from
+`TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser` and one from
+`TestTaskSandboxRunInfoIncludesCompanyScope`. Every later `Server.New` restored
+them and ran fail-closed recovery plus a local-process scan per task. The fix is
+in tests only: both fixtures now delete their tasks; operator-review, Phase 16
+recovery and Podman fixtures restore the process-wide sandbox executor they
+install; the scripted worker fixture cancels its run context on cleanup.
+Production recovery, process cleanup and timeouts are unchanged. The suite now
+completes in about 304s on this host (301.9s in the interrupted run, 304.0s
+here), with the same 886 passing tests previously reached only by splitting it.
+
+### Corrections made while finishing this continuation
+
+- Hold rows could be removed with a direct DELETE; they are now deletable only
+  through the cascade from their finding.
+- A finding stored before its task became guarded through a classifier without
+  its own trigger (or concurrently with the identity row) had no hold, so task
+  deletion would have released it. Task deletion and reassignment now write it.
+- A reproduced/fixed retest of a guarded finding failed the whole
+  `FinishFindingRetest` transaction on the trigger, leaving the retest
+  unfinished. Promotion is now skipped and the retest completes.
+
+## Implemented controls versus open requirements
+
+Implemented and validated here: fail-closed verification gate at the database,
+report verifier and proof checker; per-finding holds that survive task and
+account deletion; cross-task proof rejection; test isolation repairs.
+
+Still open, each blocking: (1) all six live panel OS-process restart
+checkpoints; (2) safe action retry and operator reconciliation across recovery;
+(3) complete execution-specific provenance from runner action to recorded HTTP
+exchange. The gate refuses verification because (3) is missing; it does not
+supply it. **Decision: NO-GO. The ChatGPT Plan provider stays out of the general
+task selector.**
+
+---
+
+# Historical validation at 2f9657e2
 
 ## Decision
 

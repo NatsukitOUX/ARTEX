@@ -414,12 +414,14 @@ func runScriptedWorker(t *testing.T, g *gateServer, task *Task, p llm.Provider, 
 		t.Fatal("no intent claimed")
 	}
 	worker := agent.NewWorker(p, "test-model", g.m.dir, nil, 0, 8, extra...)
+	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		g.s.engine.runIntent(context.Background(), task, "work#1", worker, intent, token, "", "")
+		g.s.engine.runIntent(runCtx, task, "work#1", worker, intent, token, "", "")
 	}()
 	t.Cleanup(func() {
+		cancel()
 		select {
 		case <-done:
 		case <-time.After(60 * time.Second):

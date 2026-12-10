@@ -541,7 +541,10 @@ func (s *ExplorationStore) VerifyFindingProofForNode(
 		findingID int64
 		assetRaw  []byte
 	)
-	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(asset_ids,'[]'::jsonb) FROM findings WHERE node_id=$1`, nodeID).Scan(&findingID, &assetRaw)
+	err := s.db.QueryRowContext(ctx, `SELECT f.id, COALESCE(f.asset_ids,'[]'::jsonb) FROM findings f
+JOIN exploration_nodes n ON n.id=f.node_id
+JOIN tasks t ON t.id=f.task_id AND t.exploration_id=n.exploration_id
+WHERE f.node_id=$1 AND n.exploration_id=$2`, nodeID, s.ID()).Scan(&findingID, &assetRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &FindingProofCheck{
 			Proven: false,
@@ -552,6 +555,13 @@ func (s *ExplorationStore) VerifyFindingProofForNode(
 		return nil, err
 	}
 	var assetIDs []int64
+	blocked, err := s.db.FindingPlanProvenanceBlocked(ctx, findingID)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return &FindingProofCheck{FindingID: findingID, Reason: PlanProvenanceBlockedReason}, nil
+	}
 	_ = json.Unmarshal(assetRaw, &assetIDs)
 
 	rows, err := s.db.QueryContext(ctx, `

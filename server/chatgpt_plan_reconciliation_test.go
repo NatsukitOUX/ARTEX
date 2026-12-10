@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/google/uuid"
@@ -34,6 +35,8 @@ func TestPlanActionReviewAuthentication(t *testing.T) {
 	}
 	runnerHTTP := httptest.NewServer(runner.Handler())
 	defer runnerHTTP.Close()
+	previousExecutor := agent.CurrentSandboxExecutor()
+	defer agent.SetSandboxExecutor(previousExecutor)
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), WithSandbox(sandbox.NewClient(runnerHTTP.URL, "synthetic-runner-token"), sandbox.ModeRequired))
 	defer stopTestServer(t, s, cancel)
 	s.applyPasswordVersion(1)
