@@ -58,6 +58,9 @@ type SandboxRunInfo struct {
 	// BeforeExec is installed by the trusted engine. It durably marks guarded
 	// task actions before a runner or WebFetch HTTP call; model input cannot set it.
 	BeforeExec func(context.Context, RunInfo) error
+	// Dispatch is installed by the engine for guarded durable runner admission.
+	// It runs only after BeforeExec and cannot be supplied by a tool argument.
+	Dispatch func(context.Context, RunInfo, sandbox.ExecRequest) (sandbox.ExecResponse, error)
 	// ResolveScope, when non-nil, refreshes ScopeDomains and ScopeCIDRs on each
 	// sandbox execution or policy check so operator scope approvals and
 	// revocations apply immediately inside an already-running intent or round.
@@ -145,7 +148,13 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 			return sandbox.ExecResponse{}, err
 		}
 	}
-	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
+	var resp sandbox.ExecResponse
+	var err error
+	if info.Dispatch != nil {
+		resp, err = info.Dispatch(ctx, RunInfoFrom(ctx), req)
+	} else {
+		resp, err = ex.Runner.Exec(ctx, info.TaskID, req)
+	}
 	// A run deadline or task cancellation says nothing about runner health.
 	// Keep this guard even for runner implementations that wrap cancellation.
 	if err != nil && ctx.Err() == nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {

@@ -96,13 +96,14 @@ func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
 // (re)installed at runtime (LLM configured from the UI); the loops always run
 // but idle until an LLM is set.
 type Engine struct {
-	statefulGuardOnce sync.Once
-	statefulGuard     *intercept.StatefulTargetGuard
-	sandboxClient     SandboxClient
-	sandboxMode       string
-	sandboxDataDir    string
-	m                 *Manager
-	debounce          time.Duration
+	guardedSessionVersion func() int64
+	statefulGuardOnce     sync.Once
+	statefulGuard         *intercept.StatefulTargetGuard
+	sandboxClient         SandboxClient
+	sandboxMode           string
+	sandboxDataDir        string
+	m                     *Manager
+	debounce              time.Duration
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 
@@ -222,6 +223,9 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 		info.ResolveScope = func() ([]string, []string) {
 			fresh := taskSandboxRunInfo(pg, e.sandboxDataDir, taskID)
 			return fresh.ScopeDomains, fresh.ScopeCIDRs
+		}
+		info.Dispatch = func(callCtx context.Context, run agent.RunInfo, req sandbox.ExecRequest) (sandbox.ExecResponse, error) {
+			return e.dispatchGuardedSandbox(callCtx, pg, taskID, run, req)
 		}
 		info.BeforeExec = func(callCtx context.Context, run agent.RunInfo) error {
 			tid, err := strconv.ParseInt(taskID, 10, 64)

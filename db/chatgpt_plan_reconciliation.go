@@ -15,7 +15,7 @@ var ErrChatGPTPlanAssessmentConflict = errors.New("action already assessed or un
 func (d *DB) HoldRecoveredChatGPTPlanTask(ctx context.Context, taskID int64) error {
 	_, err := d.ExecContext(ctx, `INSERT INTO chatgpt_plan_recovery_holds(task_id)
  SELECT t.id FROM tasks t WHERE t.id=$1 AND t.status NOT IN ('done','failed','timeout')
- AND EXISTS(SELECT 1 FROM chatgpt_plan_run_authorizations a WHERE a.task_id=t.id)
+ AND (EXISTS(SELECT 1 FROM chatgpt_plan_run_authorizations a WHERE a.task_id=t.id) OR EXISTS(SELECT 1 FROM chatgpt_plan_task_identity a WHERE a.task_id=t.id))
  ON CONFLICT DO NOTHING`, taskID)
 	return err
 }
@@ -37,13 +37,11 @@ type ChatGPTPlanActionReview struct {
 	Assessment        *ChatGPTPlanActionAssessment `json:"assessment"`
 }
 
-// Review access is account-owner scoped, including after consent revocation.
-// Revocation must stop execution without preventing investigation of its effects.
+// Review access follows the immutable original task owner, including after
+// consent revocation or account deletion. Neither can authorize more execution.
 func (d *DB) ChatGPTPlanActionReviews(ctx context.Context, taskID int64, actor string) ([]ChatGPTPlanActionReview, error) {
 	var owned bool
-	err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chatgpt_plan_run_authorizations a
- JOIN chatgpt_plan_credentials c ON c.id=a.account_id
- WHERE a.task_id=$1 AND a.actor_subject=$2 AND c.owner_subject=$2)`, taskID, actor).Scan(&owned)
+	err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chatgpt_plan_task_identity a WHERE a.task_id=$1 AND a.actor_subject=$2)`, taskID, actor).Scan(&owned)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +89,7 @@ func (d *DB) AssessChatGPTPlanAction(ctx context.Context, taskID, intentID int64
 	res, err := d.ExecContext(ctx, `INSERT INTO chatgpt_plan_action_assessments(task_id,intent_id,actor_subject,session_version,outcome,justification)
  SELECT j.task_id,j.intent_id,$3,$4,$5,$6 FROM chatgpt_plan_sandbox_dispatches j
  WHERE j.task_id=$1 AND j.intent_id=$2 AND EXISTS (
- SELECT 1 FROM chatgpt_plan_run_authorizations a JOIN chatgpt_plan_credentials c ON c.id=a.account_id
- WHERE a.task_id=j.task_id AND a.actor_subject=$3 AND c.owner_subject=$3)
+ SELECT 1 FROM chatgpt_plan_task_identity a WHERE a.task_id=j.task_id AND a.actor_subject=$3)
  ON CONFLICT DO NOTHING`, taskID, intentID, actor, version, outcome, why)
 	if err != nil {
 		return err

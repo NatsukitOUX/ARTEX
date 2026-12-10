@@ -112,6 +112,7 @@ services:
       # exposes it under XDG_RUNTIME_DIR, issue #742). The in-container path stays
       # fixed so every deployment dials the same socket from inside the runner.
       - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - runner-state:/app/data/runner-state
       - ./data/tasks:/app/data/tasks
       - ./data/egress-audit:/app/data/egress-audit
     environment:
@@ -152,4 +153,5 @@ networks:
     driver: bridge
 
 volumes:
+  runner-state:
   pgdata:

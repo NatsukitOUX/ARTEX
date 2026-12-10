@@ -106,7 +106,7 @@ spec:
             - -c
             - |
               set -eu
-              for d in tasks egress-audit; do
+              for d in tasks egress-audit runner-state; do
                 if [ -L "/sandbox/$d" ]; then echo "/sandbox/$d is a symlink" >&2; exit 1; fi
                 mkdir -p "/sandbox/$d"
                 chown 0:0 "/sandbox/$d"
@@ -217,6 +217,9 @@ spec:
           resources:
             {{- toYaml .Values.runner.resources | nindent 12 }}
           volumeMounts:
+            - name: sandbox
+              mountPath: /app/data/runner-state
+              subPath: runner-state
             - name: sandbox
               mountPath: /app/data/tasks
               subPath: tasks

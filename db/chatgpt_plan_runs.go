@@ -35,10 +35,16 @@ func (d *DB) BindChatGPTPlanRunToTask(ctx context.Context, runID uuid.UUID, task
 	if runID == uuid.Nil || taskID <= 0 || actor == "" {
 		return ErrChatGPTPlanRunUnauthorized
 	}
-	res, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_run_authorizations a SET task_id=$2
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE chatgpt_plan_run_authorizations a SET task_id=$2
 		WHERE a.run_id=$1 AND a.task_id IS NULL AND a.actor_subject=$3 AND a.session_version=$4
 		  AND a.revoked_at IS NULL AND a.expires_at>now() AND a.authorization_scope='synthetic_local_fixture'
-		  AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=$2)`, runID, taskID, actor, sessionVersion)
+		  AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=$2)
+ AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_task_identity WHERE task_id=$2)`, runID, taskID, actor, sessionVersion)
 	if err != nil {
 		return err
 	}
@@ -49,7 +55,12 @@ func (d *DB) BindChatGPTPlanRunToTask(ctx context.Context, runID uuid.UUID, task
 	if n != 1 {
 		return ErrChatGPTPlanRunUnauthorized
 	}
-	return nil
+	_, err = tx.ExecContext(ctx, `INSERT INTO chatgpt_plan_task_identity(task_id,run_id,actor_subject,account_id,profile_id,model,consented_at)
+ SELECT task_id,run_id,actor_subject,account_id,profile_id,model,consented_at FROM chatgpt_plan_run_authorizations WHERE run_id=$1`, runID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ResolveChatGPTPlanTaskRun rechecks the exact task binding on every request.
@@ -63,7 +74,12 @@ func (d *DB) ResolveChatGPTPlanTaskRun(ctx context.Context, runID uuid.UUID, tas
 	if err != nil {
 		return nil, err
 	}
-	if !a.TaskID.Valid || a.TaskID.Int64 != taskID {
+	var identityMatches bool
+	if err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chatgpt_plan_task_identity
+ WHERE task_id=$1 AND run_id=$2 AND actor_subject=$3 AND account_id=$4 AND profile_id=$5 AND model=$6)`, taskID, runID, actor, a.AccountID, a.ProfileID, a.Model).Scan(&identityMatches); err != nil {
+		return nil, err
+	}
+	if !identityMatches || !a.TaskID.Valid || a.TaskID.Int64 != taskID {
 		return nil, ErrChatGPTPlanRunUnauthorized
 	}
 	return a, nil

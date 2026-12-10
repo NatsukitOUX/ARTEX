@@ -1,167 +1,184 @@
-# Phase 17: recovery holds, operator assessments, and suite repair
+# Phase 17 continuation from df09b2cd
 
-## Decision and scope
+## Decision
 
-**NO-GO for restricted local task-selector integration. Phase 17 is incomplete.**
+**NO-GO. Phase 17 remains incomplete; the general task selector remains unchanged.**
 
-This change provides stronger restart containment, an authenticated operator assessment workflow, a real panel SIGKILL recovery test for persisted state, and fixes for the PostgreSQL server-suite timeout. It does **not** implement safe retries or complete execution provenance, and it does **not** prove the six requested live execution restart checkpoints. The general task selector remains unchanged. No live OpenAI inference or production target was used; inference tests used mock Responses/OAuth servers, and worker HTTP tests used isolated synthetic targets.
+This continuation adds durable runner admission, immutable task ownership, and an action-to-runner link. It validates actual runner process termination with a real Podman worker and a target-side counter. It does **not** complete the six live panel checkpoints, operator-authorized retry, or execution-specific HTTP provenance. The existing recovery holds, assessment workflow, and previous suite repairs are retained.
 
-Do not interpret the successful Phase 16 regression, a human assessment, database uniqueness, or idempotent traffic ingestion as exactly-once external execution.
+The completed Phase 16 regression below remains a **Phase 17 provenance failure**: its finding and goal proof are accepted with task-owned traffic but without a server-established execution-to-exchange link. Neither a runner receipt nor a human assessment closes that gap. Do not expose this provider or treat this iteration as readiness approval.
 
-## Exact changed files
+No live OpenAI inference or production target was requested. Inference used mock Responses and synthetic credentials; HTTP operations used the isolated synthetic target at `192.168.122.1`. Later regression invocations explicitly set `ARTEX_DNS_RESOLVERS=off`, and the two panel/combined fixtures now disable ambient DNS enrichment themselves. No Elisa target was used. No new shell/tool capability or provider fallback was enabled.
 
-Production:
+## Exact changed files in this continuation
 
-- `db/migrations/0035_chatgpt_plan_reconciliation.sql`
-- `db/chatgpt_plan_reconciliation.go`
+- `agent/sandbox.go`
+- `cmd/artex-runner/main.go`
 - `db/chatgpt_plan_action_recovery.go`
+- `db/chatgpt_plan_execution.go`
+- `db/chatgpt_plan_execution_test.go`
+- `db/chatgpt_plan_reconciliation.go`
+- `db/chatgpt_plan_runs.go`
+- `db/migrations/0036_chatgpt_plan_runner_admissions.sql`
+- `deploy/helm/artex/templates/runner.yaml`
+- `docker-compose.yml`
+- `docker-compose.ghcr.yml`
+- `docker-compose.sandbox.yml`
+- `sandbox/client.go`
+- `sandbox/docker.go`
+- `sandbox/execution_http.go`
+- `sandbox/execution_process_test.go`
+- `sandbox/executions.go`
+- `sandbox/executions_test.go`
+- `sandbox/runner.go`
+- `sandbox/types.go`
+- `server/chatgpt_plan_execution.go`
 - `server/chatgpt_plan_reconciliation.go`
-- `server/chatgpt_plan.go`
-- `server/server.go`
-- `server/manager.go`
-- `enrich/enrich.go`
-- `web/src/app/(main)/system/intercept/reconciliation/page.tsx`
-- `web/src/app/(main)/system/intercept/approvals/page.tsx`
-
-Tests and validation:
-
-- `db/chatgpt_plan_reconciliation_test.go`
 - `server/chatgpt_plan_reconciliation_test.go`
+- `server/engine.go`
+- `server/phase16_podman_test.go`
 - `server/phase17_panel_process_test.go`
-- `server/handler_cache_test.go`
-- `server/chatgpt_plan_guarded_test.go`
-- `server/chatgpt_plan_test.go`
+- `server/server.go`
+- `web/src/app/(main)/system/intercept/reconciliation/page.tsx`
 - `PHASE17_VALIDATION.md`
 
-## Recovery behavior
+## Durable runner state machine
 
-Migration 0035 adds a durable `chatgpt_plan_recovery_holds(task_id, held_at)` row. Before restoring runtime activity, the panel records a hold for every nonterminal task with a persisted Plan authorization, including tasks interrupted before their first dispatch. Admission and resume use the existing common reconciliation check, extended to recognize these holds. An error persisting/checking the hold also pauses the task. Approval rows are not changed by this operation.
-
-The pre-dispatch transaction now rejects a recovery hold, revoked or expired consent, changed account ownership, profile/model mismatch, missing subscription scopes, empty tokens, and expired access credentials. It still serializes dispatches on the task row and keeps the original `(task_id, intent_id)` journal marker. Expired credentials fail closed at dispatch; this callback does not silently refresh them. Ordinary tasks without a Plan binding retain their existing path.
-
-This is containment, not resumable execution. A recovered guarded task stays blocked even if the operator believes its action was not executed. There is no supported hold-clearing route or automatic replay.
-
-## Actual OS-process evidence
-
-`TestPhase17PanelProcessRecovery` runs the built **`cmd/artex` executable**, not a second in-memory engine or a Go test helper pretending to be the panel. It uses a rootless Podman container, the real authenticated runner, a disposable PostgreSQL instance, and an internal Podman network. The actual panel must log that its isolation self-test passed and that it connected to the runner. No isolation escape flag is set.
-
-Final run on December 10, 2026:
+The new authenticated runner endpoints are:
 
 ```text
-actual cmd/artex PID 271254 -> SIGKILL exit 137 -> PID 271630
-preserved pending/denied/allowed decisions and recovery holds
-[{1 1 pending} {2 2 denied} {3 3 allowed}]
-PASS (7.208s package duration)
+POST /v1/tasks/{id}/executions                     reserve {action_key, request}
+GET  /v1/tasks/{id}/executions/{execution}          inspect receipt
+POST /v1/tasks/{id}/executions/{execution}/start    execute the identical request
+POST /v1/tasks/{id}/executions/{execution}/cancel   fence an unstarted reservation
 ```
 
-The test seeds three task/approval states before panel startup; the allowed case also has a pre-dispatch marker. After readiness, it checks persisted decisions and paused/held tasks, sends SIGKILL, waits for exit 137, starts the container again, requires a different nonzero process PID, and checks the same state. **No HTTP side effect occurs in this test.** It does not measure target duplicates or preserve a live approval waiter. A preliminary host launch correctly refused startup because the host user could not isolate executor credentials; the successful test used container root with the normal executor privilege drop instead of disabling isolation.
+The runner generates the UUID. `(task_id, action_key)` is unique; repeated reservation with the same normalized request returns that identity, and a different request is rejected. The SQLite ledger uses WAL, `synchronous=FULL`, and conditional updates. Start must commit `reserved -> started` before entering the backend. Only that winner executes. A backend error, cancellation, process death, or completion-write failure leaves `started`: **outcome uncertain, replay prohibited**. A successful persisted backend return becomes `completed`, which means the command returned, not that every external side effect is known or successful.
 
-### Six requested live checkpoints
+Cancellation can atomically win `reserved -> not_executed`. That state proves this reservation did not enter the backend. It cannot cancel or relabel `started`/`completed`, and a cancelled ID cannot start. There is no transition back to `reserved`, no restart dispatcher, and no response replay that re-enters the backend. These guarantees concern one admission ID, not arbitrary future commands or exactly-once external execution.
 
-| Checkpoint | Result and precise limit |
+The new API is separate from the unchanged legacy `/exec` API used by ordinary providers. Guarded `ExecInSandbox` uses the durable API after committing the original journal marker. Missing durable support fails closed; it never falls back to `/exec`. PostgreSQL commits the runner admission link before start, rechecking active consent, account/profile/model identity, access-token expiry, subscription scopes, current ARTEX session version, intent ownership, and recovery holds.
+
+The runner ledger defaults to `/app/data/runner-state/executions.sqlite`, overridable by `ARTEX_RUNNER_EXECUTION_DB`. Compose adds a runner-only named volume, and Helm adds a separate runner-state subpath. Neither is mounted into worker containers. The ledger contains identifiers, states, timestamps and integrity digests, not argv, environment, stdout/stderr or OAuth credentials. It requires persistent storage with working SQLite locking/fsync semantics; network-filesystem and Kubernetes crash durability were not validated. Deleting the ledger is not reconciliation.
+
+## Immutable identity and partial provenance
+
+Migration 0036 adds:
+
+- `chatgpt_plan_task_identity`: immutable task, consent UUID, original ARTEX actor, account/profile IDs, model, and consent timestamp. Binding creates it transactionally and existing bindings are backfilled. It has no credential foreign key: deleting an OAuth account must not erase the task's security classification or permit rebinding to another account. Task deletion still cascades, as with existing ARTEX audit data.
+- `chatgpt_plan_runner_admissions`: immutable task/intent journal link to a unique runner UUID, normalized request digest, and the original consent/account/actor/profile/model snapshot. Contradictory identity, stale sessions, missing journals, recovery holds, revoked/deleted accounts, repeated admission and cross-task reuse are refused. Credentials are not copied.
+
+`DockerBackend.Exec` now returns actual Docker/Podman exec and worker-container IDs, plus the proxy-container ID observed at backend dispatch. That proxy snapshot is not an exclusive capture lease and does not prove which proxy served a later exchange. A completed runner receipt persists these IDs and a SHA-256 digest of the backend response. `ExecRequestDigest` hashes normalized argv, environment, timeout, workdir and scope; `ExecResponseDigest` hashes output/exit metadata and backend IDs, excluding the admission UUID. These are **execution-message digests, not HTTP capture hashes**. A test recomputes the response digest and detects output mutation.
+
+Authenticated operator review retrieves receipts using the server-persisted action link. Forged task/receipt relationships are not displayed. Review and assessment remain available to the original owner after account deletion. Human assessments remain separate from runner states. The UI explicitly says that command completion does not prove an external effect or authorize retry.
+
+Still missing: an immutable exact model-tool-call/approval link, an execution-exclusive scoped proxy/capture identity, an exchange-to-execution link, and a finding/binding verifier for the entire chain. Workers/proxies can be reused and background traffic can outlive a foreground command. Assigning all task traffic to the latest receipt would be unsound. The actual dependency exposes `ToolContext.ToolUseID`, but the current dispatch context does not bind it and its matching approval audit into the journal; no guessed correlation was added.
+
+**No positive retry workflow was added.** The runner can safely fence a reservation as not executed, but ARTEX still lacks a persisted exact tool continuation, a new linked attempt with fresh authorization/approval, and an auditable operator-to-attempt transition. The authenticated panel API cannot release a hold or start a retry. Unknown effects remain blocked; assessments cannot change this. The requested full-lineage rejection in `report_finding` / `prove_goal` also remains absent. These are explicit blocking failures, not completed features.
+
+## Actual OS-process tests and execution traces
+
+`TestExecutionRunnerProcessRecoveryPodman` launches the actual built `cmd/artex-runner`, uses rootless Podman and a synthetic HTTP target, sends SIGKILL, waits for the signalled process to exit, and starts a different process over the same ledger. The parent target survives runner death. Each case checks the durable state and rejects a repeated start.
+
+| Runner checkpoint | Observed process recovery | Ledger state | Target operations |
+| --- | --- | --- | --- |
+| Reserved, before backend entry | PID 281406 -> SIGKILL -> PID 281427 | reserved, then cancellation fences not_executed | 0 |
+| HTTP effect occurred, response deliberately withheld | PID 281435 -> SIGKILL -> PID 281615 | started / uncertain | 1 |
+| Command returned and completion persisted | PID 281664 -> SIGKILL -> PID 281793 | completed | 1 |
+
+Passed in 17.053s. These are runner lifecycle tests, **not the six live panel/model checkpoints**. The first case does not silently resume an approved action; it cancels its reservation before testing replay rejection.
+
+The existing actual panel persisted-state regression also passed with the new implementation: PID **304359 -> SIGKILL exit 137 -> PID 304875**, pending/denied/allowed decisions and recovery holds preserved, 10.552s. It still uses seeded approvals, not a live model's approval waiter. Isolation self-test and real runner health were required.
+
+### Six requested panel checkpoints
+
+| Checkpoint | Current result |
 | --- | --- |
-| Before human approval | Not exercised as a live model checkpoint. The new hold covers a restored Plan binding before any journal marker; database tests exercise that guard. |
-| While approval is pending | Persisted pending status survived actual panel SIGKILL/restart. The row was seeded, not produced by a live blocked `HandleAsk`; full checkpoint remains unproven. |
-| After approval, before execution | Seeded allowed status and a journal marker survived actual restart, with execution held. Exact live boundary remains unproven. |
-| After HTTP side effect, before acknowledgement | Not exercised with process termination. There is no durable runner execution identity/receipt to reconcile against the target operation. |
-| After ingestion, before evidence binding | Not exercised with process termination. Existing scoped ingestion restart/idempotency and evidence transaction tests passed separately. |
-| After finding creation and evidence binding | The Phase 16 real Podman/model fixture passed through finding binding and goal proof, but this completed trace was not subjected to a panel process restart. |
+| Before approval | Not exercised as a live model/panel process checkpoint. Pre-dispatch recovery holds remain tested. |
+| Approval pending | Seeded pending decisions survive actual panel SIGKILL; live blocked tool continuation remains untested. |
+| Approved, before execution | Seeded allowed decision survives panel restart. Runner reservation/cancellation survives runner SIGKILL separately; no combined live panel boundary. |
+| HTTP side effect, before acknowledgement | Real runner SIGKILL: one effect, durable uncertainty, no replay. Panel interruption at this live boundary remains untested. |
+| Traffic ingestion, before evidence binding | No live panel SIGKILL at this boundary. Scoped ingestion/idempotency and binding regressions run separately. |
+| Finding and binding complete | Combined task passed, but that trace was not subjected to panel SIGKILL/restart. |
 
-The executable intentionally has no mock Plan task-admission route: `guardedLocalPlanProviderForTaskFixture` and the fixed HTTP fixture tool are available only to package tests. Full live checkpoints require a test-only executable admission/control harness and external fixture processes that survive panel death. Adding an ordinary provider registration or resubmitting a lost model conversation would bypass the gate rather than validate recovery; neither was done.
+The normal executable still has no authenticated mock-task admission/control harness and does not reconstruct the lost tool continuation. No production provider registration or automatic replay was added to manufacture these checkpoints.
 
-## Operator assessment workflow
+### Combined mock model / Podman / PostgreSQL trace
 
-The existing approvals page links to `/system/intercept/reconciliation`. An operator enters a task ID and sees dispatch markers, available task approval/tool-call audits, and the first 100 task findings with evidence bindings and integrity metadata. These are explicitly described as **task-related records, not an established per-action lineage**.
+`TestPhase16ModelDrivenPodmanHTTP` now uses durable runner admission and checks that a completed admission cannot start again. Final run passed in **10.409s**:
 
-Authenticated API:
+```text
+task=335 intent=1555 consent=stored task-bound UUID actor=ARTEX
+runner_execution=635481e1-7ea8-4449-b92c-16d410f182cc
+worker=e18b406af707c866bd5cbd1cf0274c1d37d43d42b70061fbbbe7d760c8584c25
+proxy=bda131093d26cfa5009b56002bbbd7f3323b1678a0401c842b739a6706c86091
+backend_execution=94a40de72865043ea8f9a61ceec9f96c3055f88fa6dd2ae920198f59536e7899
+execution_request_sha256=e6059b7d90258c0a06ccb3ebfb9357ad4a2d9020a453f5182e4446efe545fd76
+execution_response_sha256=18b1b6438d1fe7f2656e4a1f66a176a5a7a03ad4102c7db36275ab72a11a480a
+approval=150 finding_node=1556 finding=218 binding=22
+exchange=scoped-441cd5f94ecc794ee85b83f96ccc1825
+http_request_body_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+http_response_body_sha256=a09847824a946d083bfc0d02ef86657db159dbaa61ab23f809790dcc69119fd9
+operations=0 pending -> 1 completed -> 1 after replay and negative probes
+```
 
-- `GET /api/chatgpt-plan/tasks/{id}/actions`
-- `POST /api/chatgpt-plan/tasks/{id}/actions/{intent}/assessment`
+The fixture checks the saved consent UUID against its actual run; it is not reconstructed from the IDs printed here. Cross-task evidence binding is rejected. Worker credential isolation and out-of-scope egress remain tested. The trace's identifiers are genuine but **the exchange-to-execution edge is absent**, so the goal proof accepted in this run does not satisfy Phase 17.
 
-Both routes use ARTEX's real route permission/session checks. The account owner and authorization actor must match the authenticated subject. The server derives actor and session version from the current session; JSON cannot supply them. Unknown fields, invalid outcomes, missing justification, foreign task access, stale sessions, and repeated assessments are rejected. Revoking consent does not prevent the owning operator from investigating past effects, but never authorizes more execution.
+## Current regression results
 
-Allowed assessments are `confirmed_completed`, `confirmed_not_executed`, and `uncertain` (the UI default). They are human assertions, not runner-confirmed results. Migration 0035 persists actor, session version, outcome, justification, and database timestamp. A unique task/intent key gives one winner under concurrent decisions; an update trigger rejects changing the recorded assessment. The original action journal is not modified. Existing task-deletion cascades remain in force; this is not an audit archive that survives authorized task deletion or privileged database administration.
-
-**Retry is unavailable for every assessment.** Responses always report `retry_allowed=false`; the panel does not change approvals, queue work, release holds, or verify findings. A future retry must be a new linked attempt with fresh task/account/session consent and applicable scope/approval checks, with a durable admission fence. This release does not provide that capability. An uncertain assessment cannot currently be superseded through this API.
-
-## Provenance status and blocker
-
-No complete immutable execution-lineage schema or verifier was added. Migration 0035 is a recovery/assessment schema only. Existing persisted pieces are:
-
-| Piece | Existing evidence / missing relationship |
+| Check | Result |
 | --- | --- |
-| Task, ARTEX actor, Plan account, consent | Task-bound run authorization persists IDs, actor, model, expiry/revocation; credentials are not copied into review records. |
-| Planner intent / action | Journal stores task and intent, but lacks exact model/tool-call and approval foreign keys. |
-| Model/tool-call and human decision | Approval audits can contain tool IDs and decision details; the dispatch does not bind that exact audit. Ambiguous SDK hook correlation must not be guessed. |
-| Runner execution | No durable execution ID, acceptance record, or acknowledgement record. |
-| Worker / proxy | Workers and proxies are reused within a task; capabilities authenticate task ownership, not individual executions. Background traffic cannot safely be attributed to the next foreground action. |
-| HTTP exchange | Scoped owner row proves task ownership and completeness, not the originating runner execution. |
-| Finding / binding / integrity | Existing transactional finding/binding IDs and content-addressed snapshots persist; task ownership and request/response body digests are checked. |
+| All 36 Go source-package paths, PostgreSQL unset | Passed; database-dependent tests skip in this run. Traffic 92.911s; server 61.408s. |
+| Full PostgreSQL db / agent / evidence / intercept | Passed: 193.288s / 99.997s / 10.665s / 41.699s. Migration upgrade/replay coverage retained. |
+| Focused race suites: db, agent, server, enrich, sandbox, traffic, evidence, chatgptplan | All eight passed: 32.094s / 14.479s / 28.430s / 1.615s / 2.443s / 5.126s / 5.824s / 1.060s. |
+| Final focused new admission, receipt, and integrity checks | Passed under `-race`: db 15.611s, server 8.454s, sandbox 1.762s. |
+| Real Podman containment, detached-child termination, exit-124, scoped capture + PostgreSQL | Passed, 56.043s. |
+| Actual runner process recovery | Passed, 17.053s; three runner boundaries, not six panel checkpoints. |
+| Actual panel persisted-state recovery | Passed, 10.552s; seeded state limitation above. |
+| Combined mock-model / Podman / PostgreSQL task | Phase 16 regression passed, 10.409s; still fails the stronger Phase 17 provenance requirement. |
+| Frontend, cached Node 22 container with network disabled | Auth 40, provider compatibility 10, scope approval 11, task egress 5, traffic stream 7, reducers 156 passed; TypeScript `tsc --noEmit` passed. No browser interaction/visual QA performed. |
+| API-key provider compatibility | All-package and frontend regressions passed; no API-key provider routing or selector change. |
+| Compose configuration | All three files parsed; runner-state volume is mounted only by runner. |
+| Helm | Rendering test skipped because `helm` is unavailable. Runtime Kubernetes durability is unvalidated. |
+| Full PostgreSQL server, original 12-minute deadline | Single clean run timed out at 720.100s after 798 top-level passes. All 88 unfinished tests passed separately in 26.182s. Across those runs: 886 distinct passed, 43 skipped. The single-run deadline remains failed. |
+| Whitespace/error check | `git diff --check` passed. |
 
-A client-provided execution ID, timestamp correlation, or a successful curl result would not repair these missing links. Safe completion needs trusted, durable runner admission plus execution-specific capture attribution (including concurrent/background-process isolation), then a transactionally validated finding lineage. This requires changes to the runner/proxy protocol and execution lifecycle, not only new nullable database columns.
+New security and failure checks include 24 concurrent starts through two ledger connections (one backend entry), 24 cancel/start races, persistence failure before backend entry (zero entries), and completion-write failure (one entry, durable uncertainty, no replay). Changed commands/scopes, cross-task execution references and forged runner authentication are rejected. The database/API checks cover missing journal, revoked consent, expired access credentials, stale ARTEX session, changed/contradictory ownership, immutable-record mutation, forged assessment fields, repeated assessments and original-owner review after account deletion. Existing mock quota/interruption/incomplete-stream/no-fallback and scoped capture/evidence-negative suites passed; these cases were not all combined with panel OS termination.
 
-**The requested rejection of every missing/incomplete execution lineage is not implemented in the existing Phase 16 `report_finding` / `prove_goal` path.** That path still validates Phase 15 task-owned traffic and binding integrity, not the stronger Phase 17 execution chain. It remains a mock-only task fixture, and this is a blocking reason for the no-go decision. The new operator workflow cannot declare lineage complete or turn an assessment into verified evidence. Task B still cannot bind Task A's scoped traffic.
+### Server-suite timing investigation
 
-## Duplicate execution and negative tests
+The first current full server run ran alongside broad Go compilation/tests and the PostgreSQL package suites. It hit 720.201s at `TestTrafficIngestRequiresAuth`, whose running time was 0 seconds. No assertion failed before the deadline. The active stack was reading a PostgreSQL result during `InitSecrets`, not an established stuck test. The 512 MiB upload fixture took 33.29s, versus 13.24s in the prior measured run. Its timeout dump contained 68 goroutines and **zero enrichment worker stacks**; the former 1,324-worker leak did not recur. Some recording-proxy listener goroutines remained, so this is not a claim that every lifecycle leak is eliminated.
 
-- Twelve concurrent dispatch attempts for one task/intent: exactly one journal insertion succeeds; the others fail closed. This measures dispatch admission, not external exactly-once behavior.
-- Twelve concurrent operator assessments: exactly one insertion succeeds. Repeated or updated assessments are rejected. The hold and original journal remain intact; no assessment path invokes the runner.
-- Missing/foreign actor, forged JSON identity, unsupported `retry` outcome, blank justification, foreign task access, and revoked ARTEX session: rejected by database/API tests.
-- Revoked consent, expired access token, changed account owner, and restart hold before dispatch: no journal insertion and no dispatch authorization.
-- Pending, denied, and allowed approval statuses are preserved by recovery; the actual process test verifies persisted states as described above.
-- Phase 16 combined fixture: target counter **0 while pending, 1 after approval and completion, still 1 after negative probes**. Task `1`, intent `3`, finding node `4`, finding `1`, approval `1`, exchange `scoped-a83083f39830e76263e8b8aefcb7a5f8`, binding `1`. Request-body SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`; response-body SHA-256 `a09847824a946d083bfc0d02ef86657db159dbaa61ab23f809790dcc69119fd9`. Task B binding was rejected. These are disposable fixture IDs, not complete lineage.
-- Existing mock provider tests passed for revoked consent, expired credentials/refresh failures, quota/authentication termination, provider interruption, incomplete tool-call streams, and absence of unauthorized fallback. These were not all repeated at OS restart boundaries.
-- Real Podman containment, worker timeout/termination, scoped capture, unavailable ingestion, denied destinations, idempotent recording and cross-task evidence tests passed. Phase 11 UID/capability/read-only-root/network restrictions and Phase 15 ownership protections were not relaxed.
+A first standalone rerun reused the timed-out database and visibly restored leftover task fixtures. It was intentionally interrupted and excluded from pass results. The final rerun uses a fresh database prefix and no concurrent broad tests. The clean run also timed out at 720.100s after 798 top-level passes, while `TestCustomToolExecMasking` had run for four seconds. Its active stack was in `KillLocalTaskProcesses`' 40ms polling path, reached from `Engine.Pause` during `restoreTaskRuntimes`/fixture startup. There were 73 goroutines. The clean upload boundary test took 10.53s, so competing broad workloads explain part of the first slowdown but cannot explain the entire remaining suite overrun.
 
-## PostgreSQL suite timeout investigation
+The fixture database accumulated 11 ordinary created/paused task rows (no Plan identity); repeatedly constructing servers on that state, including with cancelled startup contexts, invokes fail-closed recovery and local-process scans. This is measured cumulative fixture work, not evidence that the final test itself deadlocked. The existing enrichment shutdown and handler caching fixes remain present. No production recovery checks or process cleanup were weakened to shorten tests.
 
-The retained Phase 16 log `/tmp/phase16-server-pg-current.log` showed the 12-minute deadline firing while `TestRewriteRulesCRUD` had been running for only six seconds. Its active stack was in `net/http.(*ServeMux).registerErr` through `Server.apiRoutes` / `Handler`, not waiting on a PostgreSQL lock. The dump had **1,430 goroutines, including 1,328 enrichment workers**.
+All registered server test names were enumerated; subtracting completed pass/skip names left 88 tests. They all passed on a fresh package database in 26.182s. Together the two runs cover 886 distinct passing tests and 43 existing opt-in/platform skips. This preserves functional coverage but does **not** make the 12-minute monolithic suite pass. Its timing remains a validation limitation on this host; the earlier 9m21s observation is not a reliable current upper bound. No timeout was increased and no test was removed or skipped to obtain a pass.
 
-A fresh disposable PostgreSQL baseline reproduced the timeout at **720.398 seconds** in `TestRewriteRulesRequireAuth`, with **1,426 goroutines, including 1,324 enrichment workers**. This ruled out a single stuck CRUD test as the explanation. The identified defects were:
+## Reproduction
 
-1. `Manager.Close` never closed its enrichment engine, leaking four workers per fixture. It now closes and joins them before closing the database, outside `m.mu` so an active probe can finish a proxy-address lookup. Enrichment stops taking queued work on close and closes idle HTTP connections.
-2. Repeated `Server.Handler()` calls rebuilt the entire route table. `sync.Once` now caches the immutable handler graph. Session and authorization decisions remain live per request; the regression checks concurrent initialization, zero allocations on cached access, and rejection of a revoked session by the same handler.
-3. Three OAuth/guarded server fixtures started uncancelled background server loops. They now cancel and join server work before closing their manager.
-
-With these fixes, the **full server suite passed in 561.144 seconds (9m21s), with the original `-timeout=12m`**. `TestRewriteRulesCRUD` took 2.75 seconds. No tests were removed or moved out to conceal a timeout. The largest individual test was the existing 512 MiB upload boundary fixture (13.24s); DNS/HTTP refusal and timing-coordinator fixtures also contribute cumulative runtime. Rootless forwarding, compilation, and concurrent host workloads add variability, so the timings are observations, not a statistically controlled benchmark. The worker leak and repeated route registration are established defects; their individual timing contributions were not isolated.
-
-Expected local runs: approximately 9–10 minutes for the full PostgreSQL server suite under the measured load, and a few minutes for the database suite. Keep container-heavy opt-in tests separate using their existing environment flags. Compilation is additional to Go's reported package duration. The same 12-minute deadline is retained.
-
-## Regression results
-
-| Suite | Result |
-| --- | --- |
-| All 36 Go source-package paths, PostgreSQL unset | Passed; explicit paths avoid this checkout's protected `data/exec-home` traversal. Database-dependent tests skip in this run. |
-| Full PostgreSQL server suite | Passed, 561.144s, 12-minute deadline. |
-| Full PostgreSQL `agent`, `evidence`, `intercept` | Passed: 79.824s, 5.301s, 26.174s. |
-| Full PostgreSQL `db` | Passed on the final idempotent migration, 150.492s, including all six previously failing upgrade fixtures. |
-| Focused race suites: `db`, `agent`, `server`, `enrich`, `sandbox`, `traffic`, `evidence`, `chatgptplan` | Passed with disposable package databases. |
-| Real Podman containment, detached-child timeout, exit-124 handling, scoped capture with PostgreSQL | Passed, 48.231s combined. |
-| Real Podman scoped capture with PostgreSQL under `-race` | Passed, 15.896s on final migration. |
-| Phase 16 complete mock-model / Podman / PostgreSQL task | Passed, 16.736s; one target operation. |
-| Actual panel SIGKILL persisted-state recovery | Passed, 7.208s on final binary/migration; does not replace the six live checkpoints. |
-| Node 22 frontend regressions | Passed: auth 40, OpenAI-compatible 10, scope approval 11, task egress 5, traffic stream 7, reducers 156. |
-| Frontend TypeScript | `tsc --noEmit` passed. No browser interaction/visual QA performed for the new review page. |
-| API-key providers | Existing Go/provider/frontend regressions passed; no API-key provider routing or selector options changed. |
-
-During development, a new handler test incorrectly compared interfaces containing `http.HandlerFunc`; that test panicked and was corrected to check cached-access allocations and actual authentication responses. The initial full database run found six migration-replay fixture failures because migration 0035 recreated existing objects. The new, unpublished migration was made idempotent, including trigger recreation in the migration transaction; final tests use fresh disposable databases so checksum validation remains intact. No published migration was edited.
-
-Local execution logs are in `/tmp/artex-phase17/` (not durable repository artifacts): `server-baseline.json`, `server-fixed2.json`, `go-all.log`, `postgres.log`, `db-final.log`, `race.log`, `podman.log`, `podman-race.log`, `e2e.log`, `panel-process-final.log`, `frontend.log`, and `tsc.log`. They may contain disposable setup tokens and are not included in the commit. The tests and the results above are the retained reproducible evidence.
-
-## Reproduction entry points
-
-Use disposable databases only. `ARTEX_PG_DSN` is suffixed by the relevant package TestMain, so each package gets its own database.
+Use disposable PostgreSQL only. The named disposable PostgreSQL/runner containers and Phase 17 test networks were removed after validation. Logs for this continuation are under `/tmp/artex-phase17-cont/`; logs may contain synthetic setup tokens and are not committed. The source tests and summaries here are retained evidence.
 
 ```sh
-ARTEX_PG_DSN='<disposable URL>' go test ./server -count=1 -timeout=12m -json
-ARTEX_PG_DSN='<disposable URL>' go test -p 1 ./db ./agent ./evidence ./intercept -count=1 -timeout=12m
-ARTEX_PG_DSN='<disposable URL>' go test -race -p 1 ./db ./agent ./server ./enrich ./sandbox ./traffic ./evidence ./chatgptplan -run 'Test.*(ChatGPTPlan|PlanAction|PlanDispatch|PlanConcurrent|PlanRecovery|Phase16Restart|HandlerCached|Scoped|Capture|WorkerStops|Close|SandboxDispatch)' -count=1
+go build -o /tmp/artex-phase17-cont/artex-runner ./cmd/artex-runner
+ARTEX_PHASE17_RUNNER_BINARY=/tmp/artex-phase17-cont/artex-runner \
+ ARTEX_SANDBOX_DOCKER_TEST=1 ARTEX_SANDBOX_TEST_SOCKET='<rootless socket>' \
+ ARTEX_SANDBOX_TEST_TARGET_IP='<isolated synthetic target IP>' \
+ go test ./sandbox -run '^TestExecutionRunnerProcessRecoveryPodman$' -v -count=1 -timeout=3m
+
+ARTEX_DNS_RESOLVERS=off ARTEX_PG_DSN='<disposable URL>' \
+ go test ./server -count=1 -timeout=12m -json
 ```
 
-For the actual executable test, build `go build -o /tmp/artex-phase17/artex-final ./cmd/artex`. Set `ARTEX_PHASE17_PANEL_BINARY` to that absolute path, `ARTEX_PHASE17_NETWORK` to the disposable internal Podman network, `ARTEX_PHASE17_CONTAINER_DSN` to PostgreSQL's address on that network, and `ARTEX_PHASE17_RUNNER_URL` to the real runner's internal URL. The runner must use the fixture token `phase17-synthetic-runner`; the cached panel runtime image is `docker.io/library/artex:local`. Run `go test ./server -run '^TestPhase17PanelProcessRecovery$' -v -count=1`. The test substitutes the package-suffixed database name into the container DSN and cleans up its own panel container. Supply the disposable PostgreSQL and runner separately; do not attach a production runner or database.
+Run the full server suite without concurrent broad compilation, race or database suites for meaningful duration comparison. The combined task uses `ARTEX_PHASE16_E2E=1` plus the same Podman/target flags. Build `cmd/artex` for the panel test and set `ARTEX_PHASE17_PANEL_BINARY`, `ARTEX_PHASE17_NETWORK`, `ARTEX_PHASE17_CONTAINER_DSN`, and `ARTEX_PHASE17_RUNNER_URL`; use a disposable internal network, PostgreSQL and a real runner with the fixture token `phase17-synthetic-runner`. See `server/phase17_panel_process_test.go` for the full setup contract. The runner-process fixture uses the cached Phase 15 proxy and worker images; no image pull or live inference is needed.
 
-The existing Podman tests use `ARTEX_SANDBOX_DOCKER_TEST=1`, `ARTEX_SANDBOX_TEST_SOCKET`, and `ARTEX_SANDBOX_TEST_TARGET_IP`; the combined model task additionally uses `ARTEX_PHASE16_E2E=1`. The isolated target address in this run was `192.168.122.1`, not an Internet target. Preserve the existing Phase 15 worker/proxy image requirements.
+## Required before changing the no-go decision
 
-## Remaining gate
+1. Bind the exact tool call and approval to each action without ambiguity.
+2. Isolate capture attribution per execution, including background/concurrent processes; persist and verify every provenance edge before accepting a verified finding.
+3. Implement an authenticated, transactional operator retry attempt with fresh authorization and applicable approval, preserving all prior attempts.
+4. Exercise all six boundaries in the actual panel/runner task path with independent mock/target processes and target counters.
 
-The safe retry workflow, execution-specific capture identity, immutable complete lineage and verification gate, and all six live process-interruption checkpoints remain required. Do not clear holds manually to resume a guarded task, register this provider in the general selector, or claim production readiness from these tests. **Retain NO-GO.**
+The following section is historical evidence for **df09b2cd**, not a claim that its missing-runner statements describe this continuation. Current results above supersede it.
+
+---

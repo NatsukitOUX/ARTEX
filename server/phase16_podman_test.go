@@ -33,6 +33,7 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 		t.Skip("requires disposable PostgreSQL and rootless Podman")
 	}
 	skipWithoutDSN(t)
+	t.Setenv("ARTEX_DNS_RESOLVERS", "off")
 	ip := os.Getenv("ARTEX_SANDBOX_TEST_TARGET_IP")
 	if parsed := net.ParseIP(ip); parsed == nil || parsed.IsLoopback() {
 		t.Fatal("isolated non-loopback target IP required")
@@ -81,7 +82,12 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 		AuditRoot: filepath.Join(root, "egress-audit"), HostAuditRoot: filepath.Join(root, "egress-audit"),
 		TaskNetPrefix: "artex-p16-task-", EgressNet: "artex-p16-egress-net", CaptureEnabled: true,
 	})
-	runner, err := sandbox.NewRunnerServer("phase16-runner-token", "phase16", backend)
+	ledger, err := sandbox.OpenExecutionStore(filepath.Join(root, "runner-private", "executions.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	runner, err := sandbox.NewDurableRunnerServer("phase16-runner-token", "phase16", backend, ledger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,6 +339,18 @@ func TestPhase16ModelDrivenPodmanHTTP(t *testing.T) {
 	bindings, err := m.pg.GetFindingTraffic(ctx, findingID)
 	if err != nil || bindings == nil || len(bindings.Bindings) != 1 || bindings.Bindings[0].Snapshot.SourceTrafficID != rows[0].ID {
 		t.Fatalf("finding binding=%+v err=%v", bindings, err)
+	}
+	var executionID, actor, savedRun string
+	if err := m.pg.QueryRowContext(ctx, `SELECT execution_id,actor_subject,run_id FROM chatgpt_plan_runner_admissions WHERE task_id=$1`, taskID).Scan(&executionID, &actor, &savedRun); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := client.Execution(ctx, task.ID, executionID)
+	if err != nil || receipt.State != "completed" || receipt.WorkerID == "" || receipt.ProxyID == "" || receipt.BackendExecutionID == "" || receipt.ResponseDigest == "" || actor != "ARTEX" || savedRun != runID.String() {
+		t.Fatalf("runner admission/receipt=%+v actor=%s run=%s err=%v", receipt, actor, savedRun, err)
+	}
+	t.Logf("durable admission task=%s runner_execution=%s worker=%s proxy=%s backend_execution=%s request_sha256=%s response_sha256=%s", task.ID, executionID, receipt.WorkerID, receipt.ProxyID, receipt.BackendExecutionID, receipt.RequestDigest, receipt.ResponseDigest)
+	if _, err := client.StartExecution(ctx, task.ID, executionID, sandbox.ExecRequest{Argv: []string{"curl", "-fsS", "--max-time", "10", target.URL + "/proof"}, Workdir: "/workspace", TimeoutMS: 15000, ScopeCIDRs: []string{ip + "/32"}}); err == nil {
+		t.Fatal("completed execution replayed")
 	}
 	binding := bindings.Bindings[0]
 	if binding.ID <= 0 || binding.Snapshot.ReqHash == "" || binding.Snapshot.RespHash == "" {

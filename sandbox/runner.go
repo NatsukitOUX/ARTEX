@@ -25,10 +25,11 @@ type Backend interface {
 
 // RunnerServer implements the pinned HTTP API from CONTRACT.md §3.
 type RunnerServer struct {
-	token   string
-	version string
-	backend Backend
-	mux     *http.ServeMux
+	executions *ExecutionStore
+	token      string
+	version    string
+	backend    Backend
+	mux        *http.ServeMux
 }
 
 // NewRunnerServer builds an authenticated RunnerServer. Empty token is refused.
@@ -48,6 +49,10 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 	}
 	rs.mux.HandleFunc("GET /v1/health", rs.withAuth(rs.handleHealth))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec", rs.withAuth(rs.handleExec))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/executions", rs.withAuth(rs.handleReserveExecution))
+	rs.mux.HandleFunc("GET /v1/tasks/{id}/executions/{execution}", rs.withAuth(rs.handleGetExecution))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/executions/{execution}/start", rs.withAuth(rs.handleStartExecution))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/executions/{execution}/cancel", rs.withAuth(rs.handleCancelExecution))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/kill", rs.withAuth(rs.handleKill))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}", rs.withAuth(rs.handleDelete))
 	rs.mux.HandleFunc("POST /v1/capture/validate", rs.withAuth(rs.handleCaptureValidate))
@@ -173,6 +178,8 @@ func (rs *RunnerServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 func (rs *RunnerServer) writeBackendErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrExecutionConflict):
+		writeRunnerErr(w, http.StatusPreconditionFailed, err.Error())
 	case errors.Is(err, ErrBadRequest):
 		writeRunnerErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrNotFound):

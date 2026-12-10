@@ -111,7 +111,12 @@ func main() {
 		log.Printf("[runner] recovered %d managed task container(s) by label", n)
 	}
 
-	rs, err := sandbox.NewRunnerServer(token, version, backend)
+	ledger, err := sandbox.OpenExecutionStore(envOr("ARTEX_RUNNER_EXECUTION_DB", "/app/data/runner-state/executions.sqlite"))
+	if err != nil {
+		log.Fatalf("[runner] execution ledger: %v", err)
+	}
+	defer ledger.Close()
+	rs, err := sandbox.NewDurableRunnerServer(token, version, backend, ledger)
 	if err != nil {
 		log.Fatalf("[runner] init failed: %v", err)
 	}

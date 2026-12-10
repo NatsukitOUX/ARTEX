@@ -88,6 +88,11 @@ type ExecRequest struct {
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.
 type ExecResponse struct {
+	ExecutionID        string `json:"execution_id,omitempty"`
+	BackendExecutionID string `json:"backend_execution_id,omitempty"`
+	WorkerID           string `json:"worker_id,omitempty"`
+	// ProxyID is the proxy observed at backend dispatch, not an exclusive capture lease.
+	ProxyID    string `json:"proxy_id,omitempty"`
 	ExitCode   int    `json:"exit_code"`
 	Stdout     string `json:"stdout"`
 	Stderr     string `json:"stderr"`

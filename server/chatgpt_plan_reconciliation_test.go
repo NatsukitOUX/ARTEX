@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/google/uuid"
 )
 
@@ -21,7 +23,18 @@ func TestPlanActionReviewAuthentication(t *testing.T) {
 	}
 	defer m.Close()
 	ctx, cancel := context.WithCancel(t.Context())
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	ledger, err := sandbox.OpenExecutionStore(filepath.Join(t.TempDir(), "runner.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	runner, err := sandbox.NewDurableRunnerServer("synthetic-runner-token", "test", nil, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerHTTP := httptest.NewServer(runner.Handler())
+	defer runnerHTTP.Close()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), WithSandbox(sandbox.NewClient(runnerHTTP.URL, "synthetic-runner-token"), sandbox.ModeRequired))
 	defer stopTestServer(t, s, cancel)
 	s.applyPasswordVersion(1)
 	token, err := signJWTVersion(s.jwtKey, 1)
@@ -60,6 +73,13 @@ func TestPlanActionReviewAuthentication(t *testing.T) {
 	if err := m.pg.MarkChatGPTPlanSandboxDispatch(ctx, task.ID, task.ID, task.ExplorationID, intent); err != nil {
 		t.Fatal(err)
 	}
+	receipt, err := ledger.Reserve(ctx, fmt.Sprint(task.ID), fmt.Sprintf("plan-intent-%d", intent), sandbox.ExecRequest{Argv: []string{"true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.BindChatGPTPlanRunnerAdmission(ctx, task.ID, intent, receipt.ID, receipt.RequestDigest, 1); err != nil {
+		t.Fatal(err)
+	}
 	base := fmt.Sprintf("/api/chatgpt-plan/tasks/%d/actions", task.ID)
 	post := fmt.Sprintf("%s/%d/assessment", base, intent)
 	request := func(method, path, body, bearer string) *httptest.ResponseRecorder {
@@ -76,7 +96,7 @@ func TestPlanActionReviewAuthentication(t *testing.T) {
 			t.Fatalf("unauthenticated %s: %d", path, w.Code)
 		}
 	}
-	if w := request("GET", base, "", token); w.Code != 200 || !strings.Contains(w.Body.String(), `"lineage_complete":false`) || !strings.Contains(w.Body.String(), `"execution_state":"uncertain"`) {
+	if w := request("GET", base, "", token); w.Code != 200 || !strings.Contains(w.Body.String(), `"lineage_complete":false`) || !strings.Contains(w.Body.String(), `"execution_state":"uncertain"`) || !strings.Contains(w.Body.String(), receipt.ID) || !strings.Contains(w.Body.String(), `"state":"reserved"`) {
 		t.Fatalf("review %d %s", w.Code, w.Body.String())
 	}
 	for _, body := range []string{`{"outcome":"uncertain","justification":"x","actor":"other"}`, `{"outcome":"retry","justification":"x"}`, `{"outcome":"confirmed_completed","justification":" "}`} {
@@ -92,6 +112,12 @@ func TestPlanActionReviewAuthentication(t *testing.T) {
 	}
 	if w := request("GET", fmt.Sprintf("/api/chatgpt-plan/tasks/%d/actions", task.ID+100000), "", token); w.Code != 403 {
 		t.Fatalf("foreign=%d", w.Code)
+	}
+	if _, err := m.pg.Exec(`DELETE FROM chatgpt_plan_credentials WHERE id=$1`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request("GET", base, "", token); w.Code != 200 || !strings.Contains(w.Body.String(), receipt.ID) {
+		t.Fatalf("lost owner review after account deletion: %d %s", w.Code, w.Body.String())
 	}
 	s.applyPasswordVersion(2)
 	if w := request("POST", post, `{"outcome":"uncertain","justification":"stale session"}`, token); w.Code != 401 {

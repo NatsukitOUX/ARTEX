@@ -121,7 +121,7 @@ func TestPhase17PanelProcessRecovery(t *testing.T) {
 		"-v", binary+":/app/artex:ro", "-v", root+":/app/data", "-v", keys+":/app/keys",
 		"-e", "ARTEX_CONFIG=/app/phase17-absent.json", "-e", "ARTEX_JWT_KEY_DIR=/app/keys",
 		"-e", "ARTEX_SECRET_KEY="+os.Getenv("ARTEX_SECRET_KEY"), "-e", "ARTEX_PG_DSN="+containerURL.String(),
-		"-e", "ARTEX_SANDBOX=required", "-e", "ARTEX_RUNNER_URL="+os.Getenv("ARTEX_PHASE17_RUNNER_URL"),
+		"-e", "ARTEX_DNS_RESOLVERS=off", "-e", "ARTEX_SANDBOX=required", "-e", "ARTEX_RUNNER_URL="+os.Getenv("ARTEX_PHASE17_RUNNER_URL"),
 		"-e", "ARTEX_RUNNER_TOKEN=phase17-synthetic-runner", "docker.io/library/artex:local", "-addr", ":8787", "-data", "/app/data", "-proxy", "")
 	defer command("rm", "-f", name)
 	awaitReady := func() {

@@ -11,8 +11,8 @@ var ErrChatGPTPlanActionReconciliation = errors.New("guarded plan sandbox action
 // sent. Ordinary providers have no bound Plan authorization and are unchanged.
 // A task-bound Plan call without a live, task-owned intent fails closed.
 func (d *DB) MarkChatGPTPlanSandboxDispatch(ctx context.Context, taskID, runTaskID, explorationID, intentID int64) error {
-	var guarded bool
-	if err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chatgpt_plan_run_authorizations WHERE task_id=$1)`, taskID).Scan(&guarded); err != nil {
+	guarded, err := d.IsChatGPTPlanTask(ctx, taskID)
+	if err != nil {
 		return err
 	}
 	if !guarded {

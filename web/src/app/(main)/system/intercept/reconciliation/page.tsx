@@ -6,7 +6,7 @@ import { apiFetch } from "@/lib/api-fetch";
 
 type Assessment = { actor: string; outcome: string; justification: string; decided_at: string };
 type Action = { intent_id: number; first_dispatched_at: string; execution_state: string; assessment: Assessment | null };
-type Review = { task_id: number; actions: Action[]; task_approvals: unknown[]; task_findings: unknown[]; task_evidence: unknown; blocked_reason: string };
+type Review = { task_id: number; actions: Action[]; task_approvals: unknown[]; task_findings: unknown[]; task_evidence: unknown; runner_receipts: unknown; blocked_reason: string };
 
 async function request<T>(path: string, body?: object): Promise<T> {
   const response = await apiFetch(path, body ? {
@@ -80,6 +80,8 @@ export default function ReconciliationPage() {
       {review.actions.length === 0 && <p>No sandbox dispatch was recorded. Any persisted approval remains a separate decision.</p>}
       {review.actions.map((action) => <ActionAssessment key={`${review.task_id}:${action.intent_id}`} taskID={review.task_id} action={action} reload={() => load(String(review.task_id))} />)}
       <p>The records below belong to this task. ARTEX has not established which execution produced each exchange.</p>
+      <p>Runner receipts distinguish reserved, started (uncertain), completed commands, and cancelled before execution. Command completion alone does not prove an external effect or authorize retry.</p>
+      <details><summary>Durable runner receipts</summary><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(review.runner_receipts, null, 2)}</pre></details>
       <details><summary>Tool calls and approval decisions</summary><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(review.task_approvals, null, 2)}</pre></details>
       <details><summary>Findings and evidence bindings (first 100 findings)</summary><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify({ findings: review.task_findings, evidence: review.task_evidence }, null, 2)}</pre></details>
     </>}

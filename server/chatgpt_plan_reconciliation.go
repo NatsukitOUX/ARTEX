@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"github.com/Autumn-27/artex/sandbox"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -57,10 +60,31 @@ func (s *Server) chatgptPlanActionReview(w http.ResponseWriter, r *http.Request)
 		}
 		bindings[f.ID] = evidence
 	}
+	// Runner receipts are retrieved by the immutable server-side action link.
+	// Human assertions cannot supply IDs or turn a missing receipt into success.
+	receipts := make(map[int64]sandbox.ExecutionReceipt)
+	receiptCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	for _, a := range actions {
+		id, err := pg.ChatGPTPlanRunnerAdmission(r.Context(), taskID, a.IntentID)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if id == "" {
+			continue
+		}
+		if runner, ok := s.sandboxClient.(durableSandboxClient); ok {
+			receipt, err := runner.Execution(receiptCtx, strconv.FormatInt(taskID, 10), id)
+			if err == nil && receipt.TaskID == strconv.FormatInt(taskID, 10) && receipt.ID == id {
+				receipts[a.IntentID] = receipt
+			}
+		}
+	}
 	// The task relationship is real; a per-action evidence link is NOT available.
 	// Do not infer one from timestamps, tool inputs or a successful tool result.
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, map[string]any{"task_id": taskID, "actions": actions, "task_approvals": details, "task_findings": findings, "task_evidence": bindings, "findings_page_size": 100,
+	writeJSON(w, 200, map[string]any{"task_id": taskID, "actions": actions, "runner_receipts": receipts, "task_approvals": details, "task_findings": findings, "task_evidence": bindings, "findings_page_size": 100,
 		"lineage_complete": false, "retry_allowed": false, "blocked_reason": "durable runner-to-exchange execution lineage is unavailable; operator assessments do not release execution"})
 }
 

@@ -77,6 +77,8 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, out a
 	if resp.StatusCode >= 400 {
 		msg := strings.TrimSpace(string(respRaw))
 		switch resp.StatusCode {
+		case http.StatusPreconditionFailed:
+			return fmt.Errorf("%w: %s", ErrExecutionConflict, msg)
 		case http.StatusBadRequest:
 			return fmt.Errorf("%w: %s", ErrBadRequest, msg)
 		case http.StatusUnauthorized:
@@ -149,5 +151,52 @@ func (c *Client) Delete(ctx context.Context, taskID string) (DeleteResponse, err
 	}
 	var out DeleteResponse
 	err := c.doJSON(ctx, http.MethodDelete, "/v1/tasks/"+url.PathEscape(taskID), nil, &out)
+	return out, err
+}
+
+func executionPath(taskID, id string) (string, error) {
+	if err := ValidateTaskID(taskID); err != nil {
+		return "", err
+	}
+	path := "/v1/tasks/" + url.PathEscape(taskID) + "/executions"
+	if id != "" {
+		path += "/" + url.PathEscape(id)
+	}
+	return path, nil
+}
+func (c *Client) ReserveExecution(ctx context.Context, taskID, key string, req ExecRequest) (ExecutionReceipt, error) {
+	path, err := executionPath(taskID, "")
+	if err != nil {
+		return ExecutionReceipt{}, err
+	}
+	var out ExecutionReceipt
+	err = c.doJSON(ctx, http.MethodPost, path, ExecutionAdmission{key, req}, &out)
+	return out, err
+}
+func (c *Client) Execution(ctx context.Context, taskID, id string) (ExecutionReceipt, error) {
+	path, err := executionPath(taskID, id)
+	if err != nil {
+		return ExecutionReceipt{}, err
+	}
+	var out ExecutionReceipt
+	err = c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+func (c *Client) CancelExecution(ctx context.Context, taskID, id string) (ExecutionReceipt, error) {
+	path, err := executionPath(taskID, id)
+	if err != nil {
+		return ExecutionReceipt{}, err
+	}
+	var out ExecutionReceipt
+	err = c.doJSON(ctx, http.MethodPost, path+"/cancel", nil, &out)
+	return out, err
+}
+func (c *Client) StartExecution(ctx context.Context, taskID, id string, req ExecRequest) (ExecResponse, error) {
+	path, err := executionPath(taskID, id)
+	if err != nil {
+		return ExecResponse{}, err
+	}
+	var out ExecResponse
+	err = c.doJSON(ctx, http.MethodPost, path+"/start", req, &out)
 	return out, err
 }

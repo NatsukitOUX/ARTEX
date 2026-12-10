@@ -957,6 +957,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	}
 	tc.cleanupMu.Lock()
 	workerID := tc.workerID
+	proxyID := tc.proxyID
 	tc.cleanupMu.Unlock()
 	if workerID == "" {
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
@@ -1056,6 +1057,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		}
 	}
 	return ExecResponse{
+		WorkerID: workerID, ProxyID: proxyID, BackendExecutionID: created.ID,
 		ExitCode:   exitCode,
 		Stdout:     stdout,
 		Stderr:     stderr,
