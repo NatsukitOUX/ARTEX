@@ -96,6 +96,10 @@ func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
 // (re)installed at runtime (LLM configured from the UI); the loops always run
 // but idle until an LLM is set.
 type Engine struct {
+	// planContinuation returns the durable continuation of a guarded ChatGPT
+	// Plan task this process owns, or nil. Wired by the server.
+	planContinuation func(taskID string) *agent.Continuation
+
 	guardedSessionVersion func() int64
 	statefulGuardOnce     sync.Once
 	statefulGuard         *intercept.StatefulTargetGuard
@@ -211,6 +215,13 @@ func (e *Engine) killSandboxTask(taskID string) {
 }
 
 func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Context {
+	// A guarded Plan task this process owns carries its continuation journal on
+	// every planner and worker run, with or without a sandbox.
+	if e.planContinuation != nil {
+		if c := e.planContinuation(taskID); c != nil {
+			ctx = intercept.WithApprovalResume(agent.WithContinuation(ctx, c))
+		}
+	}
 	if e.sandboxMode != sandbox.ModeRequired {
 		return ctx
 	}
@@ -232,7 +243,20 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 			if err != nil || tid <= 0 {
 				return db.ErrChatGPTPlanActionReconciliation
 			}
-			return pg.MarkChatGPTPlanSandboxDispatch(callCtx, tid, run.TaskID, run.ExplorationID, run.IntentID)
+			call := agent.ContinuationCallFrom(callCtx)
+			if call == nil {
+				return pg.MarkChatGPTPlanSandboxDispatch(callCtx, tid, run.TaskID, run.ExplorationID, run.IntentID)
+			}
+			// The journal row and the stored tool call are linked in one
+			// transaction. An existing row is accepted only for the very call
+			// that wrote it, entered again after a restart; the dispatch then
+			// asks the runner what happened before doing anything.
+			resumed, err := pg.MarkChatGPTPlanSandboxDispatchForCall(callCtx, tid, run.TaskID, run.ExplorationID, run.IntentID, call.SessionID, call.ToolUseID)
+			call.Resumed = resumed
+			if err != nil && call.Attempts > 1 {
+				call.Block("", "unavailable", "the action journal refused the resumed call: "+err.Error())
+			}
+			return err
 		}
 	}
 	return agent.WithSandboxRunInfo(ctx, info)

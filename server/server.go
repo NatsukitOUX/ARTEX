@@ -60,6 +60,11 @@ type Server struct {
 	engine      *Engine
 	ctx         context.Context
 
+	// planOwned holds the guarded Plan tasks this process owns exclusively.
+	planOwned planOwnerships
+	// planReplaySafeExtra extends planReplaySafeTools; only fixtures set it.
+	planReplaySafeExtra map[string]bool
+
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 
@@ -293,6 +298,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Every task uses a stable task router. An empty explicit chain is resolved by
 	// that router through Agent bindings and then the global provider, so adding a
 	// first chain to a running task takes effect on its very next LLM call.
+	s.engine.planContinuation = s.planContinuationFor
+	context.AfterFunc(s.ctx, s.releasePlanOwnerships)
 	s.engine.SetAuthoritativeAgentResolver(func(t *Task) (*agent.Planner, *agent.Worker) {
 		if !s.taskRuntimeAvailable(t, "planner", "worker") {
 			return nil, nil
@@ -431,6 +438,19 @@ func (s *Server) restoreTaskRuntimes() {
 		// and approval continuation cannot yet be reconstructed safely. Hold
 		// every restored Plan task instead of replaying or replanning it.
 		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			// Another live panel process owns this guarded task. It is that
+			// process's to run: this one neither holds, resets nor starts it.
+			if owned, ownErr := m.pg.ChatGPTPlanTaskOwnedByLiveProcess(s.ctx, tid); ownErr == nil && owned {
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+				s.planOwned.mu.Lock()
+				if s.planOwned.foreign == nil {
+					s.planOwned.foreign = map[string]bool{}
+				}
+				s.planOwned.foreign[t.ID] = true
+				s.planOwned.mu.Unlock()
+				log.Printf("[engine] task %s is owned by another live panel process; left untouched", t.ID)
+				continue
+			}
 			checkErr := m.pg.HoldRecoveredChatGPTPlanTask(s.ctx, tid)
 			pending := false
 			if checkErr == nil {
@@ -472,7 +492,10 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		s.planOwned.mu.Lock()
+		foreign := s.planOwned.foreign[t.ID]
+		s.planOwned.mu.Unlock()
+		if !foreign && !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
 	}

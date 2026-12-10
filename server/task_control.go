@@ -157,7 +157,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if checkErr != nil {
 			return out, checkErr
 		}
-		if pending {
+		if s.planOwnedElsewhere(t.ID) {
+			return out, db.ErrChatGPTPlanTaskClaimed
+		}
+		// A guarded task is admitted after a restart only by resumeGuardedPlanTask,
+		// once this process has reconciled every suspended action.
+		if pending && !s.planResumeAdmitted(tid) {
 			return out, db.ErrChatGPTPlanActionReconciliation
 		}
 		// Admission lifts the pause through Engine.Resume, or keeps it as the

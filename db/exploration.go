@@ -1422,7 +1422,7 @@ func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (string, err
 	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'
-  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id)
+  AND (NOT EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches a WHERE a.intent_id=exploration_nodes.id) OR `+planIntentResumableSQL+`)
   AND `+intentReadySQL, owner, id, s.expID, token)
 	if err != nil {
 		return "", err

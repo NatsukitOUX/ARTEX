@@ -9,6 +9,7 @@ import (
 	"github.com/Autumn-27/artex/chatgptplan"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/google/uuid"
 )
 
@@ -33,12 +34,33 @@ func (s *Server) guardedLocalPlanProvider(r *http.Request, runID uuid.UUID, mock
 // guardedLocalPlanProviderForFixture admits the small graph-tool fixture set
 // only for in-process, loopback tests. No HTTP task route invokes it.
 func (s *Server) guardedLocalPlanProviderForFixture(r *http.Request, runID uuid.UUID, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
-	return s.guardedLocalPlanProviderForTaskFixture(r, runID, 0, mockResponsesURL, graphFixture)
+	return s.guardedLocalPlanBaseProvider(r, runID, 0, mockResponsesURL, graphFixture)
 }
 
 // guardedLocalPlanProviderForTaskFixture requires an exact persisted task
 // binding when taskID is nonzero. It has no production HTTP or task route.
-func (s *Server) guardedLocalPlanProviderForTaskFixture(r *http.Request, runID uuid.UUID, taskID int64, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
+//
+// The provider of a task is only ever handed out to the process that owns the
+// task exclusively, and only wrapped in the task's continuation journal: every
+// model response that requests a tool is stored before the agent loop sees it,
+// and a stored response is replayed instead of asking the model again while
+// one of its calls has no result.
+func (s *Server) guardedLocalPlanProviderForTaskFixture(r *http.Request, runID uuid.UUID, taskID int64, mockResponsesURL string, graphFixture bool) (llm.Provider, error) {
+	provider, err := s.guardedLocalPlanBaseProvider(r, runID, taskID, mockResponsesURL, graphFixture)
+	if err != nil {
+		return nil, err
+	}
+	if taskID == 0 {
+		return provider, nil
+	}
+	own, err := s.ownGuardedPlanTask(r.Context(), runID, taskID, s.approver(r), s.pwdVersion.Load())
+	if err != nil {
+		return nil, err
+	}
+	return own.cont.Provider(provider), nil
+}
+
+func (s *Server) guardedLocalPlanBaseProvider(r *http.Request, runID uuid.UUID, taskID int64, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
 	actor := s.approver(r)
 	if actor == "" || s.m == nil || s.m.pg == nil {
 		return nil, db.ErrChatGPTPlanRunUnauthorized

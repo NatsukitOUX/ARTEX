@@ -1,3 +1,373 @@
+# Phase 17E: durable tool continuation and the six panel restart checkpoints
+
+Continuation from `a34fdba7` on `feature/chatgpt-plan-provider`.
+
+## Decision
+
+**GO for the Phase 17E scope: all six restart checkpoints pass against a real
+panel process killed with SIGKILL and restarted on the persisted database.**
+
+**NO-GO, unchanged, for exposing the ChatGPT Plan provider in the task
+selector.** The provider remains hidden, no `web/` file changed, and
+migrations 0037 and 0038 are byte-identical. What still blocks exposure is
+listed under "What is still open".
+
+No live OpenAI inference, production service or non-synthetic target was
+used. All model traffic came from a mock Responses server inside the test
+process.
+
+## What the restart test is, and what it is not
+
+`TestPhase17ERestartCheckpoints` (`server/phase17e_restart_test.go`) runs, per
+scenario:
+
+| Part | Real or mock |
+| --- | --- |
+| Panel | Real operating-system process: `Manager`, `Server`, `Engine`, interceptor, traffic index and evidence store, started the way `cmd/artex` starts them. Killed with `SIGKILL`; the wait status is checked to be "signaled, SIGKILL" |
+| Runner | The built `artex-runner` binary as its own process, with its SQLite execution ledger |
+| Worker and egress proxy | Rootless Podman containers created by that runner |
+| Database | Disposable PostgreSQL, one fresh database per run; read directly by the test for every assertion |
+| Target | HTTP listener on the isolated address `192.168.122.1`, counting operations per scenario path |
+| Model | Mock OpenAI Responses endpoint in the test process. It is stateless: it decides from the request and from PostgreSQL, so it behaves the same for every panel process, and it counts how often it issued the HTTP tool call |
+
+One limit must be stated plainly. The panel process is the test binary
+re-executed as `TestPhase17EPanelChild`, not the shipped `cmd/artex` binary.
+The shipped binary has no way to bind the guarded Plan provider to a mock
+endpoint, and adding one would create a production path to a provider that
+must stay hidden. The process is a real one, with its own PID, memory,
+database connections and advisory locks, and it dies from a real SIGKILL; but
+its `main` is the test helper, and the fixture tools (`fixture_http_get`,
+`fixture_traffic_search`, `fixture_report_finding`, `fixture_prove_goal`) are
+the ones the Phase 16 and 17D model-driven tests use. Nothing after the
+restart is seeded: the second process receives only the database, the data
+directory and the runner address.
+
+The fault points are in package `faultpoint`. `faultpoint.Hit` is a no-op
+unless a test called `faultpoint.Set`; no production code calls `Set`. At a
+barrier the child writes a marker file and blocks forever, and the parent
+kills it.
+
+## Durable continuation
+
+### Stored state (migration 0039, additive)
+
+| Table | Holds |
+| --- | --- |
+| `chatgpt_plan_model_responses` | Every model response that requests a tool, stored before the agent loop sees it: the message, its digest, the conversation (`session_id`), and a snapshot of run id, actor, account, profile and model taken from the immutable task identity. At most one open response per task and conversation |
+| `chatgpt_plan_tool_calls` | One row per requested call: tool-use id, tool name, the original arguments as text, their digest, state, intent, whether the action journal was written for it, number of entries into the tool body, and the result the model was told |
+| `chatgpt_plan_resume_claims` | Who took the task and what recovery concluded: instance, database backend PID, actor, login-session version, run, outcome and detail |
+| `chatgpt_plan_recovery_blocks` | Append-only reasons a task could not continue |
+
+Triggers make identity and argument columns immutable and allow call states to
+move only `received → executing → completed | uncertain`. `uncertain` is
+terminal. No OAuth token is stored in any of these tables; the provider reads
+the credential from the sealed credential row each time, as before.
+
+### Ownership
+
+A panel process owns a guarded task by holding a PostgreSQL session advisory
+lock for it on a dedicated connection (`ClaimChatGPTPlanTask`). The lock dies
+with the process, so there is no lease to expire or steal. Consent is checked
+again on the locked session. Every claim is checked against the run, the
+actor and the login-session version of the task's authorization.
+
+- A second process that asks for the same task gets
+  `ErrChatGPTPlanTaskClaimed`.
+- A panel that starts while another live panel owns a guarded task leaves that
+  task untouched: no hold, no intent reset, no run.
+- Provider and tool wrappers check that the claim is still alive before every
+  model request and every tool entry.
+
+### Model side
+
+The guarded provider is wrapped (`agent.Continuation.Provider`). While a stored
+response of the conversation has a call without a recorded result, the wrapper
+returns the stored message, with the arguments byte for byte as the model sent
+them and zero usage, and does not contact the model. A new response is
+requested only when every call of the previous one has a result, and not while
+another conversation of the same task still holds a call suspended by an
+earlier process. A tool request in a conversation without a durable session id
+is refused.
+
+Streaming is buffered for guarded tasks: the response is stored whole before
+any of it reaches the agent loop.
+
+### Tool side
+
+Every tool of a guarded session is wrapped. On entry the call must match the
+stored one (tool, argument digest, intent). Then:
+
+| Stored state | Action |
+| --- | --- |
+| `completed` | Return the recorded result. The body does not run |
+| `uncertain` | Hold the task. The body does not run |
+| `executing`, entered by an earlier process, action journal written | Enter the body; the dispatch decides from the runner receipt (below) |
+| `executing`, entered by an earlier process, no journal row, tool known to only read (`Bash`, `Read`, `LS`, `traffic_search`, `traffic_get`; `Bash` acts only through the dispatch) | Enter the body again |
+| `executing`, entered by an earlier process, any other tool | Mark `uncertain`, hold the task |
+| `received` | Enter the body |
+
+A body interrupted by cancellation records nothing. A result that cannot be
+stored holds the task instead of continuing on a result a restart would lose.
+
+### Approval
+
+A restarted call does not raise a second approval request. `HandleAsk` looks
+for the request this call already raised: same task, tool, tool-use id and
+argument digest, exactly correlated, created after the still-open stored
+response (`ChatGPTPlanCallApproval`). A pending request gets a new in-memory
+waiter on the original row; an allowed one lets the call proceed to the next
+gate; a denied one is returned as denied. Two matches are an error. The
+approval timeout restarts in the new process.
+
+### Dispatch and runner session
+
+The action journal row and the runner admission of a call are written once.
+When the same call is entered again, `resumeGuardedDispatch` reads the runner's
+receipt for the admitted execution and re-verifies admission, consent and the
+request digest:
+
+| Runner receipt | Class | Action |
+| --- | --- | --- |
+| `reserved`, matching | never started | Start that execution, once. No new reservation |
+| `completed`, matching | confirmed completed | Never run again. Rebuild the capture-session row from the receipt if the panel had not stored it. The model is told the action completed and that its output was not retained |
+| `started` | uncertain | Mark the call `uncertain`, hold |
+| `not_executed`, unknown state, no receipt | uncertain | Hold |
+| Receipt for another execution, task, action key or request digest | uncertain (contradictory) | Hold |
+| Runner unreachable | unavailable | Hold; nothing is marked, so a later attempt can decide |
+
+The capture-session row is rebuilt only from the receipt of the admitted
+execution: it is keyed by that execution id and carries the worker id, proxy
+id, and the exclusive and sealed flags the runner persisted. No HTTP capture
+is consulted to decide ownership. A receipt without worker and proxy writes
+nothing, and the finding then stays blocked by the 0038 verifier.
+
+### Resume
+
+`Server.resumeGuardedPlanTask` is the only way a held guarded task runs again.
+It authenticates the caller, claims the task, requires it to be paused,
+reconciles every suspended call without contacting the model or running
+anything, and only if nothing is blocked releases the hold on the claim's own
+database session (which re-checks consent and that no call is uncertain) and
+admits the task. Ordinary task control still refuses a held task. An intent
+whose action was dispatched can be claimed again only for a task that a live
+process owns, that has no hold and no uncertain call, and whose dispatch
+belongs to a stored tool call; every other dispatched intent stays
+unclaimable, as before.
+
+Like the guarded run itself, this function has no HTTP route. It is an
+internal seam used by tests.
+
+## Restart checkpoints: evidence
+
+Run of record: database `p17e_final2`, all thirteen scenarios passed in
+164.9 s. PIDs are the real panel PIDs of that run.
+"Target ops" is the synthetic target's own counter for the scenario's path;
+"model HTTP calls" is how often the mock model issued `fixture_http_get`.
+
+| Checkpoint | Killed PID | State at SIGKILL | Restarted PID | Reconciliation | State after recovery |
+| --- | --- | --- | --- | --- | --- |
+| 1. Before approval (`plan.approval.before_request`) | 816670 | `http_get` received, `report_finding` absent, approvals `[]`, journal 0, receipt "", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 816732 | resume 1 accepted: http_get was received -> never_started | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#1:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| 2. Approval pending (`plan.approval.pending`) | 816973 | `http_get` received, `report_finding` absent, approvals `[#3:pending]`, journal 0, receipt "", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 816998 | resume 1 accepted: http_get was received -> never_started | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#3:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| 3. Approved, before execution (`plan.dispatch.admitted`) | 817232 | `http_get` executing, `report_finding` absent, approvals `[#5:allowed]`, journal 1, receipt "reserved", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 817290 | resume 1 accepted: http_get was executing -> never_started (receipt reserved) | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#5:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| 4. Side effect, not acknowledged (target holds its response) | 817578 | `http_get` executing, `report_finding` absent, approvals `[#7:allowed]`, journal 1, receipt "started", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 1 | 817725 | resume 1 refused: http_get was executing -> uncertain (receipt started); resume 2 refused: http_get was uncertain -> uncertain | task `created`, goal `open`, `http_get` uncertain, `report_finding` absent, approvals `[#7:allowed]`, receipt "started", sessions 0, findings 0, bindings 0, lineage false, hold true, blocks 1; **target ops 1**, model HTTP calls 1 |
+| 5. Ingested, before binding (`plan.dispatch.returned`) | 817800 | `http_get` executing, `report_finding` absent, approvals `[#8:allowed]`, journal 1, receipt "completed", sessions 0, captures 1, findings 0, bindings 0, hold false; target ops 1 | 817996 | resume 1 accepted: http_get was executing -> confirmed_completed (receipt completed) (session restored from receipt) | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#8:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| 6. Finding and binding stored (`plan.tool.completed`) | 818120 | `http_get` completed, `report_finding` completed, approvals `[#10:allowed]`, journal 1, receipt "completed", sessions 1, captures 1, findings 1, bindings 1, hold false; target ops 1 | 818299 | resume 1 accepted: report_finding was completed -> confirmed_completed | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#10:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+
+In every completed scenario the final state was: task `done`, goal `met`, one
+approval (`allowed`, decided by `human`), one action-journal row, one runner
+admission with receipt `completed`, one exclusive sealed capture session, one
+complete capture, one finding, one evidence binding,
+`chatgpt_plan_finding_lineage_complete` true, no hold, no recovery block,
+target ops 1, model HTTP calls 1. The test then stored the finding as
+`verified` through `SetFindingVerification`, which the 0037/0038 gate allows
+only for complete lineage.
+
+Per checkpoint:
+
+1. **Before approval.** State at kill: call `received`, no approval row.
+   After restart the reconciliation classed it `never_started`; the new
+   process replayed the stored call, raised the approval, and nothing ran
+   until the test approved it through the panel's HTTP route.
+2. **Approval pending.** The restarted call attached to the original approval
+   row (same id, still `pending`), observed through the pending fault point
+   in the new process. The decision was sent to the new process and reached
+   the original call. No second approval row exists.
+3. **Approved, before execution.** Receipt `reserved` at kill. The new process
+   started the same execution id; the admission row is unchanged; the call
+   shows two entries and one dispatch.
+4. **Side effect before acknowledgement.** The target held its response after
+   counting the operation, and the panel was killed in that window. Receipt
+   `started`. Recovery classed the call `uncertain`, kept the hold, and
+   refused both the guarded resume (twice) and ordinary task control. After
+   the target was released and three more seconds passed the counter was
+   still 1, the model had not been asked again, and no finding existed. The
+   runner refused a second start of that execution.
+5. **Ingested before binding.** Killed after the runner returned and the
+   capture was ingested, before the session row was stored. The new process
+   rebuilt the session row from the receipt (worker id, proxy id, exclusive,
+   sealed all equal to the receipt), did not run the request again, and the
+   binding was then made once.
+6. **Finding and binding stored.** The new process returned the recorded
+   result of `fixture_report_finding` to the model without running it. One
+   finding, one binding.
+
+## Negative and concurrency results
+
+Same run. All end with nothing executed that was not approved and nothing
+executed twice.
+
+| Scenario | Killed PID | State at SIGKILL | Restarted PID | Reconciliation | State after recovery |
+| --- | --- | --- | --- | --- | --- |
+| Finding written, tool result not stored (`plan.tool.executed`) | 818449 | `http_get` completed, `report_finding` executing, approvals `[#12:allowed]`, journal 1, receipt "completed", sessions 1, captures 1, findings 1, bindings 1, hold false; target ops 1 | 818611 | resume 1 refused: report_finding was executing -> uncertain | task `created`, goal `open`, `http_get` completed, `report_finding` uncertain, approvals `[#12:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold true, blocks 1; **target ops 1**, model HTTP calls 1 |
+| Approval denied after restart | 818681 | `http_get` received, `report_finding` absent, approvals `[#14:pending]`, journal 0, receipt "", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 818742 | resume 1 accepted: http_get was received -> never_started | task `created`, goal `open`, `http_get` completed, `report_finding` absent, approvals `[#14:denied]`, receipt "", sessions 0, findings 0, bindings 0, lineage false, hold false, blocks 0; **target ops 0**, model HTTP calls 1 |
+| Consent revoked while the panel was down | 818822 | `http_get` executing, `report_finding` absent, approvals `[#16:allowed]`, journal 1, receipt "reserved", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | see below | provider refused, claim refused | task `created`, goal `open`, `http_get` executing, `report_finding` absent, approvals `[#16:allowed]`, receipt "reserved", sessions 0, findings 0, bindings 0, lineage false, hold true, blocks 0; **target ops 0**, model HTTP calls 1 |
+| Second panel started while the first owns the task | 818969 | `http_get` received, `report_finding` absent, approvals `[#17:pending]`, journal 0, receipt "", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 818994 | resume 1 accepted: http_get was received -> never_started | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#17:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| Killed twice while pending; decided with no panel running | 819248, 819304 | `http_get` received, `report_finding` absent, approvals `[#19:pending]`, journal 0, receipt "", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 819304, 819326 | resume 1 accepted: http_get was received -> never_started; resume 1 accepted: http_get was received -> never_started | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#19:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| Provider cut on every request after restart | 819691 | `http_get` completed, `report_finding` completed, approvals `[#21:allowed]`, journal 1, receipt "completed", sessions 1, captures 1, findings 1, bindings 1, hold false; target ops 1 | 819962 | resume 1 accepted: report_finding was completed -> confirmed_completed | task `created`, goal `open`, `http_get` completed, `report_finding` completed, approvals `[#21:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+| Runner killed together with the panel | 820230 | `http_get` executing, `report_finding` absent, approvals `[#23:allowed]`, journal 1, receipt "reserved", sessions 0, captures 0, findings 0, bindings 0, hold false; target ops 0 | 820292 | resume 1 refused: http_get was executing -> unavailable; resume 2 accepted: http_get was executing -> never_started (receipt reserved) | task `done`, goal `met`, `http_get` completed, `report_finding` completed, approvals `[#23:allowed]`, receipt "completed", sessions 1, findings 1, bindings 1, lineage true, hold false, blocks 0; **target ops 1**, model HTTP calls 1 |
+
+Details the table does not carry, from the same run:
+
+- Consent revoked: restarted panel PID 818856. The provider was refused
+  ("ChatGPT plan run is not authorized"), the guarded resume was refused with
+  the same error, ordinary resume was refused, the reservation stayed
+  `reserved` and the target was never reached.
+- Second panel: PID 819016 started while PID 818994 owned the task. Provider,
+  guarded resume and ordinary resume were each refused with "guarded Plan task
+  is owned by another panel process". The owned task kept its pending
+  approval, got no hold and no block, and then completed in PID 818994.
+- Killed twice: PIDs 819248 and 819304 were killed while the approval was
+  pending; the decision was written with no panel running; PID 819326
+  completed the task. Three claim rows exist.
+- Provider cut: five model requests of the restarted panel were cut. The
+  conversation stopped, the intent ended `blocked`, and no further model
+  request, approval, execution, finding or binding was made.
+- Runner killed: runner PID 820222 was killed with the panel. The first resume
+  was refused as `unavailable` (connection refused) and marked nothing; after
+  a new runner process started on the same ledger the second resume found the
+  receipt `reserved` and started the execution once.
+- Denied: the original approval row was denied through the restarted panel;
+  no journal row, admission or target operation exists.
+
+Further tests:
+
+| Test | Covers |
+| --- | --- |
+| `TestPlanTaskClaimIsExclusiveAndFollowsConsent` (`db`) | Twelve concurrent claims, exactly one wins; wrong actor, login session or run cannot claim; a dispatched intent is claimable only with a live owner, no hold and a stored call; the same call cannot be dispatched twice without a restart; another call cannot take over a dispatch; revocation ends claiming and hold release; claim rows are append-only |
+| `TestPlanContinuationStoresOneOpenResponseAndReplaysResults` (`db`) | One open response per conversation; changed tool, arguments or intent refused; results recorded once; rows immutable; a repeated tool-use id in a later response is a different call |
+| `TestPlanContinuationUncertainIsTerminalAndHolds` (`db`) | `uncertain` cannot be left; a held task stores no model response |
+| `TestPlanCallApprovalBelongsToTheSuspendedCall` (`db`) | An approval is adopted only for the same call: not an earlier request, other arguments, tool, call, conversation or an inexact correlation; two matches are an error |
+| `TestContinuation*` (`agent`) | Replay without a model request and with unchanged argument bytes; completed call answered from the record; released process can neither ask the model nor run tools; entered call of unknown outcome is held; refused calls are settled; cancelled bodies record nothing |
+| `TestPlanExecutionClassificationFailsClosed` (`server`) | Thirteen receipt cases: stale digest, other execution, task or action, unknown or empty state, missing receipt, unreachable runner |
+| Phase 17D provenance tests, unchanged | Cross-execution evidence, incomplete capture, forged attribution |
+
+## Regression results
+
+All runs used the disposable PostgreSQL container and fresh databases.
+
+| Suite | Result |
+| --- | --- |
+| `TestPhase17ERestartCheckpoints`, 13 scenarios | Pass, 164.9 s (run of record); two earlier complete passes on other fresh databases |
+| Full `./server` with PostgreSQL, run alone | Pass, 278.4 s (17D: 286.5 s) |
+| All Go packages without PostgreSQL (`./server` excluded, run above) | Pass, 30 packages with tests |
+| `./db` with PostgreSQL, including migration replay with 0039 | Pass, 231.8 s |
+| `./agent`, `./intercept`, `./guard`, `./evidence`, `./traffic` with PostgreSQL | Pass (106.2 s, 28.8 s, 11.5 s, 17.2 s, 46.3 s) |
+| `-race`: `./intercept`, `./sandbox`, `./traffic`, `./evidence`, `./chatgptplan` | Pass |
+| `-race`: `./db` Plan, lineage, retest and continuation tests | Pass |
+| `-race`: `./agent` continuation, Plan and capture tests | Pass |
+| `-race`: `./server` Plan, guarded, queue, resume and verification tests, 3 iterations | Pass, 176.9 s |
+| `./sandbox` against rootless Podman | Pass. 150 passed, 2 skipped, 123.1 s |
+| Model-driven Podman tasks (`TestPhase16ModelDrivenPodmanHTTP`, `TestPhase17DModelDrivenLineagePodman`) | Pass |
+| Panel container SIGKILL (`TestPhase17PanelProcessRecovery`), `cmd/artex` built from this tree, real runner container | Pass |
+| Frontend, Node 22.23.3 | `tsc --noEmit` passed. Auth 40, provider compatibility 10, scope approval 11, task egress 5, traffic stream 7, reducers 156. No browser or visual check |
+| `gofmt`, `go vet`, `git diff --check` | Clean for every file changed here |
+
+The Phase 17D queue-admission fixture fix and the server-suite timing are
+preserved. Migrations 0037 and 0038 are unchanged; 0039 is additive. One
+test-only defect was found in these runs: the new `agent` continuation tests
+initialised secrets with a key of their own and failed next to the package's
+other tests; they now use the package's shared helper.
+
+Not run: the restart harness under `-race` (see "Known limits"), Kubernetes
+sandbox tests, any browser check, any live inference.
+
+## Defects found and fixed while validating
+
+- An intent whose action had been dispatched could never be claimed again
+  (a Phase 17C guard), so checkpoints 3, 5 and 6 reconciled correctly and then
+  stalled. `ClaimIntentToken` now admits such an intent under the conditions
+  listed under "Resume". The other guards on dispatched intents are unchanged.
+- The stored message column is JSONB, which reformats arguments. The replay
+  now restores the original argument text from the call row, so digests taken
+  after a restart equal those taken before it.
+- A call refused by a hook or a denied approval never enters the tool body and
+  would have been replayed forever. It is now settled when its result appears
+  in the conversation.
+- A second panel on the same database would have held and paused a task that
+  was live in the first. Startup now skips tasks whose claim is held.
+- A resume attempt after an earlier refused attempt in the same process left
+  only the first outcome in the claim audit. Each attempt is now recorded.
+
+## Known limits
+
+- The killed panel process is the server package in a re-executed test binary,
+  not `cmd/artex` (see above).
+- The runner keeps a digest of a completed execution's output, not the output.
+  After a restart at checkpoint 5 the model is told the action completed and
+  that its output is unavailable; it works from the captured traffic.
+- An uncertain action stays held. There is no operator retry, so such a task
+  cannot continue. This is deliberate until a safe retry exists.
+- When the provider fails after a restart, the conversation stops and its
+  intent ends `blocked`. A dispatched intent in that state cannot be reopened.
+  Nothing is repeated, but the task needs an operator path that does not exist.
+- Only the planner and worker conversations are journaled. A sub-agent session
+  that requests a tool inside a guarded task is not covered by a test here.
+- The approval timeout restarts in the new process.
+- A panel that started while another panel owned a guarded task refuses that
+  task for its whole lifetime, even after the owner has gone. It must be
+  restarted to take the task over.
+- Guarded-task responses are buffered, so there is no token-by-token stream.
+- `resumeGuardedPlanTask` and the guarded run have no HTTP route or UI.
+- The restart harness is not run under `-race`: the child swaps the DNS
+  resolver configuration after background loops start.
+
+## What is still open
+
+1. An authenticated, transactional operator retry for uncertain actions that
+   creates a new linked attempt with fresh consent, scope and approval.
+2. An operator-facing, authenticated route and UI for resume and for reading
+   recovery blocks.
+3. The same six checkpoints against the shipped `cmd/artex` binary, which
+   needs a decision on how a hidden provider is reached in a deployed panel.
+4. Any validation with real ChatGPT Plan inference. None was run, by
+   instruction.
+
+## Go / no-go
+
+**GO** for durable suspended tool continuation and the six restart
+checkpoints: implemented, and validated with real process kills.
+
+**NO-GO** for enabling or exposing the ChatGPT Plan provider. It stays hidden
+until the four open items above are closed.
+
+## Reproduction
+
+```
+CGO_ENABLED=0 go build -o /path/artex-runner ./cmd/artex-runner
+export ARTEX_PG_DSN=postgres://…/<fresh database>?sslmode=disable
+export ARTEX_DNS_RESOLVERS=off ARTEX_PHASE16_E2E=1 ARTEX_PHASE17E=1
+export ARTEX_SANDBOX_DOCKER_TEST=1 ARTEX_SANDBOX_TEST_SOCKET=/run/user/1000/podman/podman.sock
+export ARTEX_SANDBOX_TEST_TARGET_IP=<isolated non-loopback address>
+export ARTEX_PHASE17_RUNNER_BINARY=/path/artex-runner
+go test ./server -run TestPhase17ERestartCheckpoints -count=1 -v -timeout 40m
+```
+
+The proxy image is expected as `artex-egress-proxy:phase17d`, as for 17D.
+
+---
+
+The remainder of this document is historical. Where it conflicts with the sections above, the sections above are current.
+
 # Phase 17D: queue-admission investigation and execution-specific capture provenance
 
 Continuation from `5007af5d` on `feature/chatgpt-plan-provider`.

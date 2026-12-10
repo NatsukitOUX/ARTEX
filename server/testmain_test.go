@@ -36,6 +36,12 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(tmp)
 		return code
 	}
+	// A panel process started by TestPhase17ERestartCheckpoints works on the
+	// database its parent already selected and must not wait for the package
+	// lock the parent holds.
+	if os.Getenv("ARTEX_P17E_CHILD") != "" {
+		os.Exit(run())
+	}
 	// Own database per package (#80): with separate databases, packages stop
 	// contending on shared tables and the advisory lock below stops
 	// serializing go test ./... across packages.

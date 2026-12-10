@@ -28,6 +28,8 @@ import (
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/faultpoint"
+	"github.com/Autumn-27/norma/transcript"
 	shsyntax "mvdan.cc/sh/v3/syntax"
 )
 
@@ -41,6 +43,21 @@ const ConvIDKey ctxKey = 0
 // WithConvID returns a child context carrying convID.
 func WithConvID(ctx context.Context, convID int64) context.Context {
 	return context.WithValue(ctx, ConvIDKey, convID)
+}
+
+type approvalResumeKey struct{}
+
+// WithApprovalResume marks the runs of a guarded ChatGPT Plan task whose tool
+// calls are durable: HandleAsk then re-attaches a restarted call to the
+// approval request it already raised. Without the mark every call raises its
+// own request, as before.
+func WithApprovalResume(ctx context.Context) context.Context {
+	return context.WithValue(ctx, approvalResumeKey{}, true)
+}
+
+func approvalResume(ctx context.Context) bool {
+	on, _ := ctx.Value(approvalResumeKey{}).(bool)
+	return on
 }
 
 // ConvIDFromContext extracts the conversation ID (0 if absent).
@@ -1192,9 +1209,34 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	taskEmit := taskEmitFromCtx(ctx)
 
 	audit := auditFor(ctx, dec, input, "pending")
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
-	if err != nil {
-		return false
+	// A guarded Plan tool call that a panel restart suspended has already
+	// raised its request. It waits on that same row: a decision made before,
+	// during or after the restart reaches the original call, and no second
+	// request appears for one model tool call.
+	resume := approvalResume(ctx)
+	var pendingID int64
+	restored := false
+	if resume {
+		faultpoint.Hit(faultpoint.PlanBeforeApproval, toolName)
+		if tid, perr := strconv.ParseInt(taskID, 10, 64); perr == nil && audit.Correlation == "exact" && audit.ToolUseID != "" {
+			id, runID, found, err := i.db.ChatGPTPlanCallApproval(ctx, tid, transcript.SessionIDFrom(ctx), audit.ToolUseID, toolName, audit.InputDigest)
+			if err != nil {
+				return false
+			}
+			if found {
+				// The stored row carries the run id of the process that raised
+				// it; the result is bound to that row, not to a new one.
+				pendingID, restored = id, true
+				audit.RunID = runID
+			}
+		}
+	}
+	if !restored {
+		var err error
+		pendingID, err = i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
+		if err != nil {
+			return false
+		}
 	}
 
 	i.bindResult(ctx, pendingID, audit)
@@ -1203,8 +1245,20 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	// Polling clients can decide after INSERT commits but before the channel is
 	// registered. Re-read after registration so that decision cannot be lost;
 	// later decisions will be delivered through ch.
-	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
+	saved, err := i.db.GetInterceptDetail(pendingID)
+	if err == nil && saved != nil && saved.Status != "pending" {
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
+	}
+	if restored && (err != nil || saved == nil) {
+		return false
+	}
+	if resume {
+		faultpoint.Hit(faultpoint.PlanApprovalPending, toolName)
+	}
+	if restored {
+		// The request was announced when it was raised. Wait for its decision
+		// without announcing it again.
+		return i.awaitDecision(ctx, pendingID, dec, audit, ch)
 	}
 
 	detail, _ := json.Marshal(map[string]any{
@@ -1227,6 +1281,12 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		taskEmit(activity)
 	}
 
+	return i.awaitDecision(ctx, pendingID, dec, audit, ch)
+}
+
+// awaitDecision blocks until the request is decided, its timeout policy
+// applies, or the work is cancelled.
+func (i *Interceptor) awaitDecision(ctx context.Context, pendingID int64, dec Decision, audit *db.InterceptAudit, ch chan bool) bool {
 	if !dec.TimeoutEnabled {
 		// No timeout: wait indefinitely until user decides or worker stops.
 		select {

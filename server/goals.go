@@ -183,7 +183,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		if checkErr != nil {
 			return false, checkErr
 		}
-		if pending {
+		if s.planOwnedElsewhere(t.ID) {
+			return false, db.ErrChatGPTPlanTaskClaimed
+		}
+		// A guarded task is admitted after a restart only by resumeGuardedPlanTask,
+		// once this process has reconciled every suspended action.
+		if pending && !s.planResumeAdmitted(tid) {
 			return false, db.ErrChatGPTPlanActionReconciliation
 		}
 	}
