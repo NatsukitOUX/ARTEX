@@ -87,6 +87,16 @@ func safeField(v string) string {
 	}
 	return ""
 }
+
+// A parameter path may index an array ("input[0].role", "tools[0].strict").
+var safeParam = regexp.MustCompile(`^[A-Za-z0-9_.\[\]-]{1,100}$`)
+
+func safeParamField(v string) string {
+	if safeParam.MatchString(v) {
+		return v
+	}
+	return ""
+}
 func requestID(v string) string {
 	if len(v) > 128 {
 		return ""
@@ -100,7 +110,7 @@ func requestID(v string) string {
 }
 
 func classify(status int, code, param, shape, requestID string) *APIError {
-	e := &APIError{Status: status, Code: safeField(code), Param: safeField(param), BodyShape: shape, RequestID: requestID}
+	e := &APIError{Status: status, Code: safeField(code), Param: safeParamField(param), BodyShape: shape, RequestID: requestID}
 	switch e.Code {
 	case "subscription_sharing_usage_limit_exceeded", "insufficient_quota":
 		e.Kind = KindQuota

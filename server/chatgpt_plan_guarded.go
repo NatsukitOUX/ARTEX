@@ -64,9 +64,30 @@ func (s *Server) guardedLocalPlanProviderForTaskFixture(r *http.Request, runID u
 }
 
 func (s *Server) guardedLocalPlanBaseProvider(r *http.Request, runID uuid.UUID, taskID int64, mockResponsesURL string, graphFixture bool) (*chatgptplan.CompatibilityProvider, error) {
+	a, actor, resolveToken, err := s.planRunTokenSource(r, runID, taskID, nil)
+	if err != nil {
+		return nil, err
+	}
+	return chatgptplan.NewCompatibilityProvider(chatgptplan.CompatibilityConfig{
+		ResponsesURL:      mockResponsesURL,
+		LocalGraphFixture: graphFixture,
+		AdmitTool:         s.planAdmitTool,
+		Grant:             chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: "resource.invoke " + chatgptplan.PlanScope, Model: a.Model},
+		Token:             resolveToken,
+	})
+}
+
+// planRunTokenSource resolves the run's authorization for the authenticated
+// caller and returns the token source of its account. The source re-checks,
+// for every model request, the login session, the consent record, the task's
+// target scope, the account, profile and model the run was authorized for,
+// and the credential's owner, then refreshes the access token when it is due.
+// credentialCheck, when set, is applied to the credential after every refresh;
+// an error means no token is handed out.
+func (s *Server) planRunTokenSource(r *http.Request, runID uuid.UUID, taskID int64, credentialCheck func(*db.ChatGPTPlanCredential) error) (*db.ChatGPTPlanRunAuthorization, string, chatgptplan.PrototypeTokenSource, error) {
 	actor := s.approver(r)
 	if actor == "" || s.m == nil || s.m.pg == nil {
-		return nil, db.ErrChatGPTPlanRunUnauthorized
+		return nil, "", nil, db.ErrChatGPTPlanRunUnauthorized
 	}
 	pg := s.m.pg
 	version := s.pwdVersion.Load()
@@ -78,7 +99,7 @@ func (s *Server) guardedLocalPlanBaseProvider(r *http.Request, runID uuid.UUID, 
 	}
 	a, err := resolveRun(r.Context())
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	sessionToken := extractToken(r)
 	resolveToken := func(ctx context.Context, accountID int64, force bool) (string, error) {
@@ -108,16 +129,15 @@ func (s *Server) guardedLocalPlanBaseProvider(r *http.Request, runID uuid.UUID, 
 		if err := s.refreshPlanCredential(ctx, pg, credential, force); err != nil {
 			return "", err
 		}
+		if credentialCheck != nil {
+			if err := credentialCheck(credential); err != nil {
+				return "", err
+			}
+		}
 		if _, err := resolveRun(ctx); err != nil {
 			return "", err
 		}
 		return credential.AccessToken, nil
 	}
-	return chatgptplan.NewCompatibilityProvider(chatgptplan.CompatibilityConfig{
-		ResponsesURL:      mockResponsesURL,
-		LocalGraphFixture: graphFixture,
-		AdmitTool:         s.planAdmitTool,
-		Grant:             chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: "resource.invoke " + chatgptplan.PlanScope, Model: a.Model},
-		Token:             resolveToken,
-	})
+	return a, actor, resolveToken, nil
 }

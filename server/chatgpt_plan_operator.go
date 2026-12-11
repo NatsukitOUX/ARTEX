@@ -176,6 +176,9 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 	if own := s.planOwned.get(taskID); s.planValidation == nil && (own == nil || !s.planProviderBound(own)) {
 		view.ResumeBlocked = append(view.ResumeBlocked, "this panel process has no guarded Plan provider for the task")
 	}
+	if s.planPilot != nil {
+		view.ResumeBlocked = append(view.ResumeBlocked, "a live pilot task is not resumed or retried")
+	}
 	view.ResumeBlocked = append(view.ResumeBlocked, taskBlocked...)
 	view.ResumeAvailable = len(view.ResumeBlocked) == 0
 
@@ -486,6 +489,12 @@ func (s *Server) beginPlanOperatorDecision(w http.ResponseWriter, r *http.Reques
 		}
 		return nil, false
 	}
+	if s.planPilot != nil {
+		// Continuing a live task means further live model requests; the pilot
+		// is one confirmed start and nothing after it.
+		writeErr(w, 409, "a live pilot task is not resumed or retried; restart the panel to prepare a new pilot")
+		return nil, false
+	}
 	why := strings.TrimSpace(justification)
 	if decision != want || why == "" || len(why) > 4096 {
 		writeErr(w, 400, fmt.Sprintf("an explicit %q decision with a justification is required", want))
@@ -637,6 +646,10 @@ func (s *Server) chatgptPlanExtendBudget(w http.ResponseWriter, r *http.Request)
 		} else {
 			writeErr(w, 503, errDataSourceUnavailable)
 		}
+		return
+	}
+	if s.planPilot != nil {
+		writeErr(w, 409, "the model request budget of a live pilot task cannot be extended")
 		return
 	}
 	why := strings.TrimSpace(body.Justification)

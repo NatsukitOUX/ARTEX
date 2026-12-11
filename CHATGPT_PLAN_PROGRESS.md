@@ -12,10 +12,13 @@ harmless prompt. Separately, the shipped ARTEX binary can run a complete
 guarded task (planner, worker, human approval, sandbox, scoped capture,
 finding, proof, restart recovery, operator retry, consent renewal, model
 request budget) with ARTEX's own core planner and worker tools **against a
-mock model**. The two halves are not connected: there is no provider that
-sends ARTEX's agent requests to the real ChatGPT Plan endpoint, and guarded
-tasks can be created only in validation mode, for synthetic targets. The
-provider is hidden from the task selector and should stay hidden.
+mock model**. Since Phase 19 a production provider for the real endpoint exists, behind
+a start-time switch that allows one supervised task with three model requests
+against a synthetic target. **It has not been run against OpenAI**: it is
+validated against a local mock only, and the first live request waits for the
+owner's go-ahead (`PHASE19_VALIDATION.md`, sections 4 and 5). Guarded tasks
+can still be created only for synthetic targets. The provider is hidden from
+the task selector and should stay hidden.
 
 ## What exists, by phase
 
@@ -45,6 +48,7 @@ provider is hidden from the task selector and should stay hidden.
 | 18D | `aa5537d5` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
 | 18E | `9533099b` | Per-task model request budget with a hard stop; owner extension | Shipped binary, Podman, browser, mock model |
 | 18F | `e6b243f9` | `WebFetch` withheld from every guarded task; approved out-of-scope `Bash` shown to reach nothing | Shipped binary, Podman, mock model |
+| 19 | this commit | `chatgptplan.ProductionProvider` (fixed official endpoint, OAuth token only, reasoning round trip); plan live pilot mode (one task, three requests, synthetic target, confirmed start); hold on model error | Mock only: provider unit tests, real engine with Podman, shipped binary for the switch. No live request |
 
 ## Fully implemented and validated (within the stated boundary)
 
@@ -110,7 +114,10 @@ live inference in the whole project is Phase 2's single fixed prompt.
 
 In order of how hard a blocker each is:
 
-1. **There is no production provider.** `CompatibilityProvider` accepts only
+1. **The production provider has never met the real endpoint.** (Phase 19
+   wrote it; the text below describes the state before that.) Until the
+   supervised pilot passes, the request shape is from documentation only.
+   Original entry: **There is no production provider.** `CompatibilityProvider` accepts only
    `http://127.0.0.1:<port>/v1/responses`. A provider for the real endpoint
    must be written and validated against it, including the documented preview
    limits (input array, `store:false`, `stream:true`, namespaced function
@@ -140,8 +147,9 @@ In order of how hard a blocker each is:
 A pilot here means: the owner's own account, a live model, a synthetic target
 on the owner's machine, fixture-level tools, every action approved by hand.
 
-1. Production-endpoint provider behind an explicit start-time switch, with a
-   recorded-response conformance suite and a single supervised live smoke run.
+1. ~~Production-endpoint provider behind an explicit start-time switch~~
+   (done, Phase 19, mock-validated). Still open: the single supervised live
+   run, and a recorded-response conformance suite built from it.
 2. A non-validation way to create one guarded task with real consent, still
    limited to non-public target addresses.
 3. ~~Usage metering and a hard per-task stop~~ (done, 18E: request count).

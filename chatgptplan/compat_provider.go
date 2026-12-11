@@ -118,6 +118,33 @@ type compatItem struct {
 	Namespace string `json:"namespace,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Output    string `json:"output,omitempty"`
+	// A reasoning item handed back: its summary as received and its
+	// encrypted content. Production provider only.
+	Summary          json.RawMessage `json:"summary,omitempty"`
+	EncryptedContent string          `json:"encrypted_content,omitempty"`
+}
+
+// reasoningEnvelope marks a Norma redacted-thinking block that carries one
+// Responses reasoning item. The item is opaque to ARTEX: it is stored with
+// the assistant message it belongs to and handed back unchanged, in place.
+const reasoningEnvelope = "artex-plan-reasoning:"
+
+const maxReasoningItemBytes = 512 << 10
+
+type reasoningItem struct {
+	Summary          json.RawMessage `json:"summary"`
+	EncryptedContent string          `json:"encrypted_content"`
+}
+
+func decodeReasoningBlock(data string) (reasoningItem, bool) {
+	var item reasoningItem
+	if !strings.HasPrefix(data, reasoningEnvelope) || json.Unmarshal([]byte(strings.TrimPrefix(data, reasoningEnvelope)), &item) != nil || item.EncryptedContent == "" {
+		return item, false
+	}
+	if len(item.Summary) == 0 || !json.Valid(item.Summary) {
+		item.Summary = json.RawMessage(`[]`)
+	}
+	return item, true
 }
 
 type compatFunction struct {
@@ -125,7 +152,37 @@ type compatFunction struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Parameters  map[string]any `json:"parameters"`
+	// Strict is sent only by the production provider, and only as false:
+	// ARTEX's tool schemas are not written for strict mode.
+	Strict *bool `json:"strict,omitempty"`
 }
+
+// wireOptions are the differences between the loopback prototype and the
+// production provider in what is put on the wire. Everything else, request
+// building and stream parsing alike, is one code path.
+type wireOptions struct {
+	namespace   string
+	description string
+	// fixture admits the fixture_* names and, with localGraphFixture, the small
+	// graph set. The production provider admits by its table only.
+	fixture           bool
+	localGraphFixture bool
+	admit             func(string) bool
+	explicitNonStrict bool
+	// reasoning asks for encrypted reasoning items and hands them back with
+	// the conversation. With store false this is the only way a reasoning
+	// model keeps its working across a tool call.
+	reasoning bool
+}
+
+func (o wireOptions) admits(name string) bool {
+	if o.fixture && compatibleToolName(name, o.localGraphFixture) {
+		return true
+	}
+	return o.admit != nil && functionToolName.MatchString(name) && o.admit(name)
+}
+
+const compatNamespaceName = "artex_fixture"
 
 type compatNamespace struct {
 	Type        string           `json:"type"`
@@ -139,6 +196,7 @@ type compatRequest struct {
 	Instructions string            `json:"instructions,omitempty"`
 	Input        []compatItem      `json:"input"`
 	Tools        []compatNamespace `json:"tools,omitempty"`
+	Include      []string          `json:"include,omitempty"`
 	Store        bool              `json:"store"`
 	Stream       bool              `json:"stream"`
 }
@@ -148,9 +206,16 @@ func buildCompatibilityRequest(model string, req llm.CompletionRequest, localGra
 }
 
 func buildCompatibilityRequestAdmit(model string, req llm.CompletionRequest, localGraphFixture bool, admit func(string) bool) ([]byte, map[string]bool, error) {
-	compatibleToolName := func(name string, fixture bool) bool {
-		return compatibleToolName(name, fixture) || (admit != nil && functionToolName.MatchString(name) && admit(name))
-	}
+	return buildResponsesRequest(model, req, wireOptions{namespace: compatNamespaceName, description: "Local synthetic fixture functions", fixture: true, localGraphFixture: localGraphFixture, admit: admit})
+}
+
+// buildResponsesRequest turns one Norma request into a plan-route Responses
+// request: the whole conversation as the input array, store false, stream
+// true, function tools in one namespace, and nothing the preview does not
+// accept. A request that cannot be expressed that way is refused, not trimmed.
+func buildResponsesRequest(model string, req llm.CompletionRequest, o wireOptions) ([]byte, map[string]bool, error) {
+	compatibleToolName := func(name string, _ bool) bool { return o.admits(name) }
+	localGraphFixture := o.localGraphFixture
 	// DynamicBoundary is Norma's local prompt-cache hint, not a Responses
 	// request field. Preserve every system segment in instructions; the plan
 	// route does not promise the same cache segmentation.
@@ -158,6 +223,9 @@ func buildCompatibilityRequestAdmit(model string, req llm.CompletionRequest, loc
 		return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_request_option"}
 	}
 	body := compatRequest{Model: model, Instructions: strings.Join(req.System, "\n\n"), Input: []compatItem{}, Store: false, Stream: true}
+	if o.reasoning {
+		body.Include = []string{"reasoning.encrypted_content"}
+	}
 	pendingResults := map[string]bool{}
 	seenCallIDs := map[string]bool{}
 	for _, m := range req.Messages {
@@ -175,6 +243,13 @@ func buildCompatibilityRequestAdmit(model string, req llm.CompletionRequest, loc
 			switch block.Type {
 			case llm.BlockText:
 				text.WriteString(block.Text)
+			case llm.BlockRedactedThinking:
+				item, ok := decodeReasoningBlock(block.Data)
+				if !o.reasoning || m.Role != llm.RoleAssistant || !ok {
+					return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_history_item"}
+				}
+				flush()
+				body.Input = append(body.Input, compatItem{Type: "reasoning", Summary: item.Summary, EncryptedContent: item.EncryptedContent})
 			case llm.BlockToolUse:
 				flush()
 				if m.Role != llm.RoleAssistant || block.ID == "" || seenCallIDs[block.ID] || !compatibleToolName(block.Name, localGraphFixture) || !json.Valid(block.Input) {
@@ -182,7 +257,7 @@ func buildCompatibilityRequestAdmit(model string, req llm.CompletionRequest, loc
 				}
 				pendingResults[block.ID] = true
 				seenCallIDs[block.ID] = true
-				body.Input = append(body.Input, compatItem{Type: "function_call", CallID: block.ID, Name: block.Name, Namespace: "artex_fixture", Arguments: string(block.Input)})
+				body.Input = append(body.Input, compatItem{Type: "function_call", CallID: block.ID, Name: block.Name, Namespace: o.namespace, Arguments: string(block.Input)})
 			case llm.BlockToolResult:
 				flush()
 				if m.Role != llm.RoleUser || !pendingResults[block.ToolUseID] {
@@ -208,7 +283,11 @@ func buildCompatibilityRequestAdmit(model string, req llm.CompletionRequest, loc
 	}
 	allowed := make(map[string]bool, len(req.Tools))
 	if len(req.Tools) > 0 {
-		ns := compatNamespace{Type: "namespace", Name: "artex_fixture", Description: "Local synthetic fixture functions"}
+		ns := compatNamespace{Type: "namespace", Name: o.namespace, Description: o.description}
+		var strict *bool
+		if o.explicitNonStrict {
+			strict = new(bool)
+		}
 		for _, tool := range req.Tools {
 			if !compatibleToolName(tool.Name, localGraphFixture) || allowed[tool.Name] || tool.InputSchema == nil {
 				// Param names the refused declaration for the operator's log;
@@ -216,7 +295,7 @@ func buildCompatibilityRequestAdmit(model string, req llm.CompletionRequest, loc
 				return nil, nil, &APIError{Kind: KindUnsupported, BodyShape: "unsupported_tool", Param: tool.Name}
 			}
 			allowed[tool.Name] = true
-			ns.Tools = append(ns.Tools, compatFunction{Type: "function", Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema})
+			ns.Tools = append(ns.Tools, compatFunction{Type: "function", Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema, Strict: strict})
 		}
 		body.Tools = []compatNamespace{ns}
 	}
@@ -239,8 +318,36 @@ func (p *CompatibilityProvider) Complete(ctx context.Context, req llm.Completion
 }
 
 func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return streamResponses(ctx, req, &responsesWire{endpoint: p.endpoint, http: &p.http, grant: p.grant, token: p.token,
+		opts: wireOptions{namespace: compatNamespaceName, description: "Local synthetic fixture functions", fixture: true, localGraphFixture: p.localGraphFixture, admit: p.admit}})
+}
+
+// responsesWire is one provider's fixed transport: where it sends, as whom,
+// and with which admission. Both providers stream through it.
+type responsesWire struct {
+	endpoint string
+	http     *http.Client
+	grant    PrototypeGrant
+	token    PrototypeTokenSource
+	opts     wireOptions
+	// checkToken, when set, is applied to every access token before it is put
+	// in a request. An error means the request is not sent.
+	checkToken func(token string) error
+	// observe, when set, is told about each HTTP exchange: "sent" before the
+	// request leaves, then "response" with the status and request id, or
+	// "no_response". It receives nothing of the request or response bodies.
+	observe func(event string, status int, requestID string)
+}
+
+func (p *responsesWire) note(event string, status int, requestID string) {
+	if p.observe != nil {
+		p.observe(event, status, requestID)
+	}
+}
+
+func streamResponses(ctx context.Context, req llm.CompletionRequest, p *responsesWire) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		body, allowed, err := buildCompatibilityRequestAdmit(p.grant.Model, req, p.localGraphFixture, p.admit)
+		body, allowed, err := buildResponsesRequest(p.grant.Model, req, p.opts)
 		if err != nil {
 			var refused *APIError
 			if errors.As(err, &refused) && refused.BodyShape != "" {
@@ -258,6 +365,12 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 				yield(llm.StreamEvent{}, err)
 				return
 			}
+			if p.checkToken != nil {
+				if err := p.checkToken(token); err != nil {
+					yield(llm.StreamEvent{}, err)
+					return
+				}
+			}
 			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 			if err != nil {
 				yield(llm.StreamEvent{}, err)
@@ -266,11 +379,15 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 			httpReq.Header.Set("Authorization", "Bearer "+token)
 			httpReq.Header.Set("Content-Type", "application/json")
 			httpReq.Header.Set("Accept", "text/event-stream")
+			p.note("sent", 0, "")
 			resp, err := p.http.Do(httpReq)
 			if err != nil {
-				yield(llm.StreamEvent{}, err)
+				p.note("no_response", 0, "")
+				yield(llm.StreamEvent{}, transportError(ctx, err))
 				return
 			}
+			id := requestID(resp.Header.Get("X-Request-Id"))
+			p.note("response", resp.StatusCode, id)
 			if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 				resp.Body.Close()
 				continue
@@ -278,7 +395,7 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 			if resp.StatusCode != http.StatusOK {
 				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 				resp.Body.Close()
-				yield(llm.StreamEvent{}, problemFromBody(resp.StatusCode, raw, requestID(resp.Header.Get("X-Request-Id"))))
+				yield(llm.StreamEvent{}, problemFromBody(resp.StatusCode, raw, id))
 				return
 			}
 			reader := io.Reader(resp.Body)
@@ -287,22 +404,28 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 				prefix, remainder, ok := readFirstSSEEvent(resp.Body)
 				if !ok {
 					resp.Body.Close()
-					yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, BodyShape: "unexpected_content_type", MediaType: media, BodyFormat: bodyFormat(prefix)})
+					yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: media, BodyFormat: bodyFormat(prefix)})
 					return
 				}
 				reader = io.MultiReader(bytes.NewReader(prefix), remainder)
 			} else if media != "text/event-stream" {
 				resp.Body.Close()
-				yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, BodyShape: "unexpected_content_type", MediaType: media})
+				yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: media})
 				return
 			}
 			localBudget := req.MaxTokens
 			if localBudget == 0 {
 				localBudget = defaultCompatibilityOutputBudget
 			}
-			err = consumeCompatibilityStream(ctx, io.LimitReader(reader, 4<<20), allowed, localBudget, yield)
+			err = consumeResponsesStream(ctx, io.LimitReader(reader, 8<<20), allowed, localBudget, p.opts.namespace, p.opts.reasoning, yield)
 			resp.Body.Close()
 			if err != nil {
+				var apiErr *APIError
+				if errors.As(err, &apiErr) && apiErr.RequestID == "" {
+					apiErr.RequestID = id
+				} else if !errors.As(err, &apiErr) {
+					err = transportError(ctx, err)
+				}
 				yield(llm.StreamEvent{}, err)
 			}
 			return
@@ -310,9 +433,23 @@ func (p *CompatibilityProvider) Stream(ctx context.Context, req llm.CompletionRe
 	}
 }
 
+// transportError keeps cancellation as it is and reports any other transport
+// failure as an interrupted exchange, without the error text of the network
+// stack (which can name a proxy or an address).
+func transportError(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return &APIError{Kind: KindIncomplete, BodyShape: "transport_failure"}
+}
+
 func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map[string]bool, maxOutputTokens int, yield func(llm.StreamEvent, error) bool) error {
+	return consumeResponsesStream(ctx, body, allowed, maxOutputTokens, compatNamespaceName, false, yield)
+}
+
+func consumeResponsesStream(ctx context.Context, body io.Reader, allowed map[string]bool, maxOutputTokens int, namespace string, keepReasoning bool, yield func(llm.StreamEvent, error) bool) error {
 	scan := bufio.NewScanner(body)
-	scan.Buffer(make([]byte, 4096), 1<<20)
+	scan.Buffer(make([]byte, 4096), 2<<20)
 	var data strings.Builder
 	completed, refused, outputSeen := false, false, false
 	// Observed UTF-8 bytes are a deliberately conservative local ceiling for
@@ -332,8 +469,12 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 		args     strings.Builder
 		parts    []string
 		done     bool
+		// reasoning holds the reasoning items that came before this call in
+		// the response, in order. They are released with it and only with it.
+		reasoning []string
 	}
 	var calls []*streamedCall
+	var reasoningBefore []string
 	active := -1
 	process := func() error {
 		if data.Len() == 0 {
@@ -351,6 +492,9 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 				Name      string `json:"name"`
 				Namespace string `json:"namespace"`
 				Arguments string `json:"arguments"`
+				// reasoning items only
+				Summary          json.RawMessage `json:"summary"`
+				EncryptedContent string          `json:"encrypted_content"`
 			} `json:"item"`
 			Response struct {
 				Status string `json:"status"`
@@ -395,16 +539,19 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 				if active >= 0 && !calls[active].done {
 					return &APIError{Kind: KindUnsupported, BodyShape: "interleaved_tool_calls"}
 				}
-				name := strings.TrimPrefix(e.Item.Name, "artex_fixture.")
-				if !allowed[name] || e.Item.CallID == "" || (e.Item.Namespace != "" && e.Item.Namespace != "artex_fixture") || e.OutputIndex < 0 {
-					return &APIError{Kind: KindUnsupported, BodyShape: "unlisted_function_call"}
+				name := strings.TrimPrefix(e.Item.Name, namespace+".")
+				if !allowed[name] || e.Item.CallID == "" || (e.Item.Namespace != "" && e.Item.Namespace != namespace) || e.OutputIndex < 0 {
+					// Code and Param carry the refused namespace and name when
+					// they are plain identifiers, for the operator's diagnosis.
+					return &APIError{Kind: KindUnsupported, BodyShape: "unlisted_function_call", Code: safeField(e.Item.Namespace), Param: safeField(e.Item.Name)}
 				}
 				for _, call := range calls {
 					if call.id == e.Item.CallID || call.index == e.OutputIndex {
 						return &APIError{Kind: KindUpstream, BodyShape: "duplicate_call_id"}
 					}
 				}
-				calls = append(calls, &streamedCall{id: e.Item.CallID, name: name, index: e.OutputIndex})
+				calls = append(calls, &streamedCall{id: e.Item.CallID, name: name, index: e.OutputIndex, reasoning: reasoningBefore})
+				reasoningBefore = nil
 				active = len(calls) - 1
 				outputSeen = true
 				if e.Item.Arguments != "" {
@@ -414,7 +561,11 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 					calls[active].args.WriteString(e.Item.Arguments)
 					calls[active].parts = append(calls[active].parts, e.Item.Arguments)
 				}
-			} else if e.Item.Type != "message" {
+			} else if e.Item.Type != "message" && e.Item.Type != "reasoning" {
+				// A reasoning item is the model's own working and asks for
+				// nothing; it is not kept and not sent back (store is false, so
+				// the next request could not refer to it). Any other item type
+				// is a hosted tool or a capability this route was not offered.
 				return &APIError{Kind: KindUnsupported, BodyShape: "unsupported_output_item"}
 			}
 		case "response.function_call_arguments.delta":
@@ -427,6 +578,13 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 			calls[active].args.WriteString(e.Delta)
 			calls[active].parts = append(calls[active].parts, e.Delta)
 		case "response.function_call_arguments.done", "response.output_item.done":
+			if keepReasoning && e.Type == "response.output_item.done" && e.Item.Type == "reasoning" && e.Item.EncryptedContent != "" {
+				raw, err := json.Marshal(reasoningItem{Summary: e.Item.Summary, EncryptedContent: e.Item.EncryptedContent})
+				if err == nil && len(raw) <= maxReasoningItemBytes {
+					reasoningBefore = append(reasoningBefore, reasoningEnvelope+string(raw))
+				}
+				return nil
+			}
 			if active >= 0 && e.OutputIndex == calls[active].index && (e.Type == "response.function_call_arguments.done" || e.Item.Type == "function_call") {
 				call := calls[active]
 				final := e.Arguments
@@ -491,6 +649,11 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				for _, r := range call.reasoning {
+					if !yield(llm.StreamEvent{Type: llm.SERedactedThinking, Text: r}, nil) {
+						return io.EOF
+					}
+				}
 				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: call.id, ToolName: call.name}, nil) {
 					return io.EOF
 				}
@@ -542,7 +705,11 @@ func consumeCompatibilityStream(ctx context.Context, body io.Reader, allowed map
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		// The connection ended inside the stream. Nothing was released.
+		return &APIError{Kind: KindIncomplete, Status: 200, BodyShape: "interrupted_stream"}
 	}
 	if completed {
 		return nil

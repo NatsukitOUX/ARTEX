@@ -397,14 +397,6 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[plan-validation] create failed at %s: %v", step, err)
 		writeErr(w, 500, "validation task not created: "+step)
 	}
-	if err := s.m.SetTrafficEnabled(true); err != nil {
-		fail("traffic", err)
-		return
-	}
-	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
-		fail("traffic binding", err)
-		return
-	}
 	cred := &db.ChatGPTPlanCredential{OwnerSubject: actor, ClientID: "oaiapp_validation_" + uuid.NewString(), Issuer: planValidationIssuer, Subject: "validation-fixture",
 		Scopes: "openid resource.invoke " + chatgptplan.PlanScope, AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh", IDToken: "synthetic-id", TokenType: "Bearer", ExpiresAt: time.Now().Add(12 * time.Hour)}
 	if err := pg.SaveChatGPTPlanCredential(ctx, cred); err != nil {
@@ -416,50 +408,84 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 		fail("profile", err)
 		return
 	}
-	on := true
-	task, err := s.m.CreateTaskWithOptions("Plan validation task", "Prove the synthetic HTTP response", db.TaskCreateOptions{TargetGate: &on})
-	if err != nil {
-		fail("task", err)
-		return
-	}
-	// Nothing runs the task until the start route does: it has no agents.
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-	out := map[string]any{"task_id": taskID}
-	if _, err := s.m.Assets().AddOperatorScope(taskID, "ip", ip.String(), "plan validation synthetic target"); err != nil {
-		fail("scope", err)
-		return
-	}
-	assetID, err := s.m.Assets().UpsertIP(db.UpsertIPReq{IP: ip.String(), TaskID: taskID})
-	if err != nil {
-		fail("asset", err)
-		return
-	}
-	goalID, err := task.Store.AddGoal(map[string]any{"text": "The isolated HTTP endpoint returns PHASE16_SYNTHETIC_PROOF"}, "fixture")
-	if err != nil {
-		fail("goal", err)
-		return
-	}
 	// The tool that reaches the target always asks a human first.
 	httpTool := "fixture_http_get"
 	if s.planValidation.ArtexTools {
 		httpTool = "Bash"
 	}
+	out, step, err := s.createGuardedSyntheticTask(r, actor, planSyntheticTask{
+		Title: "Plan validation task", Description: "Prove the synthetic HTTP response",
+		Goal: "The isolated HTTP endpoint returns PHASE16_SYNTHETIC_PROOF",
+		IP:   ip, ProfileID: profile.ID, HTTPTool: httpTool, MaxModelRequests: body.MaxModelRequests,
+	})
+	if err != nil {
+		fail(step, err)
+		return
+	}
+	log.Printf("[plan-validation] task %v created for %s (run %v, target %s)", out["task_id"], actor, out["run_id"], ip)
+	writeJSON(w, 201, out)
+}
+
+// planSyntheticTask describes one guarded task against a synthetic target.
+type planSyntheticTask struct {
+	Title, Description, Goal string
+	IP                       netip.Addr
+	ProfileID                int64
+	// HTTPTool is the tool that reaches the target; it gets an approval rule.
+	HTTPTool         string
+	MaxModelRequests int
+}
+
+// createGuardedSyntheticTask creates a guarded task and leaves it unstarted:
+// the task, a scope of exactly one synthetic address, the goal, an approval
+// rule for the tool that reaches the target, the consent record bound to the
+// task, and its model request budget. The caller has authenticated actor,
+// obtained explicit consent and checked that IP is a synthetic address. On
+// failure it returns the step that failed.
+func (s *Server) createGuardedSyntheticTask(r *http.Request, actor string, spec planSyntheticTask) (map[string]any, string, error) {
+	pg, ctx, ip := s.m.pg, r.Context(), spec.IP
+	if !planValidationAddress(ip) {
+		return nil, "target", errors.New("not a synthetic address")
+	}
+	if err := s.m.SetTrafficEnabled(true); err != nil {
+		return nil, "traffic", err
+	}
+	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
+		return nil, "traffic binding", err
+	}
+	on := true
+	task, err := s.m.CreateTaskWithOptions(spec.Title, spec.Description, db.TaskCreateOptions{TargetGate: &on})
+	if err != nil {
+		return nil, "task", err
+	}
+	// Nothing runs the task until a start route does: it has no agents.
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	out := map[string]any{"task_id": taskID}
+	if _, err := s.m.Assets().AddOperatorScope(taskID, "ip", ip.String(), "guarded Plan synthetic target"); err != nil {
+		return nil, "scope", err
+	}
+	assetID, err := s.m.Assets().UpsertIP(db.UpsertIPReq{IP: ip.String(), TaskID: taskID})
+	if err != nil {
+		return nil, "asset", err
+	}
+	goalID, err := task.Store.AddGoal(map[string]any{"text": spec.Goal}, "fixture")
+	if err != nil {
+		return nil, "goal", err
+	}
+	httpTool := spec.HTTPTool
 	rule := "plan validation HTTP approval (" + httpTool + ")"
 	var rules int
 	if err := pg.QueryRowContext(ctx, `SELECT count(*) FROM intercept_rules WHERE name=$1`, rule).Scan(&rules); err != nil {
-		fail("rule", err)
-		return
+		return nil, "rule", err
 	}
 	if rules == 0 {
 		if _, err := pg.CreateInterceptRule(rule, "tool_name", "string", httpTool, "ask", "approve one isolated GET", 1000, true, false, 0, "deny"); err != nil {
-			fail("rule", err)
-			return
+			return nil, "rule", err
 		}
 	}
 	enabled, err := task.interceptor.GetEnabledTools()
 	if err != nil {
-		fail("approval tools", err)
-		return
+		return nil, "approval tools", err
 	}
 	has := false
 	for _, name := range enabled {
@@ -467,26 +493,21 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if !has {
 		if err := task.interceptor.SetEnabledTools(append(enabled, httpTool)); err != nil {
-			fail("approval tools", err)
-			return
+			return nil, "approval tools", err
 		}
 	}
 	runID := uuid.New()
-	if err := s.authorizeGuardedLocalRun(r, runID, profile.ID, true); err != nil {
-		fail("consent", err)
-		return
+	if err := s.authorizeGuardedLocalRun(r, runID, spec.ProfileID, true); err != nil {
+		return nil, "consent", err
 	}
 	if err := pg.BindChatGPTPlanRunToTask(ctx, runID, taskID, actor, s.pwdVersion.Load()); err != nil {
-		fail("binding", err)
-		return
+		return nil, "binding", err
 	}
-	if err := pg.SetChatGPTPlanModelBudget(ctx, taskID, body.MaxModelRequests, actor); err != nil {
-		fail("model budget", err)
-		return
+	if err := pg.SetChatGPTPlanModelBudget(ctx, taskID, spec.MaxModelRequests, actor); err != nil {
+		return nil, "model budget", err
 	}
 	out["run_id"], out["asset_id"], out["goal_id"] = runID.String(), assetID, goalID
-	log.Printf("[plan-validation] task %d created for %s (run %s, target %s)", taskID, actor, runID, ip)
-	writeJSON(w, 201, out)
+	return out, "", nil
 }
 
 // planValidationStart starts a validation task that has never run. A task that

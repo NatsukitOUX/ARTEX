@@ -45,6 +45,16 @@ type Continuation struct {
 	// Block is called when a call's outcome cannot be established. It must
 	// hold and pause the task.
 	Block func(intentID int64, toolUseID, executionID, classification, reason string)
+	// HoldOnModelError holds the task when a model request that was sent ends
+	// in an error (a usage limit, a refused credential, an interrupted or
+	// incomplete stream). The agent loop would otherwise go on and ask the
+	// model again for the next turn or the next intent. It is set for a task
+	// whose provider is the live plan route, where every further request is a
+	// charge against the owner's plan and a decision for the owner.
+	// ModelErrorReason turns the error into the text of the hold; it must not
+	// return model output, target content or a credential.
+	HoldOnModelError bool
+	ModelErrorReason func(error) string
 }
 
 // ErrContinuationBlocked is returned to the agent loop for a call that cannot
@@ -401,6 +411,13 @@ func (p *continuationProvider) metered(ctx context.Context, session string, ask 
 	if err := c.DB.FinishChatGPTPlanModelRequest(saveCtx, id, askErr != nil, int64(usage.InputTokens), int64(usage.OutputTokens)); err != nil {
 		// The request stays counted as sent, which is the safe reading.
 		slog.Warn("[plan] model request outcome not recorded", "task", c.TaskID, "request", id, "err", err)
+	}
+	if askErr != nil && c.HoldOnModelError && ctx.Err() == nil {
+		why := "the model request failed"
+		if c.ModelErrorReason != nil {
+			why = c.ModelErrorReason(askErr)
+		}
+		c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", why+"; the model was not asked again")
 	}
 	return msg, stop, usage, askErr
 }

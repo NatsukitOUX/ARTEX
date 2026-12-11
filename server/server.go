@@ -71,6 +71,12 @@ type Server struct {
 	// environment); planValidationRT is its runtime state.
 	planValidation   *PlanValidationConfig
 	planValidationRT planValidationState
+	// planPilot is non-nil only in plan live pilot mode (start-up environment);
+	// planPilotRT is its runtime state. planPilotHTTP is set by tests only: it
+	// lets the production provider reach a mock through a transport.
+	planPilot     *PlanLivePilotConfig
+	planPilotRT   planPilotState
+	planPilotHTTP *http.Client
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -387,6 +393,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireTools(m.pg, domainReg) // built-in tools table: filter per agent + override description/schema + inject defaults
 		// After the ordinary tool resolver is installed: validation wraps it.
 		s.initPlanValidation()
+		s.initPlanLivePilot()
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
 		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
 		s.seedOrchestrationTools()   // seed P2 cross-task orchestration tools into the tools table (bindable per agent)

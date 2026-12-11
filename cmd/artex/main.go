@@ -292,8 +292,16 @@ func run() int {
 		slog.Error("[plan-validation] invalid configuration", "err", err)
 		return 1
 	}
+	// Plan live pilot mode: the one switch that lets a guarded task reach the
+	// real ChatGPT plan endpoint. Off unless explicitly acknowledged at start
+	// (server/chatgpt_plan_pilot.go).
+	planPilot, err := server.PlanLivePilotFromEnv(os.Getenv, sandboxCfg.Mode)
+	if err != nil {
+		slog.Error("[plan-pilot] invalid configuration", "err", err)
+		return 1
+	}
 
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithPlanValidation(planValidation), server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout), server.WithSandbox(sandboxClient, sandboxCfg.Mode))
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithPlanValidation(planValidation), server.WithPlanLivePilot(planPilot), server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout), server.WithSandbox(sandboxClient, sandboxCfg.Mode))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.
