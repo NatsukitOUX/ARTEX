@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/faultpoint"
 	actool "github.com/Autumn-27/norma/tool"
@@ -170,5 +171,26 @@ func TestPhase18CArtexToolsShipped(t *testing.T) {
 			t.Fatalf("Bash after restart: %s", after)
 		}
 		sc.stop(p2)
+	})
+	// An approved Bash request to an address outside the task's scope is
+	// still refused by the sandbox: approval is not scope.
+	t.Run("approved Bash out of scope reaches nothing", func(t *testing.T) {
+		sc := h.scenario(t, "artex-tools-scope")
+		sc.artex = true
+		sc.bashURL = "http://192.0.2.77/outside"
+		p := sc.start("", "")
+		sc.decide(p, sc.waitApproval("pending"), true)
+		sc.waitFor("the Bash call to finish", 120e9, func() bool { return sc.snap().callState("Bash") == "completed" })
+		time.Sleep(3 * time.Second)
+		after := sc.snap()
+		sc.log("out of scope", after)
+		var complete int
+		if err := h.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM chatgpt_plan_execution_captures WHERE task_id=$1 AND complete`, sc.taskID()).Scan(&complete); err != nil {
+			t.Fatal(err)
+		}
+		if after.Hits != 0 || after.Dispatches != 1 || len(after.Approvals) != 1 || after.Findings != 0 || after.Goal == "met" || complete != 0 {
+			t.Fatalf("out-of-scope Bash: complete captures=%d %s", complete, after)
+		}
+		sc.stop(p)
 	})
 }

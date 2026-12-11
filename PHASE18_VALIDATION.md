@@ -633,8 +633,8 @@ page change in this phase).
 - Capture and finding evidence were exercised for one plain HTTP GET.
 - The admission table is fixed in source; there is no operator setting to
   widen it, by design.
-- Fixture-tool validation mode is unchanged and still offers `WebFetch` to
-  its agents as before; only the ARTEX-tools mode withholds it.
+- (Closed in 18F: fixture-tool mode no longer offers `WebFetch` either, and
+  an out-of-scope `Bash` request is in the harness.)
 
 ---
 
@@ -878,3 +878,33 @@ Not run: Kubernetes sandbox tests, any live-model test.
 - Requests replayed from the continuation journal after a restart are not
   counted again (no model is contacted); requests of the mock provider that
   the harness cut are counted as failed.
+
+---
+
+# Phase 18F: two limits of 18C closed
+
+Continuation from `9533099b`. The selector decision is unchanged: **NO-GO**.
+
+- **`WebFetch` is withheld from every guarded task**, not only in the
+  ARTEX-tools mode (`server/chatgpt_plan_validation.go`). The fixture-tool
+  mode used to leave it offered. The harness mock now fails any shipped-binary
+  scenario in which a guarded task is offered `WebFetch`, `Write` or
+  `add_task_scope`; none was.
+- **An approved `Bash` request outside the task's scope reaches nothing**
+  (`TestPhase18CArtexToolsShipped/approved_Bash_out_of_scope_reaches_nothing`):
+  the mock model asks for `curl http://192.0.2.77/outside`, a human approves
+  it, the runner executes it (one journal row, one admission, receipt
+  `completed`), the sandbox egress policy refuses the connection, and the
+  task ends with no target request, no complete capture, no finding and the
+  goal open. Approval is not scope.
+
+## Results
+
+| Suite | Result |
+| --- | --- |
+| Shipped-binary harness: 13 restart, 6 retry, consent, provider, 4 ARTEX-tool, budget scenarios, plus the validation-mode and admission unit tests | 35 pass, 0 fail, 326 s |
+| `go test ./server` (fresh database) | pass, 261 s |
+| `go vet`, gofmt of the changed packages | clean |
+
+The other suites of the 18E table were not repeated: the change is one hook
+registration in validation mode and test code.

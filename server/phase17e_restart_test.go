@@ -476,6 +476,8 @@ type p17eScenario struct {
 	name string
 	root string
 	path string
+	// bashURL, when set, replaces the target of the ARTEX-tools Bash request.
+	bashURL string
 	// budget, when positive, is the model request budget the task is created
 	// with (shipped binary only).
 	budget int
@@ -663,6 +665,12 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 		for _, ns := range payload.Tools {
 			for _, tool := range ns.Tools {
 				worker = worker && tool.Name != "add_intent"
+			}
+		}
+	}
+	if sc.artex || sc.shipped() {
+		for _, ns := range payload.Tools {
+			for _, tool := range ns.Tools {
 				if tool.Name == "WebFetch" || tool.Name == "Write" || tool.Name == "add_task_scope" {
 					sc.t.Errorf("[%s] a guarded task was offered %s", sc.name, tool.Name)
 				}
@@ -708,7 +716,11 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 			// re-executed test panel ignores them.
 			name, args = "fixture_http_get", fmt.Sprintf(`{"url":%q}`, sc.h.targetURL+sc.path)
 			if sc.artex {
-				name, args = "Bash", fmt.Sprintf(`{"command":%q,"description":"Request the isolated endpoint"}`, "curl -fsS --max-time 60 '"+sc.h.targetURL+sc.path+"?id=7&view=full'")
+				target := sc.h.targetURL + sc.path + "?id=7&view=full"
+				if sc.bashURL != "" {
+					target = sc.bashURL
+				}
+				name, args = "Bash", fmt.Sprintf(`{"command":%q,"description":"Request the isolated endpoint"}`, "curl -fsS --max-time 20 '"+target+"'")
 			}
 			sc.mockMu.Lock()
 			sc.httpGet++

@@ -42,7 +42,8 @@ selector and should stay hidden.
 | 18B | `46007358` | Owner's list of guarded tasks on the recovery page | Shipped binary, browser |
 | 18C | `86febc38` | Tool admission table; ARTEX's own planner and worker tools on the guarded path; `WebFetch` withheld | Shipped binary, Podman, mock model |
 | 18D | `aa5537d5` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
-| 18E | see `git log` | Per-task model request budget with a hard stop; owner extension | Shipped binary, Podman, browser, mock model |
+| 18E | `9533099b` | Per-task model request budget with a hard stop; owner extension | Shipped binary, Podman, browser, mock model |
+| 18F | see `git log` | `WebFetch` withheld from every guarded task; approved out-of-scope `Bash` shown to reach nothing | Shipped binary, Podman, mock model |
 
 ## Fully implemented and validated (within the stated boundary)
 

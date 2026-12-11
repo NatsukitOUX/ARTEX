@@ -211,12 +211,13 @@ func (s *Server) initPlanValidation() {
 	s.planReplaySafeExtra = map[string]bool{"fixture_http_get": true, "fixture_traffic_search": true}
 	if cfg.ArtexTools {
 		s.planAdmitTool = planToolAdmitted
-		// WebFetch is added to a run after the tool resolver and sends from
-		// the panel; a guarded task is not given it.
-		agent.SetWebFetchWithheld(func(ctx context.Context) bool {
-			return s.planValidationTask(agent.RunInfoFrom(ctx).TaskID)
-		})
 	}
+	// WebFetch is added to a run after the tool resolver and sends from the
+	// panel, not the sandbox; no guarded task is given it, whichever tool set
+	// it runs with.
+	agent.SetWebFetchWithheld(func(ctx context.Context) bool {
+		return s.planValidationTask(agent.RunInfoFrom(ctx).TaskID)
+	})
 	previous := agent.ToolResolve()
 	agent.SetToolResolve(func(ctx context.Context, role string, base []actool.CoreTool) []actool.CoreTool {
 		if s.planValidationTask(agent.RunInfoFrom(ctx).TaskID) {
