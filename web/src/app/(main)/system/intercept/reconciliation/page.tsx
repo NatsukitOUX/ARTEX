@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { apiFetch } from "@/lib/api-fetch";
-import { callKind, callKindLabel, consentKind, consentLabel, consentRequest, errorText, receiptText, resumeRequest, retryRequest, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
+import { callKind, callKindLabel, consentKind, consentLabel, consentRequest, errorText, receiptText, resumeRequest, retryRequest, taskSummary, type OperatorTask, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
 
 type Assessment = { actor: string; outcome: string; justification: string; decided_at: string };
 type Action = { intent_id: number; first_dispatched_at: string; execution_state: string; assessment: Assessment | null };
@@ -136,7 +136,7 @@ function Consent({ view, reload }: { view: RecoveryView; reload: () => Promise<v
   </div>;
 }
 
-function Recovery({ view, reload }: { view: RecoveryView; reload: () => Promise<void> }) {
+function Recovery({ view, pendingApprovals, reload }: { view: RecoveryView; pendingApprovals: number; reload: () => Promise<void> }) {
   const [justification, setJustification] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -152,6 +152,7 @@ function Recovery({ view, reload }: { view: RecoveryView; reload: () => Promise<
   return <section className="space-y-3">
     <h2 className="font-semibold">Guarded recovery</h2>
     <p>Task is {view.paused ? "paused" : "not paused in this panel process"}, {view.held ? "held for recovery" : "not held"}; owned by {view.owner.replace("_", " ")}.</p>
+    {pendingApprovals > 0 && <p data-pending-approvals={pendingApprovals}>{pendingApprovals} tool call(s) of this task wait for human approval. A resumed or retried call does not run until it is approved on the <a className="underline" href="/system/intercept/approvals/">approvals page</a>.</p>}
     <Consent view={view} reload={reload} />
     {calls.length === 0 && <p>No suspended or uncertain tool call is recorded.</p>}
     {calls.map((call) => <RecoveryCallCard key={`${call.response_id}:${call.tool_use_id}`} taskID={view.task_id} call={call} reload={reload} />)}
@@ -172,12 +173,39 @@ function Recovery({ view, reload }: { view: RecoveryView; reload: () => Promise<
   </section>;
 }
 
+function TaskList({ tasks, error, busy, open, refresh }: { tasks: OperatorTask[] | null; error: string; busy: boolean; open: (id: number) => void; refresh: () => void }) {
+  const waiting = (tasks ?? []).filter((task) => task.needs_decision);
+  const others = (tasks ?? []).filter((task) => !task.needs_decision);
+  const row = (task: OperatorTask) => <li key={task.task_id} className="flex flex-wrap items-center gap-3" data-needs-decision={task.needs_decision}>
+    <Button variant="outline" size="sm" disabled={busy} onClick={() => open(task.task_id)}>Review task {task.task_id}</Button>
+    <span>{task.name} · {task.status} · {taskSummary(task)}</span>
+  </li>;
+  return <section className="space-y-2 rounded border p-4" data-task-list>
+    <div className="flex items-center gap-3">
+      <h2 className="font-semibold">Your guarded tasks</h2>
+      <Button variant="outline" size="sm" disabled={busy} onClick={refresh}>Refresh list</Button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {tasks && tasks.length === 0 && <p>You own no guarded ChatGPT Plan task.</p>}
+    {waiting.length > 0 && <><p>Waiting for a decision ({waiting.length})</p><ul className="space-y-1">{waiting.map(row)}</ul></>}
+    {others.length > 0 && <details><summary>Nothing waiting ({others.length})</summary><ul className="mt-2 space-y-1">{others.map(row)}</ul></details>}
+  </section>;
+}
+
 export default function ReconciliationPage() {
   const [task, setTask] = React.useState("");
   const [review, setReview] = React.useState<Review | null>(null);
   const [recovery, setRecovery] = React.useState<RecoveryView | null>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [tasks, setTasks] = React.useState<OperatorTask[] | null>(null);
+  const [listError, setListError] = React.useState("");
+  const loadList = React.useCallback(async () => {
+    setListError("");
+    try { setTasks((await request<{ tasks: OperatorTask[] | null }>("/chatgpt-plan/recovery/tasks")).tasks ?? []); }
+    catch (e) { setTasks(null); setListError(e instanceof Error ? e.message : "Unable to list tasks"); }
+  }, []);
+  React.useEffect(() => { void loadList(); }, [loadList]);
   // refresh keeps the task on screen while its records are read again, so the
   // outcome of a decision (a refusal above all) stays next to what it concerned.
   // If the records cannot be read, nothing stale is left to decide on.
@@ -191,6 +219,7 @@ export default function ReconciliationPage() {
     }
     catch (e) { setReview(null); setRecovery(null); setError(e instanceof Error ? e.message : "Unable to load task"); }
     finally { setBusy(false); }
+    void loadList();
   };
   return <main className="space-y-4 p-6">
     <h1 className="text-xl font-semibold">Guarded action review</h1>
@@ -199,11 +228,12 @@ export default function ReconciliationPage() {
       <label>Task ID <input className="rounded border p-2" inputMode="numeric" value={task} onChange={(e) => setTask(e.target.value)} /></label>
       <Button disabled={busy || !/^[1-9]\d*$/.test(task)}>Load task</Button>
     </form>
+    <TaskList tasks={tasks} error={listError} busy={busy} open={(id) => { setTask(String(id)); void load(String(id)); }} refresh={() => void loadList()} />
     {error && <p role="alert">{error}</p>}
     {review && <>
       <h2 className="font-semibold">Task {review.task_id}</h2>
       <p>{review.blocked_reason}</p>
-      {recovery && <Recovery view={recovery} reload={() => load(String(review.task_id), true)} />}
+      {recovery && <Recovery view={recovery} pendingApprovals={(tasks ?? []).find((t) => t.task_id === review.task_id)?.pending_approvals ?? 0} reload={() => load(String(review.task_id), true)} />}
       {review.actions.length === 0 && <p>No sandbox dispatch was recorded. Any persisted approval remains a separate decision.</p>}
       {review.actions.map((action) => <ActionAssessment key={`${review.task_id}:${action.intent_id}`} taskID={review.task_id} action={action} reload={() => load(String(review.task_id), true)} />)}
       <p>The records below belong to this task. ARTEX has not established which execution produced each exchange.</p>

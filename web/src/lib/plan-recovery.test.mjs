@@ -1,4 +1,4 @@
-import { callKind, consentKind, consentRequest, errorText, resumeRequest, retryRequest } from "./plan-recovery.ts";
+import { callKind, consentKind, consentRequest, errorText, resumeRequest, retryRequest, taskSummary } from "./plan-recovery.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -65,4 +65,12 @@ test("a refusal is shown in the panel's words", () => {
   assert.equal(errorText(409, { detail: "blocked by scope" }), "blocked by scope");
   assert.equal(errorText(502, null), "HTTP 502");
   assert.equal(errorText(500, { error: 7 }), "HTTP 500");
+});
+
+test("the task list says why a task is listed", () => {
+  const quiet = { task_id: 1, name: "t", status: "done", held: false, consent: "current", uncertain_calls: 0, suspended_calls: 0, pending_approvals: 0, recovery_blocks: 0, created_at: "x", needs_decision: false };
+  assert.equal(taskSummary(quiet), "nothing waiting");
+  assert.equal(taskSummary({ ...quiet, held: true, uncertain_calls: 1, pending_approvals: 2, consent: "other_session" }),
+    "held for recovery · 1 action(s) of uncertain outcome · 2 approval(s) pending · consent other session");
+  assert.equal(taskSummary({ ...quiet, suspended_calls: 3, consent: "expired" }), "3 suspended call(s) · consent expired");
 });

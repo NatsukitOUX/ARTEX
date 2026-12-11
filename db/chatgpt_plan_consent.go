@@ -139,3 +139,62 @@ func (d *DB) ChatGPTPlanTaskConsent(ctx context.Context, taskID int64, actor str
 	}
 	return out, nil
 }
+
+// ChatGPTPlanOperatorTask is one guarded task as its owner's recovery list
+// shows it. It is a summary for finding the task; every decision is made on
+// the task's own recovery view.
+type ChatGPTPlanOperatorTask struct {
+	TaskID           int64     `json:"task_id"`
+	Name             string    `json:"name"`
+	Status           string    `json:"status"`
+	Held             bool      `json:"held"`
+	Consent          string    `json:"consent"`
+	UncertainCalls   int       `json:"uncertain_calls"`
+	SuspendedCalls   int       `json:"suspended_calls"`
+	PendingApprovals int       `json:"pending_approvals"`
+	RecoveryBlocks   int       `json:"recovery_blocks"`
+	CreatedAt        time.Time `json:"created_at"`
+	// NeedsDecision is true when something waits for the operator: a hold, an
+	// uncertain call without a retry attempt, or a pending approval.
+	NeedsDecision bool `json:"needs_decision"`
+}
+
+// ChatGPTPlanOperatorTasks lists the guarded tasks actor owns, those that
+// need a decision first, then newest first. A task of another account is
+// never listed.
+func (d *DB) ChatGPTPlanOperatorTasks(ctx context.Context, actor string, sessionVersion int64, limit int) ([]ChatGPTPlanOperatorTask, error) {
+	if actor == "" {
+		return nil, ErrChatGPTPlanRunUnauthorized
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	rows, err := d.QueryContext(ctx, `SELECT t.id, t.name, t.status, t.created_at,
+ EXISTS(SELECT 1 FROM chatgpt_plan_recovery_holds h WHERE h.task_id=t.id),
+ CASE WHEN a.run_id IS NULL OR a.revoked_at IS NOT NULL THEN 'revoked'
+      WHEN a.session_version<>$2 THEN 'other_session'
+      WHEN a.expires_at<=now() THEN 'expired' ELSE 'current' END,
+ (SELECT count(*) FROM chatgpt_plan_tool_calls c WHERE c.task_id=t.id AND c.state='uncertain'
+   AND NOT EXISTS(SELECT 1 FROM chatgpt_plan_retry_attempts r WHERE r.task_id=c.task_id AND r.original_response_id=c.response_id AND r.original_tool_use_id=c.tool_use_id)),
+ (SELECT count(*) FROM chatgpt_plan_tool_calls c WHERE c.task_id=t.id AND c.state IN ('received','executing')),
+ (SELECT count(*) FROM intercept_pending p WHERE p.task_id=t.id::text AND p.status='pending'),
+ (SELECT count(*) FROM chatgpt_plan_recovery_blocks b WHERE b.task_id=t.id)
+ FROM chatgpt_plan_task_identity i JOIN tasks t ON t.id=i.task_id
+ LEFT JOIN chatgpt_plan_run_authorizations a ON a.task_id=i.task_id AND a.run_id=i.run_id AND a.actor_subject=i.actor_subject
+ WHERE i.actor_subject=$1 AND t.deleted_at IS NULL
+ ORDER BY 5 DESC, 7 DESC, 9 DESC, t.id DESC LIMIT $3`, actor, sessionVersion, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ChatGPTPlanOperatorTask{}
+	for rows.Next() {
+		var o ChatGPTPlanOperatorTask
+		if err := rows.Scan(&o.TaskID, &o.Name, &o.Status, &o.CreatedAt, &o.Held, &o.Consent, &o.UncertainCalls, &o.SuspendedCalls, &o.PendingApprovals, &o.RecoveryBlocks); err != nil {
+			return nil, err
+		}
+		o.NeedsDecision = o.Held || o.UncertainCalls > 0 || o.PendingApprovals > 0
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}

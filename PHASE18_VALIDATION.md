@@ -461,3 +461,63 @@ Changed:
    image, TLS, multi-panel deployments behind a pooler.
 7. **Operator interface**: validated in one browser on one page; the
    approvals page and accessibility were not part of this run.
+
+---
+
+# Phase 18B: operator list of guarded tasks
+
+Continuation from `a0845d4b`. Scope: recovery no longer depends on knowing a
+task id. The selector decision is unchanged: **NO-GO**.
+
+## What changed
+
+- `db.ChatGPTPlanOperatorTasks` (`db/chatgpt_plan_consent.go`): the guarded
+  tasks of one owner with, for each, hold, consent state for the current
+  login session, uncertain calls without a retry attempt, suspended calls,
+  pending approvals and recovery blocks. Tasks that wait for a decision come
+  first. Soft-deleted tasks and tasks of other accounts are not returned.
+- `GET /api/chatgpt-plan/recovery/tasks` (`chatgptPlanOperatorTasks`):
+  authenticated; lists the caller's own tasks; reads only.
+- Operator page: "Your guarded tasks" with a *Review task N* button per task
+  and a refresh button; the list is read again after every load and decision.
+  A task with pending approvals says so on its recovery view and links to the
+  approvals page.
+- `taskSummary` (`web/src/lib/plan-recovery.ts`) words a list entry from the
+  panel's counts; it decides nothing.
+
+The list is a way to find a task. Every decision is still made on the task's
+recovery view and enforced there by the panel.
+
+## Validation
+
+- `server/phase18b_list_test.go` (`TestPlanOperatorTaskListIsTheOwnersOnly`):
+  401 without a session, with a forged token and with a token of another
+  password version; two own held tasks listed with their counts; another
+  account's guarded task and an ordinary task never listed; consent state
+  follows the records (expired, revoked); listing changes nothing.
+- `web/src/lib/plan-recovery.test.mjs`: 6 tests (one new).
+- Browser, shipped binary with the rebuilt embedded frontend, same fixture as
+  18A (own held task 1, another account's guarded task 2, ordinary task 3):
+  the page listed only task 1 under "Waiting for a decision (1)" with "held
+  for recovery · 1 action(s) of uncertain outcome"; *Review task 1* loaded its
+  recovery view; after a retry and a resume decision the entry read "1
+  suspended call(s) · 1 approval(s) pending" and the recovery view showed the
+  pending-approval notice.
+
+## Regression results
+
+| Suite | Result |
+| --- | --- |
+| `go test ./server` (PostgreSQL, fresh database) | pass, 314 s |
+| `go test ./db` (PostgreSQL, fresh database) | pass, 285 s |
+| Frontend `tsc --noEmit`, `biome lint`, all `test:*` scripts | pass |
+| Frontend production build, embedded binary | pass |
+| `TestPhase18ABrowserFixture` with the shipped binary (Podman, runner) | pass |
+
+The change is one read-only query, one read-only route and page code, so the
+race, sandbox and restart-harness suites of 18A were not repeated for it.
+
+## Known limits
+
+- The list is capped at 200 tasks and has no paging or search.
+- Approvals are still decided on the approvals page, not on this one.

@@ -402,6 +402,27 @@ func (s *Server) chatgptPlanRecovery(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, view)
 }
 
+// chatgptPlanOperatorTasks lists the caller's own guarded tasks, those needing
+// a decision first. It reads only; a task of another account is never listed.
+func (s *Server) chatgptPlanOperatorTasks(w http.ResponseWriter, r *http.Request) {
+	pg := s.planDB(w)
+	if pg == nil {
+		return
+	}
+	actor := s.approver(r)
+	if actor == "" {
+		writeErr(w, 401, "Unauthorized")
+		return
+	}
+	tasks, err := pg.ChatGPTPlanOperatorTasks(r.Context(), actor, s.pwdVersion.Load(), 200)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"tasks": tasks})
+}
+
 // planOperatorDecision is the part every decision shares: the authenticated
 // owner, the current login session, and the audit record.
 type planOperatorDecision struct {

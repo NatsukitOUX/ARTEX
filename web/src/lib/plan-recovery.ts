@@ -108,3 +108,21 @@ export function errorText(status: number, data: unknown): string {
   if (typeof body.detail === "string" && body.detail) return typeof body.outcome === "string" && body.outcome ? `${body.outcome}: ${body.detail}` : body.detail;
   return `HTTP ${status}`;
 }
+
+export type OperatorTask = {
+  task_id: number; name: string; status: string; held: boolean; consent: string;
+  uncertain_calls: number; suspended_calls: number; pending_approvals: number; recovery_blocks: number;
+  created_at: string; needs_decision: boolean;
+};
+
+// taskSummary says why a task is in the list. It reports the panel's counts;
+// it does not decide what may be done, which the task's recovery view does.
+export function taskSummary(task: OperatorTask): string {
+  const parts: string[] = [];
+  if (task.held) parts.push("held for recovery");
+  if (task.uncertain_calls > 0) parts.push(`${task.uncertain_calls} action(s) of uncertain outcome`);
+  if (task.suspended_calls > 0) parts.push(`${task.suspended_calls} suspended call(s)`);
+  if (task.pending_approvals > 0) parts.push(`${task.pending_approvals} approval(s) pending`);
+  if (task.consent !== "current") parts.push(`consent ${task.consent.replace("_", " ")}`);
+  return parts.length > 0 ? parts.join(" · ") : "nothing waiting";
+}
