@@ -75,10 +75,13 @@ What the mode enforces:
   (worker: one `curl` GET inside the sandbox, human-approved each time), and
   the agent loop's in-memory `TodoWrite` scratch list. Any other tool in a
   request makes the provider refuse the request.
+- **At most one HTTP GET per pilot task, to the approved URL only**, enforced
+  at the sandbox dispatch and in the database (section 2a).
 - Resume and retry answer 409: a held pilot is not continued. Another pilot
   needs a new process.
 - The consent scope recorded in the database is still
-  `synthetic_local_fixture`; no migration was added.
+  `synthetic_local_fixture`. The hardening pass added one migration,
+  `0044_chatgpt_plan_pilot_tasks.sql`; 0037–0043 are unchanged.
 
 ### 19C. Supervised test: prepared, not run
 
@@ -187,6 +190,112 @@ ARTEX_PG_DSN=… ARTEX_PHASE16_E2E=1 ARTEX_SANDBOX_TEST_SOCKET=/run/user/1000/po
   go test ./server -run 'TestPhase19|TestPlanLivePilot' -count=1 -v
 ```
 
+## 2a. Hardening pass: one GET, to the approved target
+
+Done after the first commit of this phase and before any live request.
+
+### What could execute, before the pass
+
+The pilot's worker had one tool that reaches the network,
+`fixture_http_get`, and it was the validation-mode tool: it accepted **any**
+plain-`http` URL on any synthetic address and ran
+`curl -fsS --max-time 60 <url>` in the sandbox. Every such call goes through
+one function, `Engine.dispatchGuardedSandbox`; there is no other route from a
+guarded task to the runner. What limited the number of GETs was indirect:
+
+| Existing control | What it limits | What it left open |
+| --- | --- | --- |
+| Prompt ("exactly one GET") | Nothing | Everything |
+| Model budget of three | The worker gets one model response | One response can carry several calls |
+| Action journal: one row per intent, and no second intent while another's action is unfinished | One execution per intent at a time | A second intent after the first is done; nothing ties the execution to the approved URL |
+| Egress scope of one address | Which host is reachable | Any port and path on it; a URL the model chose |
+| Human approval per call | Each call | An operator approving twice |
+| Resume/retry refused in pilot mode | This process | A later process started in another mode |
+
+So "one GET to the approved URL" was the expected outcome, not an enforced
+one.
+
+### What enforces it now
+
+1. **A durable pilot record** (`chatgpt_plan_pilot_tasks`, migration 0044),
+   written when the task is prepared: the approved URL, its address, who
+   approved it, and one empty **GET claim**. A trigger makes the target
+   immutable, lets the claim go from empty to taken once, never back, and
+   keeps the row while the task exists.
+2. **The tool** (`planPilotHTTPGet`) no longer takes the model's URL. The
+   argument must equal the stored URL character for character, and the
+   command is built from the stored URL:
+   `curl -fsS --globoff --max-redirs 0 --retry 0 --max-time 60 -- <url>`. One
+   execution is one request: no URL globbing, no redirect, no retry.
+3. **The dispatch gate** (`admitPlanPilotDispatch`, called from
+   `dispatchGuardedSandbox` for every pilot task in every panel mode, after
+   the call is journaled and before the runner is asked for anything):
+   - the request must be exactly that command, with no environment and an
+     egress scope of the approved address alone (`checkPlanPilotRequest`,
+     which also re-checks that the stored URL is a canonical plain-`http` URL
+     on a synthetic address matching the stored address);
+   - the dispatch must belong to its own journaled tool call;
+   - it must take the GET claim: one conditional `UPDATE … WHERE
+     get_claimed_at IS NULL`. Of any number of calls, approvals, workers or
+     processes, one takes it. It is not given back if the execution is then
+     interrupted, so the limit is "at most one", not "one that succeeded".
+   The only dispatch admitted without taking the claim is the same journaled
+   call re-entering after a restart when the claim is already its own; the
+   runner's receipt then decides, as for any resumed action (reserved → start
+   once; started → uncertain, held; completed → not run again).
+4. **A database trigger on runner admissions**: for a pilot task, an
+   admission row is refused unless its intent and request digest are the
+   claim's. This covers first dispatch, resume and operator retry alike, from
+   any process, including one that does not know about pilot mode.
+5. **Start** re-reads the record: same owner, synthetic target, claim unused.
+
+Consent, human approval, scope, the model budget and provenance (admission,
+tool-call/approval lineage, capture session) are as before; the gate is an
+additional refusal in front of them and removes none.
+
+### Tests
+
+| Test | What it shows |
+| --- | --- |
+| `db` `TestPlanPilotTaskAdmitsExactlyOneClaimedExecution` | HTTPS/empty/schemeless target refused; target, owner and row immutable; no admission before the claim; 20 concurrent claims from different calls and intents → 1 taken, 19 refused; claim cannot be released, re-aimed or re-timed by SQL; only the claimed intent and digest are admitted, once; a task that is not a pilot is unaffected. |
+| `TestPlanPilotRequestMustBeTheApprovedGET` | 20 altered requests refused (other path, port, host, public host, HTTPS, second URL, `--next`, `-L`, globbing on, retries on, `-X POST`, `wget`, a shell, an environment, wider/second/other/domain/no/unparseable scope) and 5 inconsistent stored records refused. |
+| `TestPhase19PilotDispatchAdmitsOneGET` | At `dispatchGuardedSandbox` with the journal's own one-intent control deliberately bypassed: wrong URL, wider scope, two URLs, missing or foreign tool-call id → refused, runner not contacted, claim untouched. Then 12 workers dispatch the approved GET concurrently → 1 reserve, 1 start, 1 admission, 11 refused. Afterwards the winning call again, another call, and both as resumed calls → no further reserve or start. |
+| `TestPhase19PilotInterruptedGETIsNotRepeated` | The runner starts the execution and the connection drops: the same call, another call, and both on resume are refused or held as uncertain; still 1 start. A claim taken by a call that never reached the runner is finished by that call only, once. |
+| `TestPhase19PilotManyApprovedCallsMakeOneGETPodman` | Real engine, runner, rootless Podman, proxy and target. The model's single worker response carries four calls: the approved URL twice, another path on the approved host, another host. The operator approves all four. The target's log: exactly one `GET /proof`. One admission. Second start 409, no resume offered. A budget of four is refused at preparation. |
+
+The earlier pilot tests (section 2) pass unchanged on the new tool.
+
+### Runs after the pass (2026-12-11, each suite on a fresh database)
+
+| Suite | Result |
+| --- | --- |
+| `go vet` on `server db agent chatgptplan sandbox cmd/...` | pass |
+| `gofmt` | only `sandbox/scoped_capture_podman_test.go`, as before, untouched |
+| `go test ./db` (full, includes migration 0044 and the claim test) | pass |
+| `go test ./server` (full) | pass |
+| Race: `./db -run Plan`; `./server -run 'TestPhase19\|TestPlanPilot\|TestPlanLivePilot\|TestPlanDispatch'` | pass |
+| Podman, model-driven: Phase 16, Phase 17D, the five earlier pilot tests, the three new server tests | 10 pass |
+| Shipped binary (rebuilt): restart harness, Phase 18 shipped tests, `TestPhase19PilotSwitchShipped` | 7 tests, 23 scenarios pass |
+
+Not rerun in this pass, because nothing they cover changed: the frontend
+suites, the sandbox package's own Podman suite, the re-executed-test-binary
+harness and the panel SIGKILL test. No request went to OpenAI.
+
+### Left as it is
+
+- **The operator is still asked to approve calls that will be refused**
+  (a repeated call, or one for another URL). Approval comes before the tool
+  body, as for every guarded tool, and was not reordered. Approving such a
+  call does nothing; the model is told "refused, nothing was requested".
+- **"One GET" is one `curl` execution.** `curl` is told not to glob, redirect
+  or retry; the runner starts an admitted execution once. A TCP-level
+  retransmission is not an HTTP request and is not counted.
+- **The egress scope is an address, not a URL.** The proxy would let the
+  sandbox reach another port on the approved address; the fixed command is
+  what prevents it.
+- **Validation mode's `fixture_http_get` is unchanged** (any synthetic URL,
+  mock model only).
+
 ## 3. Limitations
 
 - **Never run against OpenAI.** Everything about the live route is from the
@@ -249,7 +358,8 @@ explicit go-ahead at that moment.**
      ARTEX_RUNNER_URL=… ARTEX_RUNNER_TOKEN=… ./artex -addr 127.0.0.1:8080 -data <data dir>
    ```
 
-   The log must contain `PLAN LIVE PILOT MODE IS ON`.
+   The log must contain `PLAN LIVE PILOT MODE IS ON`. This start applies
+   migration 0044 (one new table and two triggers) to that database.
 5. **Log in** and keep the session token:
 
    ```
@@ -265,7 +375,8 @@ explicit go-ahead at that moment.**
    ```
 
    Check the answer: `started:false`, `max_model_requests:3`, the model, the
-   endpoint, and `start_confirmation`. The log says
+   endpoint, `target_url` (it must be the URL from step 3, exactly) and
+   `start_confirmation`. The log says
    `No model request has been sent.` Under rootless Podman, make the task's
    two directories writable as the harness does:
    `mkdir -p <data>/tasks/<task_id> <data>/egress-audit/<task_id> && chmod 777` both.
@@ -278,11 +389,14 @@ explicit go-ahead at that moment.**
    ```
 8. **Approve** the one `fixture_http_get` request on the approvals page (or
    deny it; a denial is also a valid run). Check the URL is the target from
-   step 3 before approving.
+   step 3 before approving. If a second approval request appears, the model
+   asked again: deny it. Approving it would not cause a second GET (section
+   2a), but there is no reason to.
 9. **Observe.** `grep plan-live` in the panel log shows each exchange with its
    HTTP status and request id. The recovery page
    (System → Intercept → Reconciliation) shows the task, its hold reason and
-   "3 of 3 used".
+   "3 of 3 used". The GET claim is in the database:
+   `SELECT target_url, get_claimed_at, get_tool_use_id FROM chatgpt_plan_pilot_tasks WHERE task_id=<task_id>;`
 10. **Stop the panel** and start it again without the pilot variable.
 
 Expected result of a clean run: three `[plan-live] … response status=200`
@@ -315,6 +429,8 @@ Why the engineering is ready:
 - Nothing is sent before a confirmation that names the task.
 - The provider cannot address another endpoint or use another credential, and
   every failure stops the task.
+- The task's one GET, to the approved URL, is enforced at the sandbox
+  dispatch and in the database, not by the prompt (section 2a).
 - The offline suite covers the request shape, multi-turn calls, results,
   reasoning items, interruptions, refresh, ownership, unsupported parameters
   and every documented error; the full regression passed (section 2).

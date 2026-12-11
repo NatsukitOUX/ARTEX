@@ -58,6 +58,18 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 	if call == nil {
 		return sandbox.ExecResponse{}, e.refuseUnjournaledPlanDispatch(tid, run.IntentID, agent.SandboxToolUseFrom(ctx))
 	}
+	// A live pilot task makes one GET to one approved target. That is decided
+	// here, before anything is reserved with the runner, for every path below.
+	pilot, err := pg.ChatGPTPlanPilotTaskOf(ctx, tid)
+	if err != nil {
+		return sandbox.ExecResponse{}, err
+	}
+	if pilot != nil {
+		if err := admitPlanPilotDispatch(ctx, pg, pilot, run, req, digest, call); err != nil {
+			log.Printf("[plan-pilot] task %s intent %d: sandbox dispatch refused: %v", taskID, run.IntentID, err)
+			return sandbox.ExecResponse{}, err
+		}
+	}
 	// A call whose journal row was written by an earlier panel process never
 	// takes the fresh path below while an admission for it exists.
 	if call.Resumed {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -104,16 +106,132 @@ func planPilotToolAdmitted(name string) bool {
 }
 
 // planPilotTools is the tool set of the pilot task: the planner can open an
-// intent, the worker can make one kind of request, and that is all.
-func planPilotTools(role string, base []actool.CoreTool) []actool.CoreTool {
-	all := planValidationTools(role, base)
+// intent, the worker can ask for the one GET, and that is all.
+func (s *Server) planPilotTools(role string, base []actool.CoreTool) []actool.CoreTool {
 	out := make([]actool.CoreTool, 0, 1)
-	for _, tool := range all {
-		if (role == "planner" && tool.Name() == "add_intent") || (role == "worker" && tool.Name() == planPilotHTTPTool) {
-			out = append(out, tool)
+	switch role {
+	case "planner":
+		for _, tool := range base {
+			if tool.Name() == "add_intent" {
+				out = append(out, tool)
+			}
 		}
+	case "worker":
+		out = append(out, s.planPilotHTTPGet())
 	}
 	return out
+}
+
+// planPilotArgv is the one command a pilot task may run in its sandbox: a
+// single GET of the approved URL. curl is told not to expand the URL into
+// several (globbing), not to follow a redirect and not to retry, so one
+// execution is one request.
+func planPilotArgv(target string) []string {
+	return []string{"curl", "-fsS", "--globoff", "--max-redirs", "0", "--retry", "0", "--max-time", "60", "--", target}
+}
+
+// planPilotHTTPGet is the worker's tool. Its argument must be the approved
+// URL, character for character; the command is built from the stored URL, not
+// from the argument. Whether the GET may run at all is not decided here but at
+// the sandbox dispatch (admitPlanPilotDispatch), which every call passes.
+func (s *Server) planPilotHTTPGet() actool.CoreTool {
+	return actool.Build(actool.Spec{Name: planPilotHTTPTool,
+		Schema: map[string]any{"type": "object", "properties": map[string]any{"url": map[string]any{"type": "string"}}, "required": []string{"url"}},
+		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				URL string `json:"url"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf(planPilotHTTPTool + ": invalid arguments"), nil
+			}
+			pilot, err := s.m.pg.ChatGPTPlanPilotTaskOf(ctx, agent.RunInfoFrom(ctx).TaskID)
+			if err != nil || pilot == nil {
+				return actool.Errorf(planPilotHTTPTool + ": this task has no approved pilot target; nothing was requested"), nil
+			}
+			if args.URL != pilot.TargetURL {
+				return actool.Errorf(planPilotHTTPTool + ": only the approved target may be requested, exactly as approved: " + pilot.TargetURL + ". Nothing was requested."), nil
+			}
+			if tc != nil {
+				ctx = agent.WithSandboxToolUse(ctx, tc.ToolUseID)
+			}
+			resp, err := agent.ExecInSandbox(ctx, planPilotArgv(pilot.TargetURL), "", 70000, nil)
+			if errors.Is(err, db.ErrChatGPTPlanPilotGETUsed) || errors.Is(err, errPlanPilotRequest) {
+				return actool.Errorf(planPilotHTTPTool + ": refused, nothing was requested: " + err.Error()), nil
+			}
+			if err != nil {
+				return actool.Result{}, err
+			}
+			if resp.ExitCode != 0 {
+				return actool.Errorf(fmt.Sprintf("curl exited %d: %s", resp.ExitCode, resp.Stderr)), nil
+			}
+			return actool.Text(resp.Stdout), nil
+		}})
+}
+
+// errPlanPilotRequest is a pilot dispatch that is not the approved request.
+var errPlanPilotRequest = errors.New("the sandbox request is not the pilot's approved GET")
+
+// checkPlanPilotRequest accepts exactly one sandbox request for a pilot task:
+// the fixed command with the approved URL, no environment, and an egress scope
+// of the approved address alone. The stored target is checked again too, so a
+// record that somehow named a public address would admit nothing.
+func checkPlanPilotRequest(p *db.ChatGPTPlanPilotTask, req sandbox.ExecRequest) error {
+	refuse := func(why string) error { return fmt.Errorf("%w: %s", errPlanPilotRequest, why) }
+	canonical, err := planValidationTarget(p.TargetURL)
+	if err != nil || canonical != p.TargetURL {
+		return refuse("the stored target is not a plain http URL on a synthetic address")
+	}
+	u, _ := url.Parse(p.TargetURL)
+	host, err := netip.ParseAddr(u.Hostname())
+	if err != nil || host.Unmap() != p.TargetIP.Unmap() {
+		return refuse("the stored target URL and address disagree")
+	}
+	if !slices.Equal(req.Argv, planPilotArgv(p.TargetURL)) {
+		return refuse("the command is not the single GET of the approved URL")
+	}
+	if len(req.Env) != 0 {
+		return refuse("the request carries an environment")
+	}
+	if len(req.ScopeDomains) != 0 || len(req.ScopeCIDRs) != 1 {
+		return refuse("the egress scope is not the approved address alone")
+	}
+	prefix, err := netip.ParsePrefix(req.ScopeCIDRs[0])
+	if err != nil {
+		if addr, aerr := netip.ParseAddr(req.ScopeCIDRs[0]); aerr == nil {
+			prefix, err = netip.PrefixFrom(addr, addr.BitLen()), nil
+		}
+	}
+	if err != nil || prefix.Addr().Unmap() != host.Unmap() || prefix.Bits() != prefix.Addr().BitLen() {
+		return refuse("the egress scope is not the approved address alone")
+	}
+	return nil
+}
+
+// admitPlanPilotDispatch is the pilot's gate at the sandbox dispatch boundary.
+// It is reached by every dispatch of a pilot task, in any panel process and
+// mode, after the tool call was journaled and before the runner is asked for
+// anything. The request must be the approved one, and the dispatch must take
+// the task's single GET claim. The claim is a conditional update in the
+// database: of any number of calls, approvals, workers or processes, one takes
+// it. It is not given back if the execution is then interrupted or fails, so
+// the limit is "at most one", never "one that succeeded".
+//
+// The only dispatch admitted without taking the claim is the same journaled
+// call entering again after a restart with the claim already its own; whether
+// that execution may start is then decided by the runner's receipt, as for any
+// resumed guarded action.
+func admitPlanPilotDispatch(ctx context.Context, pg *db.DB, p *db.ChatGPTPlanPilotTask, run agent.RunInfo, req sandbox.ExecRequest, digest string, call *agent.ContinuationCall) error {
+	if err := checkPlanPilotRequest(p, req); err != nil {
+		return err
+	}
+	toolUse := agent.SandboxToolUseFrom(ctx)
+	if call == nil || toolUse == "" || toolUse != call.ToolUseID || call.IntentID != run.IntentID {
+		return fmt.Errorf("%w: the dispatch does not belong to one journaled tool call", errPlanPilotRequest)
+	}
+	if call.Resumed && p.Claimed && p.IntentID == run.IntentID && p.ToolUseID == toolUse && p.RequestDigest == digest {
+		return nil
+	}
+	return pg.ClaimChatGPTPlanPilotGET(ctx, p.TaskID, run.IntentID, toolUse, digest)
 }
 
 // planPilotConfirmation is the phrase the owner sends to start the pilot.
@@ -142,7 +260,7 @@ func (s *Server) initPlanLivePilot() {
 	previous := agent.ToolResolve()
 	agent.SetToolResolve(func(ctx context.Context, role string, base []actool.CoreTool) []actool.CoreTool {
 		if s.planValidationTask(agent.RunInfoFrom(ctx).TaskID) {
-			return planPilotTools(role, base)
+			return s.planPilotTools(role, base)
 		}
 		if previous != nil {
 			return previous(ctx, role, base)
@@ -257,7 +375,14 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := out["task_id"].(int64)
+	// The durable pilot record: the approved target and the single GET claim.
+	if err := pg.CreateChatGPTPlanPilotTask(ctx, taskID, target, ip, actor); err != nil {
+		log.Printf("[plan-pilot] create failed at pilot record: %v", err)
+		writeErr(w, 500, "pilot task not created: pilot record")
+		return
+	}
 	st.taskID = taskID
+	out["target_url"] = target
 	out["model"], out["max_model_requests"] = profile.Model, body.MaxModelRequests
 	out["endpoint"] = chatgptplan.OfficialEndpoints().Responses
 	out["started"] = false
@@ -323,6 +448,21 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if claimed || held {
 		writeErr(w, 409, "the task has run before; a pilot task is started once")
+		return
+	}
+	// The approved target, as recorded when the task was prepared, must still
+	// be this owner's, synthetic and unused.
+	pilot, err := pg.ChatGPTPlanPilotTaskOf(r.Context(), taskID)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if pilot == nil || pilot.PreparedBy != actor || pilot.Claimed {
+		writeErr(w, 409, "the task has no unused approved pilot target")
+		return
+	}
+	if canonical, err := planValidationTarget(pilot.TargetURL); err != nil || canonical != pilot.TargetURL {
+		writeErr(w, 409, "the recorded pilot target is not a synthetic http URL")
 		return
 	}
 	if err := s.bindPlanPilot(r, runID, taskID); err != nil {
