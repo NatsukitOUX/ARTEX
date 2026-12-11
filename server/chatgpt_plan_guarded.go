@@ -116,6 +116,7 @@ func (s *Server) guardedLocalPlanBaseProvider(r *http.Request, runID uuid.UUID, 
 	return chatgptplan.NewCompatibilityProvider(chatgptplan.CompatibilityConfig{
 		ResponsesURL:      mockResponsesURL,
 		LocalGraphFixture: graphFixture,
+		AdmitTool:         s.planAdmitTool,
 		Grant:             chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: "resource.invoke " + chatgptplan.PlanScope, Model: a.Model},
 		Token:             resolveToken,
 	})

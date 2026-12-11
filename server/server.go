@@ -64,6 +64,9 @@ type Server struct {
 	planOwned planOwnerships
 	// planReplaySafeExtra extends planReplaySafeTools; only fixtures set it.
 	planReplaySafeExtra map[string]bool
+	// planAdmitTool, when set, is handed to the guarded provider as its tool
+	// admission function; only plan validation mode with ARTEX tools sets it.
+	planAdmitTool func(string) bool
 	// planValidation is non-nil only in plan validation mode (start-up
 	// environment); planValidationRT is its runtime state.
 	planValidation   *PlanValidationConfig

@@ -74,6 +74,9 @@ type PlanValidationConfig struct {
 	// Observe writes a marker file for each faultpoint the process passes,
 	// without blocking anywhere. It is implied by Faultpoint.
 	Observe bool
+	// ArtexTools gives validation tasks ARTEX's own tools, filtered by the
+	// guarded admission table, instead of the fixture set.
+	ArtexTools bool
 }
 
 // PlanValidationFromEnv reads the mode from the process environment. It returns
@@ -84,9 +87,10 @@ func PlanValidationFromEnv(getenv func(string) string, sandboxMode string) (*Pla
 	ack := getenv("ARTEX_PLAN_VALIDATION")
 	mock := getenv("ARTEX_PLAN_VALIDATION_MOCK_URL")
 	fault := getenv("ARTEX_PLAN_VALIDATION_FAULTPOINT")
+	tools := getenv("ARTEX_PLAN_VALIDATION_TOOLS")
 	if ack == "" {
-		if mock != "" || fault != "" {
-			return nil, errors.New("ARTEX_PLAN_VALIDATION_MOCK_URL/_FAULTPOINT are set without ARTEX_PLAN_VALIDATION")
+		if mock != "" || fault != "" || tools != "" {
+			return nil, errors.New("ARTEX_PLAN_VALIDATION_MOCK_URL/_FAULTPOINT/_TOOLS are set without ARTEX_PLAN_VALIDATION")
 		}
 		return nil, nil
 	}
@@ -100,6 +104,13 @@ func PlanValidationFromEnv(getenv func(string) string, sandboxMode string) (*Pla
 		return nil, fmt.Errorf("ARTEX_PLAN_VALIDATION_MOCK_URL: %w", err)
 	}
 	cfg := &PlanValidationConfig{MockResponsesURL: mock}
+	switch tools {
+	case "", "fixture":
+	case "artex":
+		cfg.ArtexTools = true
+	default:
+		return nil, errors.New("ARTEX_PLAN_VALIDATION_TOOLS must be \"fixture\" or \"artex\"")
+	}
 	if fault == "observe" {
 		cfg.Observe = true
 	} else if fault != "" {
@@ -198,10 +209,26 @@ func (s *Server) initPlanValidation() {
 		"mock", cfg.MockResponsesURL, "faultpoint", cfg.Faultpoint)
 	s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Issuer: planValidationIssuer}}
 	s.planReplaySafeExtra = map[string]bool{"fixture_http_get": true, "fixture_traffic_search": true}
+	if cfg.ArtexTools {
+		s.planAdmitTool = planToolAdmitted
+		// WebFetch is added to a run after the tool resolver and sends from
+		// the panel; a guarded task is not given it.
+		agent.SetWebFetchWithheld(func(ctx context.Context) bool {
+			return s.planValidationTask(agent.RunInfoFrom(ctx).TaskID)
+		})
+	}
 	previous := agent.ToolResolve()
 	agent.SetToolResolve(func(ctx context.Context, role string, base []actool.CoreTool) []actool.CoreTool {
 		if s.planValidationTask(agent.RunInfoFrom(ctx).TaskID) {
-			return planValidationTools(role, base)
+			if !cfg.ArtexTools {
+				return planValidationTools(role, base)
+			}
+			// ARTEX's own tools: the ordinary per-agent bindings first, then
+			// the guarded admission table. The table only removes.
+			if previous != nil {
+				base = previous(ctx, role, base)
+			}
+			return planGuardedToolSet(role, base)
 		}
 		if previous != nil {
 			return previous(ctx, role, base)
@@ -402,14 +429,19 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 		fail("goal", err)
 		return
 	}
-	const rule = "plan validation HTTP approval"
+	// The tool that reaches the target always asks a human first.
+	httpTool := "fixture_http_get"
+	if s.planValidation.ArtexTools {
+		httpTool = "Bash"
+	}
+	rule := "plan validation HTTP approval (" + httpTool + ")"
 	var rules int
 	if err := pg.QueryRowContext(ctx, `SELECT count(*) FROM intercept_rules WHERE name=$1`, rule).Scan(&rules); err != nil {
 		fail("rule", err)
 		return
 	}
 	if rules == 0 {
-		if _, err := pg.CreateInterceptRule(rule, "tool_name", "string", "fixture_http_get", "ask", "approve one isolated GET", 1000, true, false, 0, "deny"); err != nil {
+		if _, err := pg.CreateInterceptRule(rule, "tool_name", "string", httpTool, "ask", "approve one isolated GET", 1000, true, false, 0, "deny"); err != nil {
 			fail("rule", err)
 			return
 		}
@@ -421,10 +453,10 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	has := false
 	for _, name := range enabled {
-		has = has || name == "fixture_http_get"
+		has = has || name == httpTool
 	}
 	if !has {
-		if err := task.interceptor.SetEnabledTools(append(enabled, "fixture_http_get")); err != nil {
+		if err := task.interceptor.SetEnabledTools(append(enabled, httpTool)); err != nil {
 			fail("approval tools", err)
 			return
 		}
@@ -504,7 +536,7 @@ func (s *Server) bindPlanValidation(r *http.Request, runID uuid.UUID, taskID int
 	if !ok {
 		return errors.New("task not found")
 	}
-	provider, err := s.guardedLocalPlanProviderForTaskFixture(r, runID, taskID, cfg.MockResponsesURL, true)
+	provider, err := s.guardedLocalPlanProviderForTaskFixture(r, runID, taskID, cfg.MockResponsesURL, !cfg.ArtexTools)
 	if err != nil {
 		return err
 	}

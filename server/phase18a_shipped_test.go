@@ -67,6 +67,9 @@ func (sc *p17eScenario) launchShipped(cfg p17eChildConfig) *p17ePanel {
 		"ARTEX_ALLOW_UNISOLATED=1",
 		"ARTEX_SANDBOX=required", "ARTEX_RUNNER_URL=http://"+sc.runnerAddr, "ARTEX_RUNNER_TOKEN="+p17eRunnerToken,
 		"ARTEX_PLAN_VALIDATION="+PlanValidationAck, "ARTEX_PLAN_VALIDATION_MOCK_URL="+sc.mock.URL+"/v1/responses")
+	if sc.artex {
+		cmd.Env = append(cmd.Env, "ARTEX_PLAN_VALIDATION_TOOLS=artex")
+	}
 	if cfg.Barrier != "" {
 		cmd.Env = append(cmd.Env, "ARTEX_PLAN_VALIDATION_FAULTPOINT="+cfg.Barrier+"|"+cfg.BarrierDetail)
 	} else {

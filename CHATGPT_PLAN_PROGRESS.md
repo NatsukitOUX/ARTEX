@@ -38,7 +38,9 @@ selector and should stay hidden.
 | 17D | `a34fdba7` | Captures bound to runner executions; finding gate opens only on full lineage | Real Podman |
 | 17E | `b73e79cc` | Durable continuation journal; six panel-restart checkpoints | Re-executed test binary |
 | 17F | `2f2987ae` | Authenticated operator resume and retry; operator page | Re-executed test binary; page not in a browser |
-| 18A | this commit | Guarded workflow in the shipped `cmd/artex` (validation mode); operator page validated in a browser; consent renewal; journal guard; fail-closed call-less dispatch | Shipped binary, embedded production UI, mock model |
+| 18A | `a0845d4b` | Guarded workflow in the shipped `cmd/artex` (validation mode); operator page validated in a browser; consent renewal; journal guard; fail-closed call-less dispatch | Shipped binary, embedded production UI, mock model |
+| 18B | `46007358` | Owner's list of guarded tasks on the recovery page | Shipped binary, browser |
+| 18C | see `git log` | Tool admission table; ARTEX's own planner and worker tools on the guarded path; `WebFetch` withheld | Shipped binary, Podman, mock model |
 
 ## Fully implemented and validated (within the stated boundary)
 
@@ -74,12 +76,14 @@ live inference in the whole project is Phase 2's single fixed prompt.
 
 ## ARTEX features unsupported or untested on the guarded path
 
-- **Tools.** Only `fixture_add_intent`, `fixture_prove_goal`,
-  `fixture_traffic_search`, `fixture_report_finding`, `fixture_http_get`
-  (plus a small local graph set). Not admitted: shell (`Bash`, `shell_*`),
-  file tools, browser, `WebFetch`/`WebSearch`, MCP servers, skills, custom
-  tools, deferred tools via `ExecuteExtraTool`, scanners and the image's
-  security tooling, background tasks.
+- **Tools.** Since 18C a guarded task can be given ARTEX's own planner and
+  worker tools through an admission table (`server/chatgpt_plan_tools.go`):
+  graph, finding, traffic and file reads; `add_intent`, `prove_goal`,
+  `report_finding`, `record_fact` and the other state writes; and `Bash`
+  through the sandbox dispatch. Mock model only. Still not admitted:
+  `shell_*`, file writes, browser, `WebFetch`/`WebSearch`, MCP servers,
+  skills, custom tools, deferred tools via `ExecuteExtraTool`, scope-widening
+  tools, background tasks, planner work control (`kill_work`, `steer_work`).
 - **Agents.** Planner and worker only. Goal decomposition (`agent/goals.go`),
   chat/main agent, side questions, retest, reporting, and any sub-agent
   coordination are not journaled or continuable.
@@ -91,8 +95,9 @@ live inference in the whole project is Phase 2's single fixed prompt.
   request must be identical.
 - **Conversation.** After a retry or a provider failure the original worker
   conversation ends; the model continues through a new intent.
-- **Operator UI.** One page, loaded by task id; no list of held tasks; English
-  only; approvals page not part of the validation.
+- **Operator UI.** One page with the owner's task list (18B); English only;
+  approvals are decided on the separate approvals page, which is not part of
+  the validation.
 - **Deployment.** Root-started panel with privilege drop, release image, TLS,
   Kubernetes, pooled PostgreSQL connections.
 
@@ -105,10 +110,10 @@ In order of how hard a blocker each is:
    must be written and validated against it, including the documented preview
    limits (input array, `store:false`, `stream:true`, namespaced function
    tools, no hosted tools, stop instead of switching billing path).
-2. **The real tools are not admitted.** Each ARTEX tool needs a continuation
-   classification (replay-safe, dispatch-journaled, or never-continue), an
-   approval rule, and evidence semantics before the guarded path may offer it.
-   This is the bulk of the remaining engineering.
+2. **The real tools are only partly admitted, and only against a mock.**
+   18C admits the core planner and worker tools with a continuation class
+   each. Everything interactive, third-party or panel-side is still refused,
+   and no admitted tool has been driven by a live model.
 3. **Authorization scope.** The database accepts only the
    `synthetic_local_fixture` scope, and guarded tasks are created only by the
    validation route. A real consent flow, bound to a real account and to a
@@ -134,15 +139,14 @@ on the owner's machine, fixture-level tools, every action approved by hand.
    limited to non-public target addresses.
 3. Subscription usage metering and a hard per-task stop.
 4. Live failure handling: 401/refresh, 429, partial stream, mid-task revoke.
-5. Operator list of held tasks, so recovery does not depend on knowing an id.
+5. ~~Operator list of held tasks~~ (done, 18B).
 6. A written pilot procedure and a go/no-go review of the phase reports.
 
 ## Next milestones, in priority order
 
-1. **18B — operator controls**: list of guarded tasks needing a decision;
-   pending approvals of a task on the recovery page.
-2. **18C — tool admission framework**: a per-tool continuation policy table
-   and the first real read-only tools on the guarded path, mock model.
+1. ~~**18B — operator controls**~~: done (`46007358`).
+2. ~~**18C — tool admission framework**~~: done; ARTEX's own planner and
+   worker tools run on the guarded path in the shipped binary, mock model.
 3. **18D — capture completeness**: request bodies and query strings in scoped
    capture; a decision on HTTPS evidence.
 4. **18E — production provider, offline**: request builder and stream parser

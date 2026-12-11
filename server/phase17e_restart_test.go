@@ -476,6 +476,10 @@ type p17eScenario struct {
 	name string
 	root string
 	path string
+	// artex runs the scenario with ARTEX's own tools (shipped binary only):
+	// the mock names them without the fixture prefix and reaches the target
+	// through Bash.
+	artex bool
 
 	runnerAddr string
 	runner     *exec.Cmd
@@ -647,7 +651,19 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 	worker := false
 	for _, ns := range payload.Tools {
 		for _, tool := range ns.Tools {
-			worker = worker || tool.Name == "fixture_http_get"
+			worker = worker || tool.Name == sc.httpTool()
+		}
+	}
+	if sc.artex {
+		// ARTEX's planner has Bash as well; only it has add_intent.
+		worker = true
+		for _, ns := range payload.Tools {
+			for _, tool := range ns.Tools {
+				worker = worker && tool.Name != "add_intent"
+				if tool.Name == "WebFetch" || tool.Name == "Write" || tool.Name == "add_task_scope" {
+					sc.t.Errorf("[%s] a guarded task was offered %s", sc.name, tool.Name)
+				}
+			}
 		}
 	}
 	last := ""
@@ -668,9 +684,9 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 	name, args := "", ""
 	if worker {
 		switch {
-		case strings.HasPrefix(last, "fixture_http_get_"):
-			name, args = "fixture_traffic_search", fmt.Sprintf(`{"host":%q}`, sc.h.ip)
-		case strings.HasPrefix(last, "fixture_traffic_search_"):
+		case strings.HasPrefix(last, sc.httpTool()+"_"):
+			name, args = sc.tool("traffic_search"), fmt.Sprintf(`{"host":%q}`, sc.h.ip)
+		case strings.HasPrefix(last, sc.tool("traffic_search")+"_"):
 			var exchange string
 			var intent int64
 			_ = sc.h.pg.QueryRowContext(ctx, `SELECT exchange_id FROM chatgpt_plan_execution_captures WHERE task_id=$1 AND complete ORDER BY recorded_at DESC LIMIT 1`, st.TaskID).Scan(&exchange)
@@ -679,15 +695,18 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 				text("No complete capture is available.")
 				return
 			}
-			name = "fixture_report_finding"
+			name = sc.tool("report_finding")
 			args = fmt.Sprintf(`{"vulnclass":"TEST","name":"Synthetic response","severity":"low","summary":"Synthetic endpoint returned PHASE16_SYNTHETIC_PROOF","intent_id":%d,"asset_ids":[%d],"traffic_refs":[{"traffic_id":%q,"role":"proof"}]}`, intent, st.AssetID, exchange)
-		case strings.HasPrefix(last, "fixture_report_finding_"):
+		case strings.HasPrefix(last, sc.tool("report_finding")+"_"):
 			text("The captured response is recorded as a finding.")
 			return
 		default:
 			// The shipped fixture tool takes its target from the arguments; the
 			// re-executed test panel ignores them.
 			name, args = "fixture_http_get", fmt.Sprintf(`{"url":%q}`, sc.h.targetURL+sc.path)
+			if sc.artex {
+				name, args = "Bash", fmt.Sprintf(`{"command":%q,"description":"Request the isolated endpoint"}`, "curl -fsS --max-time 60 "+sc.h.targetURL+sc.path)
+			}
 			sc.mockMu.Lock()
 			sc.httpGet++
 			sc.mockMu.Unlock()
@@ -697,8 +716,8 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 		_ = sc.h.pg.QueryRowContext(ctx, `SELECT COALESCE(max(n.id),0) FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.kind='finding'`, st.TaskID).Scan(&findingNode)
 		_ = sc.h.pg.QueryRowContext(ctx, `SELECT count(*) FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.kind='intent'`, st.TaskID).Scan(&intents)
 		switch {
-		case findingNode > 0 && !strings.HasPrefix(last, "fixture_prove_goal_"):
-			name, args = "fixture_prove_goal", fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"reason":"Verified bound HTTP response contains the fixture marker"}`, st.GoalID, findingNode)
+		case findingNode > 0 && !strings.HasPrefix(last, sc.tool("prove_goal")+"_"):
+			name, args = sc.tool("prove_goal"), fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d,"reason":"Verified bound HTTP response contains the fixture marker"}`, st.GoalID, findingNode)
 		case intents == 0:
 			name, args = "add_intent", fmt.Sprintf(`{"summary":"Request the isolated HTTP endpoint and report its verified response","asset_ids":[%d]}`, st.AssetID)
 		default:
@@ -706,8 +725,33 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if sc.artex {
+		var offered []string
+		for _, ns := range payload.Tools {
+			for _, tool := range ns.Tools {
+				offered = append(offered, tool.Name)
+			}
+		}
+		sc.t.Logf("[%s] mock request %d: worker=%v issues %s; offered: %s", sc.name, seq, worker, name, strings.Join(offered, ","))
+	}
 	callID := fmt.Sprintf("%s_%d", name, seq)
 	phase9EngineSSE(w, fmt.Sprintf(`{"type":"response.output_item.added","item":{"type":"function_call","call_id":%q,"name":"%s","namespace":"artex_fixture"}}`, callID, name), fmt.Sprintf(`{"type":"response.function_call_arguments.delta","delta":%q}`, args), fmt.Sprintf(`{"type":"response.function_call_arguments.done","arguments":%q}`, args), `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":8}}}`)
+}
+
+// tool is the name the scenario's panel offers an ARTEX tool under.
+func (sc *p17eScenario) tool(name string) string {
+	if sc.artex {
+		return name
+	}
+	return "fixture_" + name
+}
+
+// httpTool is the tool that reaches the target.
+func (sc *p17eScenario) httpTool() string {
+	if sc.artex {
+		return "Bash"
+	}
+	return "fixture_http_get"
 }
 
 // launch starts a panel process and waits until it has finished starting.
@@ -912,7 +956,7 @@ func (sc *p17eScenario) waitApproval(status string) int64 {
 	sc.t.Helper()
 	var id int64
 	sc.waitFor("approval "+status, 90*time.Second, func() bool {
-		return sc.h.pg.QueryRowContext(sc.t.Context(), `SELECT id FROM intercept_pending WHERE task_id=$1 AND tool_name='fixture_http_get' AND status=$2 AND COALESCE(decided_by,'')<>'system' ORDER BY id LIMIT 1`, sc.taskID(), status).Scan(&id) == nil
+		return sc.h.pg.QueryRowContext(sc.t.Context(), `SELECT id FROM intercept_pending WHERE task_id=$1 AND tool_name IN ('fixture_http_get','Bash') AND status=$2 AND COALESCE(decided_by,'')<>'system' ORDER BY id LIMIT 1`, sc.taskID(), status).Scan(&id) == nil
 	})
 	return id
 }
@@ -1035,7 +1079,7 @@ func (sc *p17eScenario) snap() p17eSnap {
 		out.Calls = append(out.Calls, fmt.Sprintf("%s=%s/dispatched=%v/entries=%d/response=%s", tool, state, dispatched, attempts, response))
 		return err
 	})
-	list(`SELECT id, status, COALESCE(decided_by,'') FROM intercept_pending WHERE task_id=($1::bigint)::text AND tool_name='fixture_http_get' AND COALESCE(decided_by,'')<>'system' ORDER BY id`, func(scan func(...any) error) error {
+	list(`SELECT id, status, COALESCE(decided_by,'') FROM intercept_pending WHERE task_id=($1::bigint)::text AND tool_name IN ('fixture_http_get','Bash') AND COALESCE(decided_by,'')<>'system' ORDER BY id`, func(scan func(...any) error) error {
 		var a p17eApproval
 		err := scan(&a.ID, &a.Status, &a.By)
 		out.Approvals = append(out.Approvals, a)

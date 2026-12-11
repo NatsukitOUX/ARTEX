@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"sync/atomic"
 
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
@@ -27,6 +28,9 @@ import (
 // task's egress policy (sandboxRedirectCheck): through a proxy the sandbox
 // dialer only sees the proxy.
 func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert string) []actool.CoreTool {
+	if withhold := webFetchWithheld.Load(); withhold != nil && (*withhold)(ctx) {
+		return tools
+	}
 	scope, scoped := intercept.TargetScopeFromContext(ctx)
 	gated := scoped && scope.Enabled != nil && scope.Enabled()
 	dialer := intercept.PinnedDialer("WebFetch", scoped)
@@ -89,4 +93,19 @@ func (f governedFetch) Call(ctx context.Context, input json.RawMessage, tc *acto
 func NewWebFetchTool(ctx context.Context, proxy, caCert string) actool.CoreTool {
 	tools := withWebFetch(ctx, nil, proxy, caCert)
 	return tools[len(tools)-1]
+}
+
+// webFetchWithheld, when set, says for a run's context that WebFetch must not
+// be added to its tools. WebFetch sends its request from the panel process, so
+// a run whose every target request must go through the sandbox runner (with
+// its approval, receipt and capture) cannot be given it.
+var webFetchWithheld atomic.Pointer[func(context.Context) bool]
+
+// SetWebFetchWithheld installs (or, with nil, removes) that decision.
+func SetWebFetchWithheld(f func(context.Context) bool) {
+	if f == nil {
+		webFetchWithheld.Store(nil)
+		return
+	}
+	webFetchWithheld.Store(&f)
 }

@@ -134,11 +134,17 @@ func (s *Server) planContinuationFor(taskID string) *agent.Continuation {
 // earlier process entered it and recorded no result, provided no action-journal
 // row was written for the call. Each one either only reads, or acts only
 // through the sandbox dispatch (which has its own journal and receipt).
-// Everything else is treated as possibly having written.
-var planReplaySafeTools = map[string]bool{
-	"Bash": true, "Read": true, "LS": true,
-	"traffic_search": true, "traffic_get": true,
-}
+// Everything else is treated as possibly having written. The set is derived
+// from the admission table in chatgpt_plan_tools.go.
+var planReplaySafeTools = func() map[string]bool {
+	out := map[string]bool{}
+	for name, class := range planGuardedTools {
+		if class == planToolRead || class == planToolSandbox {
+			out[name] = true
+		}
+	}
+	return out
+}()
 
 func (s *Server) planToolReplaySafe(name string) bool {
 	if planReplaySafeTools[name] {

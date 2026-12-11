@@ -521,3 +521,117 @@ race, sandbox and restart-harness suites of 18A were not repeated for it.
 
 - The list is capped at 200 tasks and has no paging or search.
 - Approvals are still decided on the approvals page, not on this one.
+
+---
+
+# Phase 18C: ARTEX's own tools on the guarded path
+
+Continuation from `46007358`. Until now a guarded task was offered only
+`fixture_*` tools. This phase lets a guarded task run with ARTEX's real
+planner and worker tools, filtered by an admission table, against the mock
+model in the shipped binary. The selector decision is unchanged: **NO-GO**.
+
+## What changed
+
+- `server/chatgpt_plan_tools.go`: the admission table `planGuardedTools`.
+  Each admitted tool has one class:
+  - *read* (graph, findings, traffic and file reads): may be entered again
+    after an interrupted entry;
+  - *state* (`add_intent`, `prove_goal`, `report_finding`, `record_fact`,
+    `upsert_hypothesis`, `record_capability`, `report_planning_wait`,
+    `TodoWrite`): journaled; an interrupted entry is of unknown outcome and
+    holds the task;
+  - *sandbox* (`Bash` only): acts solely through the sandbox dispatch with
+    its journal, human approval, runner receipt and capture.
+  A tool that is not listed is not offered. `planGuardedToolSet` only removes
+  from the per-agent bindings, and logs what it removed.
+- The replay-safe set used by the continuation journal is now derived from
+  the table instead of a second hand-written list.
+- Not admitted, with the reason recorded in the source: `WebFetch`,
+  `WebSearch` (sent from the panel, not the sandbox), `add_task_scope`,
+  `add_company_scope` (the model must not widen its own scope), `Write`,
+  `Edit`, `MultiEdit`, `shell_*`, `Monitor`, background work, `Skill`,
+  `ExecuteExtraTool`, MCP tools, custom tools, browser tools, and the
+  planner's `kill_work`, `steer_work`, `sleep`, `wait_for_lease`.
+- `agent.SetWebFetchWithheld` (`agent/webfetch.go`): `WebFetch` is added to a
+  run after the tool resolver, so a filter in the resolver does not remove
+  it. A guarded task with ARTEX tools is now not given it at all.
+- `chatgptplan.CompatibilityConfig.AdmitTool`: the mock-only provider takes
+  the caller's admission function for plain function names. The provider
+  stays loopback-mock only. With ARTEX tools the provider's built-in fixture
+  graph set is switched off, so the table is the only source of admission.
+  A request refused before sending now logs which declaration was refused.
+- Validation mode: `ARTEX_PLAN_VALIDATION_TOOLS=artex` (default `fixture`;
+  any other value, or the setting without validation mode, stops startup).
+  In this mode the always-ask approval rule is on `Bash`.
+
+## Findings made while doing this
+
+1. **`WebFetch` reached the planner after the admission filter.** The first
+   run offered `WebFetch` to the planner although the table does not list it:
+   the agents add it after the resolver. In sandbox-required mode it dials
+   under the task's egress policy, but from the panel process, with no
+   runner receipt and no capture lineage. Fixed as above; the harness mock
+   now fails the test if a guarded task is offered `WebFetch`, `Write` or
+   `add_task_scope`.
+2. ARTEX's planner also has `Bash`. On the guarded path a planner `Bash` call
+   goes through the same approval and sandbox dispatch as a worker's.
+
+## Validation
+
+- `server/phase18c_tools_test.go`:
+  - `TestPlanGuardedToolSetOnlyRemoves`: 23 names that must be refused,
+    order of the admitted ones kept.
+  - `TestPlanReplaySafetyFollowsTheAdmissionTable`: only read and sandbox
+    tools may be entered again; `Bash` is the only sandbox tool.
+  - `TestPlanValidationToolsSetting`: accepted and refused settings.
+  - `TestPhase18CArtexToolsShipped` (shipped binary, Podman, runner, mock
+    model), three scenarios:
+    - *completes*: `add_intent` → `Bash` (curl, approved by a human) →
+      `traffic_search` → `report_finding` → `prove_goal`; one target
+      request, one journal row, one admission, receipt `completed`, one
+      capture bound to the finding, lineage true, goal met.
+    - *interrupted state write is held*: panel killed after `report_finding`
+      wrote and before its result was stored; the restarted panel marks the
+      call uncertain, holds the task, refuses resume and ordinary resume;
+      still one finding, one target request.
+    - *interrupted Bash before approval*: panel killed with the approval
+      pending; after restart the call is classified never started, entered
+      again, approved, and the task finishes with one target request.
+
+## Regression results
+
+One sequence on the final tree, same environment and commands as the 18A
+table above, each suite on a fresh database.
+
+| Suite | Result |
+| --- | --- |
+| Frontend type check, lint, all `test:*` scripts, production build | pass |
+| Go build (plain and `embedui`), `go vet` of every package | pass |
+| gofmt | every file of this phase clean; the one file noted in 18A is unchanged |
+| `go test ./server` | pass, 257 s |
+| `go test ./db` | pass, 290 s |
+| `./agent ./intercept ./guard ./evidence ./traffic` (PostgreSQL) | pass |
+| All other packages, no database (includes `./chatgptplan`) | pass |
+| Race: small packages, `./db`, `./agent`, `./server` (3 iterations) | pass |
+| Sandbox, Podman | 150 pass, 0 fail, 2 skipped (Kubernetes) |
+| Model-driven, Podman | pass |
+| Restart harness, re-executed test binary (fixture tools) | 23 pass, 0 fail |
+| **Restart harness, shipped binary**, fixture tools plus the three ARTEX-tool scenarios | **27 pass, 0 fail, 366 s** |
+| Panel container SIGKILL | pass |
+
+Not run: Kubernetes sandbox tests, any live-model test, a browser run (no
+page change in this phase).
+
+## Known limits
+
+- Mock model only. No tool in the table has been driven by a live model.
+- `Bash` runs whatever command the model writes, inside the sandbox. What it
+  can reach is decided by the sandbox egress policy (covered by the sandbox
+  suite), not by this phase; no out-of-scope `Bash` request was added to the
+  restart harness.
+- Capture and finding evidence were exercised for one plain HTTP GET.
+- The admission table is fixed in source; there is no operator setting to
+  widen it, by design.
+- Fixture-tool validation mode is unchanged and still offers `WebFetch` to
+  its agents as before; only the ARTEX-tools mode withholds it.
