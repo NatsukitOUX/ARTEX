@@ -104,6 +104,8 @@ type planRecoveryView struct {
 	Consent          db.ChatGPTPlanConsentState     `json:"consent"`
 	ConsentRenewable bool                           `json:"consent_renewable"`
 	ConsentRenewals  []db.ChatGPTPlanConsentRenewal `json:"consent_renewals"`
+	// ModelUsage is what the task has asked of the model against its budget.
+	ModelUsage db.ChatGPTPlanModelUsage `json:"model_usage"`
 }
 
 // planTaskStopped reports whether the task is paused in this process, so that
@@ -197,6 +199,9 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		return view, err
 	}
 	view.ConsentRenewable = view.Consent.State != "revoked"
+	if view.ModelUsage, err = pg.ChatGPTPlanModelUsageOf(ctx, taskID); err != nil {
+		return view, err
+	}
 	if view.ConsentRenewals, err = pg.ChatGPTPlanConsentRenewals(ctx, taskID); err != nil {
 		return view, err
 	}
@@ -598,6 +603,57 @@ func (s *Server) chatgptPlanRenewConsent(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 409, map[string]any{"outcome": "refused", "detail": "consent for this task cannot be renewed: it is revoked, already current for this login session, or its account or model profile is no longer usable"})
 	default:
 		writeErr(w, 503, errDataSourceUnavailable)
+	}
+}
+
+// chatgptPlanExtendBudget is the owner's decision to allow a guarded task more
+// model requests. It records the extension and nothing else: the task stays
+// held until it is resumed, and every call still needs what it needed before.
+func (s *Server) chatgptPlanExtendBudget(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Consent       bool   `json:"consent"`
+		AddRequests   int    `json:"add_requests"`
+		Justification string `json:"justification"`
+	}
+	if !decodePlanDecision(w, r, &body) {
+		return
+	}
+	pg := s.planDB(w)
+	if pg == nil {
+		return
+	}
+	taskID, ok := planOperatorTask(w, r)
+	if !ok {
+		return
+	}
+	actor := s.approver(r)
+	if actor == "" {
+		writeErr(w, 401, "Unauthorized")
+		return
+	}
+	if _, err := pg.ChatGPTPlanTaskOwner(r.Context(), taskID, actor); err != nil {
+		if errors.Is(err, db.ErrChatGPTPlanRunUnauthorized) {
+			writeErr(w, 403, "Forbidden")
+		} else {
+			writeErr(w, 503, errDataSourceUnavailable)
+		}
+		return
+	}
+	why := strings.TrimSpace(body.Justification)
+	if !body.Consent || why == "" || len(why) > 2000 || body.AddRequests < 1 || body.AddRequests > 1000 {
+		writeErr(w, 400, "explicit consent, 1 to 1000 added requests and a justification are required")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	usage, err := pg.ExtendChatGPTPlanModelBudget(r.Context(), taskID, actor, s.pwdVersion.Load(), true, body.AddRequests, why)
+	switch {
+	case err == nil:
+		log.Printf("[plan] task %d: model request budget extended by %d by %s (now %d of %d used)", taskID, body.AddRequests, actor, usage.Requests, usage.Limit)
+		writeJSON(w, 200, map[string]any{"outcome": "accepted", "model_usage": usage})
+	case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
+		writeErr(w, 403, "Forbidden")
+	default:
+		writeJSON(w, 409, map[string]any{"outcome": "refused", "detail": "the budget was not extended: the task's consent is not current for this login session"})
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -273,7 +274,7 @@ func (p *continuationProvider) next(ctx context.Context, req llm.CompletionReque
 	session := transcript.SessionIDFrom(ctx)
 	if session == "" {
 		// Not a conversation ARTEX can restore. Text is fine; a tool request is not.
-		msg, stop, usage, err = ask()
+		msg, stop, usage, err = p.metered(ctx, session, ask)
 		if err == nil && len(msg.ToolUses()) > 0 {
 			err = errors.New("guarded Plan model requested a tool outside a durable conversation")
 		}
@@ -353,7 +354,7 @@ func (p *continuationProvider) next(ctx context.Context, req llm.CompletionReque
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	if msg, stop, usage, err = ask(); err != nil {
+	if msg, stop, usage, err = p.metered(ctx, session, ask); err != nil {
 		return
 	}
 	uses := msg.ToolUses()
@@ -374,6 +375,34 @@ func (p *continuationProvider) next(ctx context.Context, req llm.CompletionReque
 		return msg, "", usage, fmt.Errorf("model response could not be made durable: %w", err)
 	}
 	return
+}
+
+// ErrContinuationBudget is returned instead of a model response when the
+// guarded task has used its model request budget.
+var ErrContinuationBudget = errors.New("guarded Plan task is held: its model request budget is used")
+
+// metered counts one model request against the task's budget before it is
+// sent, and records how it ended. A request that cannot be counted is not
+// sent. When the budget is used the task is held and the model is not asked.
+func (p *continuationProvider) metered(ctx context.Context, session string, ask func() (llm.Message, string, llm.Usage, error)) (llm.Message, string, llm.Usage, error) {
+	c := p.c
+	id, used, err := c.DB.ReserveChatGPTPlanModelRequest(ctx, c.TaskID, session, c.Instance)
+	if errors.Is(err, db.ErrChatGPTPlanBudgetExhausted) {
+		c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable",
+			fmt.Sprintf("the task has used its model request budget (%d of %d); the model was not asked again", used.Requests, used.Limit))
+		return llm.Message{}, "", llm.Usage{}, ErrContinuationBudget
+	}
+	if err != nil {
+		return llm.Message{}, "", llm.Usage{}, fmt.Errorf("model request could not be counted and was not sent: %w", err)
+	}
+	msg, stop, usage, askErr := ask()
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := c.DB.FinishChatGPTPlanModelRequest(saveCtx, id, askErr != nil, int64(usage.InputTokens), int64(usage.OutputTokens)); err != nil {
+		// The request stays counted as sent, which is the safe reading.
+		slog.Warn("[plan] model request outcome not recorded", "task", c.TaskID, "request", id, "err", err)
+	}
+	return msg, stop, usage, askErr
 }
 
 func (p *continuationProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {

@@ -26,6 +26,7 @@ export type RecoveryView = {
   operator_decisions: OperatorDecision[] | null;
   consent?: { state: string; expires_at: string };
   consent_renewable?: boolean;
+  model_usage?: ModelUsage;
   consent_renewals?: { id: number; actor_subject: string; justification: string; previous_expires_at: string; expires_at: string; renewed_at: string }[] | null;
 };
 
@@ -125,4 +126,18 @@ export function taskSummary(task: OperatorTask): string {
   if (task.pending_approvals > 0) parts.push(`${task.pending_approvals} approval(s) pending`);
   if (task.consent !== "current") parts.push(`consent ${task.consent.replace("_", " ")}`);
   return parts.length > 0 ? parts.join(" · ") : "nothing waiting";
+}
+
+export type ModelUsage = { requests: number; limit: number; extensions: number; failed: number; unfinished: number; input_tokens: number; output_tokens: number; exhausted: boolean };
+
+// budgetRequest returns the body of a budget extension, or null while the
+// form is not a valid, consented request. The panel decides whether it is
+// accepted; consent must be current there.
+export function budgetRequest(view: Pick<RecoveryView, "consent" | "consent_renewable">, form: { add: string; justification: string; consent: boolean }): object | null {
+  if (consentKind(view) !== "current") return null;
+  const justification = form.justification.trim();
+  if (!/^[0-9]{1,4}$/.test(form.add.trim())) return null;
+  const add = Number(form.add.trim());
+  if (add < 1 || add > 1000 || !justification || !form.consent) return null;
+  return { consent: true, add_requests: add, justification };
 }

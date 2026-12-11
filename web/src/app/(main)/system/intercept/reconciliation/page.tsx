@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { apiFetch } from "@/lib/api-fetch";
-import { callKind, callKindLabel, consentKind, consentLabel, consentRequest, errorText, receiptText, resumeRequest, retryRequest, taskSummary, type OperatorTask, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
+import { budgetRequest, callKind, callKindLabel, consentKind, consentLabel, consentRequest, errorText, receiptText, resumeRequest, retryRequest, taskSummary, type OperatorTask, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
 
 type Assessment = { actor: string; outcome: string; justification: string; decided_at: string };
 type Action = { intent_id: number; first_dispatched_at: string; execution_state: string; assessment: Assessment | null };
@@ -136,6 +136,40 @@ function Consent({ view, reload }: { view: RecoveryView; reload: () => Promise<v
   </div>;
 }
 
+function ModelBudget({ view, reload }: { view: RecoveryView; reload: () => Promise<void> }) {
+  const usage = view.model_usage;
+  const [add, setAdd] = React.useState("");
+  const [justification, setJustification] = React.useState("");
+  const [consent, setConsent] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  if (!usage) return null;
+  const body = budgetRequest(view, { add, justification, consent });
+  async function extend() {
+    if (!body) return;
+    setBusy(true); setError("");
+    try { await request(`/chatgpt-plan/tasks/${view.task_id}/recovery/budget`, body); setAdd(""); setJustification(""); }
+    catch (e) { setError(e instanceof Error ? e.message : "Unable to extend the budget"); }
+    finally { setConsent(false); setBusy(false); await reload(); }
+  }
+  return <div className="space-y-2 rounded border p-4" data-model-budget={usage.exhausted ? "exhausted" : "available"}>
+    <h3 className="font-semibold">Model requests</h3>
+    <p><strong>{usage.requests} of {usage.limit} used</strong>{usage.exhausted ? " · budget used: the model is not asked again until the budget is extended" : ""} · {usage.input_tokens} input and {usage.output_tokens} output tokens reported{usage.failed > 0 ? ` · ${usage.failed} failed` : ""}{usage.extensions > 0 ? ` · extended ${usage.extensions} time(s)` : ""}</p>
+    {view.held && <>
+      <p>Extending the budget allows more model requests and nothing else. It does not resume the task, release a hold, or approve, run or retry any action.</p>
+      <label className="block">Additional requests (1 to 1000)
+        <input className="mt-1 block rounded border p-2" inputMode="numeric" value={add} onChange={(e) => setAdd(e.target.value)} disabled={busy} />
+      </label>
+      <label className="block">Justification
+        <textarea className="mt-1 block w-full rounded border p-2" maxLength={1900} value={justification} onChange={(e) => setJustification(e.target.value)} disabled={busy} />
+      </label>
+      <label className="block"><input type="checkbox" className="mr-2" checked={consent} onChange={(e) => setConsent(e.target.checked)} disabled={busy} />I allow this task that many more requests to my ChatGPT plan.</label>
+      <Button disabled={busy || !body} onClick={extend}>Extend budget</Button>
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
 function Recovery({ view, pendingApprovals, reload }: { view: RecoveryView; pendingApprovals: number; reload: () => Promise<void> }) {
   const [justification, setJustification] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -154,6 +188,7 @@ function Recovery({ view, pendingApprovals, reload }: { view: RecoveryView; pend
     <p>Task is {view.paused ? "paused" : "not paused in this panel process"}, {view.held ? "held for recovery" : "not held"}; owned by {view.owner.replace("_", " ")}.</p>
     {pendingApprovals > 0 && <p data-pending-approvals={pendingApprovals}>{pendingApprovals} tool call(s) of this task wait for human approval. A resumed or retried call does not run until it is approved on the <a className="underline" href="/system/intercept/approvals/">approvals page</a>.</p>}
     <Consent view={view} reload={reload} />
+    <ModelBudget view={view} reload={reload} />
     {calls.length === 0 && <p>No suspended or uncertain tool call is recorded.</p>}
     {calls.map((call) => <RecoveryCallCard key={`${call.response_id}:${call.tool_use_id}`} taskID={view.task_id} call={call} reload={reload} />)}
     <div className="space-y-2 rounded border p-4">

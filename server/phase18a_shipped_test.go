@@ -129,7 +129,7 @@ func (sc *p17eScenario) launchShipped(cfg p17eChildConfig) *p17ePanel {
 
 	statePath := filepath.Join(stateRoot, "p17e-state.json")
 	if cfg.Mode == "start" {
-		code, body := sc.api(p, "POST", "/api/chatgpt-plan/validation/tasks", fmt.Sprintf(`{"consent":true,"target_ip":%q}`, sc.h.ip))
+		code, body := sc.api(p, "POST", "/api/chatgpt-plan/validation/tasks", fmt.Sprintf(`{"consent":true,"target_ip":%q,"max_model_requests":%d}`, sc.h.ip, sc.budget))
 		var state p17eState
 		if code != 201 || json.Unmarshal([]byte(body), &state) != nil || state.TaskID == 0 || state.RunID == "" {
 			sc.t.Fatalf("create validation task: %d %s", code, body)

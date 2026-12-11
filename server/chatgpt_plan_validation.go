@@ -373,6 +373,8 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Consent  bool   `json:"consent"`
 		TargetIP string `json:"target_ip"`
+		// MaxModelRequests is the task's model request budget; 0 means the default.
+		MaxModelRequests int `json:"max_model_requests"`
 	}
 	if !decodePlanDecision(w, r, &body) {
 		return
@@ -381,6 +383,13 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 	if !body.Consent || err != nil || !planValidationAddress(ip) {
 		writeErr(w, 400, "explicit consent and one synthetic target IP address (private, link-local, loopback or documentation range) are required")
 		return
+	}
+	if body.MaxModelRequests < 0 || body.MaxModelRequests > 1000 {
+		writeErr(w, 400, "max_model_requests must be between 1 and 1000, or omitted")
+		return
+	}
+	if body.MaxModelRequests == 0 {
+		body.MaxModelRequests = db.DefaultChatGPTPlanModelRequests
 	}
 	ctx := r.Context()
 	fail := func(step string, err error) {
@@ -468,6 +477,10 @@ func (s *Server) planValidationCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := pg.BindChatGPTPlanRunToTask(ctx, runID, taskID, actor, s.pwdVersion.Load()); err != nil {
 		fail("binding", err)
+		return
+	}
+	if err := pg.SetChatGPTPlanModelBudget(ctx, taskID, body.MaxModelRequests, actor); err != nil {
+		fail("model budget", err)
 		return
 	}
 	out["run_id"], out["asset_id"], out["goal_id"] = runID.String(), assetID, goalID

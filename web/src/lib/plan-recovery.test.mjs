@@ -1,4 +1,4 @@
-import { callKind, consentKind, consentRequest, errorText, resumeRequest, retryRequest, taskSummary } from "./plan-recovery.ts";
+import { budgetRequest, callKind, consentKind, consentRequest, errorText, resumeRequest, retryRequest, taskSummary } from "./plan-recovery.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -73,4 +73,14 @@ test("the task list says why a task is listed", () => {
   assert.equal(taskSummary({ ...quiet, held: true, uncertain_calls: 1, pending_approvals: 2, consent: "other_session" }),
     "held for recovery · 1 action(s) of uncertain outcome · 2 approval(s) pending · consent other session");
   assert.equal(taskSummary({ ...quiet, suspended_calls: 3, consent: "expired" }), "3 suspended call(s) · consent expired");
+});
+
+test("a budget extension needs current consent, a number in range, a justification and consent", () => {
+  const current = { consent: { state: "current", expires_at: "x" }, consent_renewable: true };
+  const good = { add: "20", justification: " finish ", consent: true };
+  assert.deepEqual(budgetRequest(current, good), { consent: true, add_requests: 20, justification: "finish" });
+  for (const add of ["", "0", "-1", "1001", "1e2", "20.5", "abc", "00020000"]) assert.equal(budgetRequest(current, { ...good, add }), null, add);
+  assert.equal(budgetRequest(current, { ...good, justification: "  " }), null);
+  assert.equal(budgetRequest(current, { ...good, consent: false }), null);
+  for (const state of ["expired", "other_session", "revoked", "weird"]) assert.equal(budgetRequest({ ...current, consent: { state, expires_at: "x" } }, good), null, state);
 });

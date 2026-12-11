@@ -39,6 +39,7 @@ func (s *Server) registerChatGPTPlanRoutes(m *apiMux) {
 	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/recovery/resume", perm.Authenticated, s.chatgptPlanOperatorResume)
 	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/recovery/retry", perm.Authenticated, s.chatgptPlanOperatorRetry)
 	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/recovery/consent", perm.Authenticated, s.chatgptPlanRenewConsent)
+	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/recovery/budget", perm.Authenticated, s.chatgptPlanExtendBudget)
 	s.registerPlanValidationRoutes(m)
 	s.handle(m, "GET /api/chatgpt-plan/accounts", perm.Authenticated, s.chatgptPlanAccounts)
 	s.handle(m, "POST /api/chatgpt-plan/start", perm.Authenticated, s.chatgptPlanStart)

@@ -765,3 +765,116 @@ page change in this phase).
   evidence. No decision on HTTPS evidence was taken in this phase.
 - Multipart, XML and plain-text bodies are not admitted.
 - Kubernetes still has no capture path.
+
+---
+
+# Phase 18E: model request budget
+
+Continuation from `aa5537d5`. A guarded task draws on a subscription, so
+nothing outside ARTEX stops a task that keeps asking the model. This phase
+counts every model request of a guarded task before it is sent and stops at
+a per-task limit. The selector decision is unchanged: **NO-GO**.
+
+(The earlier milestone list called 18E "production provider, offline". That
+was not done: see "Not done" below. This phase took the metering half of the
+former 18F instead, because it could be built and validated without a live
+endpoint.)
+
+## What changed
+
+- Migration `0043_chatgpt_plan_model_budget.sql` (new; 0037–0042 untouched):
+  - `chatgpt_plan_model_budgets`: the budget a task is created with; one row,
+    never changed.
+  - `chatgpt_plan_model_requests`: one row per model request, written before
+    the request is sent; finished once (`sent` → `completed` or `failed`)
+    with the token usage the provider reported; kept while the task exists.
+  - `chatgpt_plan_model_budget_extensions`: the owner's decisions to allow
+    more requests; append-only.
+- `db/chatgpt_plan_budget.go`: `ReserveChatGPTPlanModelRequest` (serialized
+  per task, so concurrent conversations cannot pass the limit together),
+  `FinishChatGPTPlanModelRequest`, `ChatGPTPlanModelUsageOf`,
+  `SetChatGPTPlanModelBudget`, `ExtendChatGPTPlanModelBudget`. A guarded task
+  with no budget row has the default of 300 requests; none is unmetered.
+- `agent/continuation.go` (`metered`): every request the guarded provider
+  would send is reserved first. If it cannot be counted it is not sent. When
+  the budget is used the task is held with a recorded reason and the model
+  is not asked. A request counts whatever became of it (failed, interrupted,
+  process killed).
+- `POST /api/chatgpt-plan/tasks/{id}/recovery/budget`
+  (`chatgptPlanExtendBudget`): owner only, explicit consent, 1 to 1000
+  requests, a justification, and consent that is current for the login
+  session. It records the extension and nothing else.
+- The recovery view carries `model_usage`; the operator page shows requests
+  used of the limit and reported tokens, and, for a held task, the extension
+  form.
+- Validation tasks accept `max_model_requests` (1 to 1000) at creation.
+
+## Validation
+
+- `db/chatgpt_plan_budget_test.go`
+  (`TestPlanModelRequestBudgetIsAHardLimit`): default budget; budget set once
+  and not changeable; 20 concurrent reservations against a budget of 5 give
+  exactly 5 rows and 15 refusals; a request is finished once; finished rows
+  and extensions cannot be changed; request rows cannot be deleted while the
+  task exists; eight refused extensions record nothing; an accepted one
+  raises the limit by exactly its amount.
+- `server/phase18e_budget_test.go`:
+  - `TestPlanOperatorBudgetExtension`: 401, 403 for another owner's task,
+    six bad bodies 400, accepted extension, the held task otherwise
+    untouched, 409 under expired consent.
+  - `TestPhase18EModelBudgetShipped` (shipped binary, Podman, runner, mock
+    model), budget 5: the task is held after exactly five model requests with
+    the reason "model request budget (5 of 5)"; five seconds later the mock
+    has still served five; resuming without an extension asks nothing; after
+    an extension of 20 and a resume the task finishes (goal met, lineage
+    true) with one target request, one approval and one finding in total, and
+    the metered request count equals the number the mock served.
+- Browser, shipped binary with the rebuilt embedded frontend: the page showed
+  "3 of 300 used · 40 input and 24 output tokens reported"; the button stayed
+  disabled with an empty form and with 5000; an extension of 15 gave "3 of
+  315 used · … · extended 1 time(s)" and cleared the consent box; direct
+  requests for another owner's task and an ordinary task returned 403,
+  without consent and with 100000 returned 400; the task was still held and
+  its call still uncertain.
+
+## Regression results
+
+One full sequence on the final tree, each suite on a fresh database; all
+passed on the first run.
+
+| Suite | Result |
+| --- | --- |
+| Frontend type check, lint, all `test:*` scripts (plan-recovery: 7 tests), production build | pass |
+| Go build (plain and `embedui`), `go vet` of every package | pass |
+| gofmt | every file of this phase clean; the one file noted in 18A is unchanged |
+| `go test ./server` | pass, 300 s |
+| `go test ./db` (applies migration 0043) | pass, 295 s |
+| `./agent ./intercept ./guard ./evidence ./traffic` (PostgreSQL) | pass |
+| All other packages, no database | pass |
+| Race: small packages, `./db`, `./agent`, `./server` (3 iterations) | pass |
+| Sandbox, Podman | 153 pass, 0 fail, 2 skipped (Kubernetes) |
+| Model-driven, Podman | pass |
+| Restart harness, re-executed test binary | 23 pass, 0 fail |
+| Restart harness, shipped binary (fixture tools, ARTEX tools, budget) | 28 pass, 0 fail, 399 s |
+| Panel container SIGKILL | pass |
+| Browser | manual run, above |
+
+Every guarded task in these suites now runs metered, including the ones that
+set no budget (default 300).
+
+Not run: Kubernetes sandbox tests, any live-model test.
+
+## Not done
+
+- **Production provider.** No code talks to the real Responses endpoint with
+  tools. It was left out deliberately: without a live run there is nothing
+  to validate such code against except the public description of the
+  preview, and the first request it would send from this workflow would be a
+  live one. It needs the account owner present.
+- Token usage is recorded as the provider reports it and is not a limit. Only
+  the request count is enforced.
+- The budget is per task. There is no per-account or per-day limit, and no
+  reading of the subscription's own remaining quota.
+- Requests replayed from the continuation journal after a restart are not
+  counted again (no model is contacted); requests of the mock provider that
+  the harness cut are counted as failed.

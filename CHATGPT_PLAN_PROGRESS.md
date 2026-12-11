@@ -41,7 +41,8 @@ selector and should stay hidden.
 | 18A | `a0845d4b` | Guarded workflow in the shipped `cmd/artex` (validation mode); operator page validated in a browser; consent renewal; journal guard; fail-closed call-less dispatch | Shipped binary, embedded production UI, mock model |
 | 18B | `46007358` | Owner's list of guarded tasks on the recovery page | Shipped binary, browser |
 | 18C | `86febc38` | Tool admission table; ARTEX's own planner and worker tools on the guarded path; `WebFetch` withheld | Shipped binary, Podman, mock model |
-| 18D | see `git log` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
+| 18D | `aa5537d5` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
+| 18E | see `git log` | Per-task model request budget with a hard stop; owner extension | Shipped binary, Podman, browser, mock model |
 
 ## Fully implemented and validated (within the stated boundary)
 
@@ -120,8 +121,10 @@ In order of how hard a blocker each is:
    `synthetic_local_fixture` scope, and guarded tasks are created only by the
    validation route. A real consent flow, bound to a real account and to a
    scope a human approved for real targets, does not exist.
-4. **Budget and quota.** Subscription usage is not metered per task; Phase 8
-   resolved the request-cap shape for the mock only.
+4. **Budget and quota.** Since 18E every model request of a guarded task is
+   counted before it is sent and a per-task limit stops the task. There is
+   still no per-account or per-day limit and no reading of the
+   subscription's own quota.
 5. **Evidence over HTTPS.** Real targets are HTTPS; findings could not be
    verified through the lineage gate.
 6. **Terms and policy.** Whether autonomous security testing is a permitted
@@ -139,7 +142,7 @@ on the owner's machine, fixture-level tools, every action approved by hand.
    recorded-response conformance suite and a single supervised live smoke run.
 2. A non-validation way to create one guarded task with real consent, still
    limited to non-public target addresses.
-3. Subscription usage metering and a hard per-task stop.
+3. ~~Usage metering and a hard per-task stop~~ (done, 18E: request count).
 4. Live failure handling: 401/refresh, 429, partial stream, mid-task revoke.
 5. ~~Operator list of held tasks~~ (done, 18B).
 6. A written pilot procedure and a go/no-go review of the phase reports.
@@ -152,10 +155,13 @@ on the owner's machine, fixture-level tools, every action approved by hand.
 3. ~~**18D — capture completeness**~~: done for query strings and form/JSON
    bodies. Open: authenticated requests (headers) and HTTPS evidence, which
    need a design decision on storing credentials and on TLS interception.
-4. **18E — production provider, offline**: request builder and stream parser
-   for the real endpoint, validated against recorded fixtures only.
-5. **18F — pilot entry point and metering.**
-6. **Live smoke run**, by the owner, after a review.
+4. ~~**Model request metering and per-task stop**~~: done (18E).
+5. **Production provider** for the real endpoint behind an explicit
+   start-time switch. Not started: it cannot be validated without a live
+   request, which needs the account owner. This is now the first blocker.
+6. **Pilot entry point**: a non-validation way to create one guarded task
+   with real consent, limited to non-public targets.
+7. **Live smoke run**, by the owner, after a review.
 
 Milestones completed after this document was first written are recorded at
 the end of `PHASE18_VALIDATION.md` and in later phase reports.

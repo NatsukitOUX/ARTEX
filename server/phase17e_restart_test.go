@@ -476,6 +476,9 @@ type p17eScenario struct {
 	name string
 	root string
 	path string
+	// budget, when positive, is the model request budget the task is created
+	// with (shipped binary only).
+	budget int
 	// artex runs the scenario with ARTEX's own tools (shipped binary only):
 	// the mock names them without the fixture prefix and reaches the target
 	// through Bash.
