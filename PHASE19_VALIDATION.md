@@ -649,19 +649,16 @@ Runs on the final code, 2026-12-11, each database suite on a fresh database:
 | `go test ./agent` with PostgreSQL | pass |
 | `go test ./server` (full), with only `ARTEX_PG_DSN` set, as in the earlier regressions | pass |
 
-Not run in this pass: the frontend suites, `./db`, the sandbox package's own
+Not run in that pass: the frontend suites, `./db`, the sandbox package's own
 Podman suite, the restart harness and `TestPhase18CArtexToolsShipped` /
 `TestPhase18EModelBudgetShipped` (selected, but skipped by their own
-environment gate). Nothing they cover was changed, except that the restart
-harness's mock goes through `openResponseStream` with `text/event-stream`,
-the path the Phase 16, 17D and 19 Podman tests above exercise.
+environment gate). Section 7 runs `./db`, the restart harness and the two
+shipped Phase 18 tests.
 
-One run to disregard: the full `./server` suite was first started with the
-Podman test variables also set. From about five minutes in, 73 unrelated
-tests answered `401 token is invalid or expired`. The same code passed when
-the suite was run the documented way. Running the whole package with the
-model-driven Podman tests enabled in the same process is not a supported
-combination; why was not investigated.
+One run failed in that pass: the full `./server` suite, first started with
+the Podman test variables also set, had 73 tests answer
+`401 token is invalid or expired`. It was set aside then without an
+explanation. Section 7 has the cause.
 
 No request went to OpenAI in this pass.
 
@@ -686,3 +683,237 @@ No request went to OpenAI in this pass.
    with an SSE comment (`:`), an `id:` or `retry:` field, or a blank line is
    refused (`no_data_line`). The label would show it.
 7. The use decision of section 5 is unchanged and is still the owner's.
+
+## 7. Follow-up: stream failures, test interference, second pilot preparation
+
+No request went to OpenAI in this pass, no task was created, and task 1 was
+not touched.
+
+### Failures after the content-type check
+
+The diagnostics of section 6 changed the code that decides whether a 200
+response is read at all. Two tests were added to show that what comes after
+that decision still fails closed, with the header present and with it absent:
+
+| Test | What it shows |
+| --- | --- |
+| `chatgptplan` `TestProductionStreamStillFailsClosedAfterTheContentTypeCheck` (8 cases, each with and without the header: 16) | A malformed event after a valid first one; a stream that ends without `response.completed`; a stream of only its first event; a stream cut after a complete tool call; a stream cut inside a call's arguments; one line over the parser's limit; a stream over the total limit; `response.completed` with a failed status. Each: an error (`invalid_stream_event`, `interrupted_stream` or `stream`), one request, and no tool call released to the engine. |
+| `chatgptplan` `TestProductionHeaderlessBodyCutInsideTheFirstEvent` | A headerless body that ends inside its first line is refused with `absent` / `missing` / `sse` / `line_not_terminated`. |
+
+Both passed on the code of section 6 as committed; no production code
+changed in this pass. Inference still succeeds only on a `response.completed`
+event with a completed status, and the tool admission and dispatch checks of
+sections 2 and 2a are untouched.
+
+### The 73 token failures: cause
+
+Finding: contamination of the test database by one test, not a regression in
+the product and not an effect of Podman.
+
+- The `server` tests of one `go test` process share one database
+  (`<name>_server`). Most fixtures sign their session with `signJWT`, which
+  is bound to password version 0, valid while no admin password is stored.
+- `TestPhase19PilotSwitchShipped` runs only when `ARTEX_PHASE18_PANEL_BINARY`
+  is set. It starts the built binary against that shared database and does
+  first-run setup (`POST /api/auth/init`), which stores `auth.password_hash`
+  and `auth.password_version = 1` there. Nothing removed them.
+- From then on every fixture session (version 0) is answered
+  `401 token is invalid or expired`: the answer is correct for the stored
+  state.
+
+Evidence:
+
+| Check | Result |
+| --- | --- |
+| Fresh database, Podman variables set, `TestPhase19PilotSwitchShipped` then `TestProxyPoolActivateAPI` | first passes, second fails with the 401 |
+| The same database afterwards, no Podman variables, `TestProxyPoolActivateAPI` alone | fails with the 401 |
+| Another fresh database, `TestProxyPoolActivateAPI` alone | passes |
+| `settings` of the first database | `auth.password_hash` set, `auth.password_version` = 1 |
+| `settings` of the other | neither key |
+| The failed run's log | the last "no admin password is set" line is at 16:51:27; the first failing test, `TestProxyPoolActivateAPI` (`proxy_pool_test.go`), is the first test file after `phase19_shipped_test.go` in the order Go runs them |
+
+The Phase 18 shipped tests do the same setup, but run under their own second
+gate (`ARTEX_PHASE17E`), which that run did not set. The documented
+regressions never met the problem because they run the shipped tests by
+selection on their own database.
+
+### A second leftover, hidden by the first
+
+With the password removed, the same combination did not fail: it stopped. The
+suite produced nothing for 73 minutes and was interrupted with `SIGQUIT`; the
+stack dump shows `TestRunIntentSweepLoopEmitsGateConstantFactAndOperatorHandoff`
+waiting in `intercept.(*Interceptor).awaitDecision` for 33 minutes, under a
+`Bash` call of its mock worker.
+
+- `TestPhase18CArtexToolsShipped` uses the validation route in its
+  ARTEX-tools mode, which creates the rule
+  `plan validation HTTP approval (Bash)`: ask a human before every `Bash`
+  call. Intercept rules are global to a database, and the rule has no
+  timeout. Nothing removed it (it has been created this way since Phase 18C).
+- The sweep test runs later in the same database; its worker calls `Bash`,
+  the rule asks, and no one answers.
+- In the earlier failed run the 401s made the later tests fail at once, so
+  this was not reached.
+
+Evidence: the interrupted run's database holds that rule, created at 18:34
+local time; the database of the run without Podman variables does not. On the
+interrupted run's database the sweep test alone times out in `awaitDecision`;
+on the same database with only that rule deleted it passes in 3 seconds; on a
+fresh database it passes.
+
+In the product the rule is created only by the validation route, which is
+absent unless the validation variable is set and answers 404 in pilot mode. A
+pilot task's rule names `fixture_http_get`, a tool only pilot tasks have.
+
+### Fix (tests only)
+
+`forgetShippedPanelState` (`server/phase19_shipped_test.go`), called by the
+shipped-panel helpers of Phase 18 and Phase 19 after first-run setup, removes
+at the end of the test the two things a shipped panel leaves for every task:
+the stored admin password and its version, and the `Bash` approval rule.
+
+### Noise in the logs, not a failure
+
+Runs with the Podman variables print `http: panic serving … handleKill`
+lines (92 in the failed run, none without the variables). They come from the
+fake runner of four passing tests
+(`TestPlanDispatchWithoutAJournaledCallFailsClosed`,
+`TestPhase19PilotPreparationSendsNothingAndChecksTheAccount`,
+`TestPhase19PilotInterruptedGETIsNotRepeated`,
+`TestPhase19PilotDispatchAdmitsOneGET`), which is built without a backend, so
+a kill request reaches a nil backend (`sandbox/runner.go`, `rs.backend.Kill`)
+and the HTTP server recovers. The real runner always has a backend. Left as
+it is.
+
+### Remaining uncertainty
+
+- Two leftovers were found by running into them. There may be others between
+  tests that only run with the Podman variables and tests that only run
+  without a selection; the final run below is the evidence that none remains
+  on this code, for this order of tests.
+- The shipped tests' cleanup runs when the test ends. A test process killed
+  in the middle leaves its database contaminated; such a database is to be
+  dropped, not reused.
+- Whether the first-event length defect of section 6 caused the live failure
+  is still not known. Only a second live request can show it.
+
+### Runs (2026-12-11, each suite on a fresh database)
+
+| Suite | Result |
+| --- | --- |
+| `go vet ./chatgptplan ./server ./agent ./db`; `gofmt` | pass |
+| `go test ./chatgptplan` | pass |
+| `go test -race ./chatgptplan` | pass |
+| `go test ./db` (full) | pass (288 s) |
+| `go test -race ./db -run Plan` | pass |
+| `./server` pilot selection (as in section 6) with rootless Podman and the rebuilt shipped binary | 16 pass |
+| The same selection under `-race` | pass |
+| `./server -run 'TestPhase16\|TestPhase17D\|TestPhase17E\|TestPhase18'` with Podman, the shipped binary and `ARTEX_PHASE17E=1` | 8 pass, including the 13 restart checkpoints, `TestPhase18CArtexToolsShipped` and `TestPhase18EModelBudgetShipped`; `TestPhase17EPanelChild` and `TestPhase18ABrowserFixture` skip by their own gates |
+| `go test ./server` (full), only `ARTEX_PG_DSN` set | pass (372 s) |
+| `go test ./server` (full) with the Podman variables, the shipped binary and `ARTEX_PHASE17E=1`: the combination that failed | first attempt, with the password cleanup only: hung, interrupted after 73 minutes (above). Second attempt, with both cleanups: pass, 1077 s, 923 tests pass, 0 fail, 44 skip, no 401 line |
+
+The rows above the last were run before the `Bash` rule cleanup was added to
+the helper; that helper is used only by the shipped-binary tests, all of
+which are part of the last run. `go vet` was repeated after it. Not run: the
+frontend suites and the sandbox package's own Podman suite; nothing they
+cover changed.
+
+### Second pilot: preparation procedure
+
+Everything below is preparation; it sends nothing to the Responses endpoint.
+Nothing in it was carried out in this pass. The live start is step 7 of
+section 4 and needs the owner's separate authorization for the new task id.
+
+The first pilot's environment is kept in `~/artex-pilot-19c` (mode 0700,
+outside the repository): `run-runner.sh`, `run-panel.sh ordinary|pilot`,
+`login.sh`, the database `artex_pilot19c` (a restored copy of the real
+database, on the test PostgreSQL), the backup of the real database, the logs
+and the target directory. The second pilot uses the same environment.
+
+1. **Keep the evidence.** Do not drop or restore `artex_pilot19c`: it holds
+   task 1 (held), its one model request row, its unused GET claim and the
+   connected account. Copy `logs/` to `logs/run1/` before starting anything;
+   the launchers append, they do not truncate. Keep the old binaries as
+   `bin/artex-5851f5f3` and `bin/artex-runner-5851f5f3`.
+2. **Rebuild from the latest commit**, with a clean tree:
+
+   ```
+   cd ~/ARTEX && git status --short        # empty
+   go build -tags embedui -o ~/artex-pilot-19c/bin/artex ./cmd/artex
+   go build -o ~/artex-pilot-19c/bin/artex-runner ./cmd/artex-runner
+   go version -m ~/artex-pilot-19c/bin/artex | grep -E 'vcs.revision|vcs.modified|-tags'
+   ```
+
+   `vcs.revision` must be the head commit and `vcs.modified` false. The
+   embedded UI is unchanged since the first pilot (no change under `web/`).
+   Replacing the runner binary means stopping and restarting the runner
+   (`run-runner.sh`); its code is unchanged since the first pilot, so keeping
+   the running one is also acceptable if its revision is noted.
+3. **Runner, proxy image, target.** Runner health `{"ok":true,"docker":true}`
+   and 401 without its token; the proxy image is newer than
+   `sandbox/proxy.go`; the target answers `PILOT_SYNTHETIC_BODY` at
+   `http://192.168.122.1:18080/proof`; `logs/target-access.log` is empty
+   (move any probe lines to the preflight file first). Repeat the sandbox
+   probe of the first run: target reachable through the proxy, LAN, host and
+   internet addresses refused, direct connection impossible.
+4. **Account, in an ordinary start** (`run-panel.sh ordinary`; the log says
+   no provider is configured and there is no pilot line). The session of the
+   first run has expired: the owner runs `login.sh`, which keeps the token in
+   a 0600 file. Then:
+   - `GET /api/chatgpt-plan/accounts`: the account is listed for the panel
+     user (an account owned by someone else or by no one is refused at the
+     prepare with 403), scopes include `chatgpt.tokens.use.direct` and `resource.invoke`,
+     `plan_enabled` true.
+   - Refresh: the access token has expired. Listing the models
+     (`GET /api/chatgpt-plan/accounts/{id}/models`) refreshes it; this
+     contacts OpenAI's token and model-list endpoints, not the Responses
+     endpoint, and is not a model request. Afterwards the credential's
+     expiry is in the future, its revision is higher than before, and
+     `gpt-5.6-luna` is in the list. A refresh that fails with a terminal
+     error means the owner reconnects the account in the UI; ownership is
+     never set by SQL.
+   - Stop this panel.
+5. **Pilot start** (`run-panel.sh pilot`): the log contains
+   `PLAN LIVE PILOT MODE IS ON`; the validation route answers 404; no
+   migration is applied (the database is already at 0044).
+6. **Before preparing**, in the database: task 1 still held with its reason,
+   model usage 1 of 3, GET claim unused, no row for a second task.
+7. **Prepare the new task** as in step 6 of section 4, same profile, same
+   target URL. Expect 201, a new task id (2), `started:false`,
+   `max_model_requests:3` and the confirmation phrase for that id; a second
+   prepare answers 409. Give the task's two directories to the sandbox user
+   without opening them to everyone:
+
+   ```
+   mkdir -p data/tasks/2 data/egress-audit/2 && chmod 770 data/tasks/2 data/egress-audit/2
+   setfacl -m u:110000:rwx data/tasks/2 data/egress-audit/2
+   ```
+
+   (110000 is container uid 10001 under this host's rootless mapping.)
+8. **Preflight and stop.** The ten checks of the first run, for task 2: no
+   response, tool call, admission, dispatch or hold rows; budget 3; scope
+   `192.168.122.1/32`; approval rule on `fixture_http_get` set to ask; task 1
+   unchanged; target log empty. Then wait for the owner. The consent lasts
+   one hour from the prepare.
+
+Not part of the preparation: the start call, any approval, the ordinary task
+selector (it stays off: no general provider is configured and pilot mode
+exposes only the two pilot routes).
+
+### Second pilot preparation: GO or NO-GO
+
+**GO for preparing the second pilot**, on the owner's word. This is not a
+GO for a live request.
+
+| Question | Answer |
+| --- | --- |
+| Are refused responses now explained? | Yes: header presence, media type, body format and stream start are in the log line and the hold reason, with no response content or credential (section 6). |
+| Does a response that is not a valid stream still fail closed? | Yes, before and after the content-type check (sections 6 and 7). |
+| Are tool admission and dispatch unchanged? | Yes; no change to them since section 2a, and the pilot tests pass. |
+| Were the earlier test failures explained? | Yes: two leftovers in the shared test database, both reproduced, both removed by a test-only cleanup. No product defect. |
+| Is task 1 preserved? | Yes: held, 1 of 3 requests used, GET claim unused, nothing retried. Database, logs and backup are in place. |
+| Is the cause of the first live failure known? | No. One defect that produces exactly that refusal was fixed; whether it was the cause is unproven. |
+| What can a second run cost? | At most 3 model requests and one GET of the synthetic target, as before. If the response is refused again, the run ends after one request with labels that say why. |
+
+Open before a live start, and not decided here: the owner's authorization
+for the new task id, and the use decision of section 5.

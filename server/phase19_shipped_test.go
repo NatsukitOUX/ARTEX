@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/Autumn-27/artex/db"
 	"io"
 	"net"
 	"net/http"
@@ -104,6 +105,7 @@ func (p *p19Panel) login() {
 			p.t.Fatal("the panel printed no setup token")
 		}
 		code, body = p.api("POST", "/api/auth/init", fmt.Sprintf(`{"password":%q,"setup_token":%q}`, p18aPassword, m[1]))
+		forgetShippedPanelState(p.t)
 	}
 	if code != 200 || json.Unmarshal([]byte(body), &auth) != nil || auth.Token == "" {
 		p.t.Fatalf("login: %d %s", code, body)
@@ -208,4 +210,33 @@ func TestPhase19PilotSwitchShipped(t *testing.T) {
 	if strings.Contains(on.output(), "STARTED") || strings.Contains(on.output(), "prepared for") {
 		t.Fatalf("a pilot task was prepared or started; log:\n%s", on.output())
 	}
+}
+
+// forgetShippedPanelState removes, when the test ends, what a shipped panel
+// wrote for every task into the package's shared test database.
+//
+// The admin password of first-run setup: it is stored with password version 1,
+// and every later fixture in the same process or database signs its session
+// for version 0 (signJWT) and would be answered 401 "token is invalid or
+// expired".
+//
+// The approval rule of the validation route's ARTEX-tools mode: it asks a
+// human before every Bash call of every task, and a later test whose mock
+// worker calls Bash would wait for a decision nobody gives.
+func forgetShippedPanelState(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		pg, err := db.Open(os.Getenv("ARTEX_PG_DSN"))
+		if err != nil {
+			t.Errorf("the shipped panel's state was left in the test database: %v", err)
+			return
+		}
+		defer pg.Close()
+		if _, err := pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, authPassKey, authPwdVersionKey); err != nil {
+			t.Errorf("the shipped panel's password was left in the test database: %v", err)
+		}
+		if _, err := pg.Exec(`DELETE FROM intercept_rules WHERE name=$1`, "plan validation HTTP approval (Bash)"); err != nil {
+			t.Errorf("the shipped panel's Bash approval rule was left in the test database: %v", err)
+		}
+	})
 }

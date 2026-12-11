@@ -233,3 +233,94 @@ func (b neverEnding) Read(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
+// Being read as a stream is not success. Whatever let the body in (the header,
+// or the first event of a headerless body), a malformed event, a stream that
+// ends without response.completed, an interruption and oversized input all
+// end the request with an error, and no tool call or completion is released.
+func TestProductionStreamStillFailsClosedAfterTheContentTypeCheck(t *testing.T) {
+	call := callEvents("c1", "http_get", ProductionNamespace, `{"url":"http://192.0.2.1/"}`, 0)
+	created := `{"type":"response.created","response":{"status":"in_progress"}}`
+	hugeLine := `{"type":"response.output_text.delta","delta":"` + strings.Repeat("z", 3<<20) + `"}`
+	var flood []string
+	for i := 0; i < 12; i++ {
+		flood = append(flood, `{"type":"response.created","response":{"pad":"`+strings.Repeat("p", 1<<20)+`"}}`)
+	}
+	cases := []struct {
+		name   string
+		events []string
+		raw    string // appended verbatim after the events
+		cut    bool
+	}{
+		{name: "malformed event after a valid first one", events: []string{created}, raw: "data: {\"type\":\n\n"},
+		{name: "ends without response.completed", events: append([]string{created}, call...)},
+		{name: "only the first event", events: []string{created}},
+		{name: "connection cut after the call", events: append([]string{created}, call...), cut: true},
+		{name: "connection cut inside the arguments", events: append([]string{created}, call[:2]...), cut: true},
+		{name: "one line over the parser limit", events: append(append([]string{created}, call...), hugeLine, completedEvent)},
+		{name: "stream over the total limit", events: append(append(append([]string{created}, call...), flood...), completedEvent)},
+		{name: "completed with a failed status", events: append(append([]string{created}, call...), `{"type":"response.completed","response":{"status":"failed","usage":{"input_tokens":1,"output_tokens":1}}}`)},
+	}
+	for _, contentType := range []string{"text/event-stream", ""} {
+		for _, c := range cases {
+			label := c.name + ", header " + map[bool]string{true: "present", false: "absent"}[contentType != ""]
+			t.Run(label, func(t *testing.T) {
+				logs := captureLog(t)
+				mock, client := newMockPlanRoute(t, func(_ int, _ capturedPlanRequest, w http.ResponseWriter) {
+					writeBody(w, contentType, sseBody(c.events...)+c.raw)
+					if c.cut {
+						w.(http.Flusher).Flush()
+						if hj, ok := w.(http.Hijacker); ok {
+							conn, _, _ := hj.Hijack()
+							conn.Close()
+						}
+					}
+				})
+				events, err := collect(productionProvider(t, client, nil), context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("go")}, Tools: productionTools})
+				if err == nil {
+					t.Fatal("an invalid stream was treated as a successful response")
+				}
+				e := apiError(t, err)
+				if e.BodyShape == "unexpected_content_type" || e.BodyShape == "" {
+					t.Errorf("the stream was let in, so the failure must be a stream failure: %+v", e)
+				}
+				if mock.count() != 1 {
+					t.Errorf("requests=%d, want one", mock.count())
+				}
+				for _, ev := range events {
+					if ev.Type == llm.SEToolUseStart || ev.Type == llm.SEToolInputJSON || ev.Type == llm.SEMessageStop {
+						t.Errorf("a tool call or completion was released: %+v", ev.Type)
+					}
+				}
+				if log := logs.String(); strings.Contains(log, "zzzzzzzz") || strings.Contains(log, "pppppppp") || strings.Contains(log, diagToken) || len(log) > 4096 {
+					t.Errorf("stream content in the log (%d bytes)", len(log))
+				}
+				t.Logf("kind=%s shape=%s", e.Kind, e.BodyShape)
+			})
+		}
+	}
+}
+
+// A headerless body cut before its first event is complete is refused at the
+// content-type check, with the label that says so.
+func TestProductionHeaderlessBodyCutInsideTheFirstEvent(t *testing.T) {
+	mock, client := newMockPlanRoute(t, func(_ int, _ capturedPlanRequest, w http.ResponseWriter) {
+		writeBody(w, "", `data: {"type":"response.created","response":{"instructions":"`+diagBodySecret)
+		w.(http.Flusher).Flush()
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, _, _ := hj.Hijack()
+			conn.Close()
+		}
+	})
+	events, err := collect(productionProvider(t, client, nil), context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("go")}, Tools: productionTools})
+	if err == nil || len(events) != 0 || mock.count() != 1 {
+		t.Fatalf("err=%v events=%d requests=%d", err, len(events), mock.count())
+	}
+	e := apiError(t, err)
+	if e.BodyShape != "unexpected_content_type" || e.ContentTypeHeader != "absent" || e.MediaType != "missing" || e.BodyFormat != "sse" || e.StreamStart != "line_not_terminated" {
+		t.Errorf("labels: %+v", e)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", e), diagBodySecret) {
+		t.Errorf("body text in the error: %+v", e)
+	}
+}

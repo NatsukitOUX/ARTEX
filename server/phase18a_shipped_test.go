@@ -121,6 +121,7 @@ func (sc *p17eScenario) launchShipped(cfg p17eChildConfig) *p17ePanel {
 			sc.t.Fatalf("shipped panel %d printed no setup token", p.pid)
 		}
 		code, body = sc.api(p, "POST", "/api/auth/init", fmt.Sprintf(`{"password":%q,"setup_token":%q}`, p18aPassword, m[1]))
+		forgetShippedPanelState(sc.t)
 	}
 	if code != 200 || json.Unmarshal([]byte(body), &auth) != nil || auth.Token == "" {
 		sc.t.Fatalf("shipped panel %d login: %d %s", p.pid, code, body)
