@@ -48,7 +48,7 @@ the task selector and should stay hidden.
 | 18D | `aa5537d5` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
 | 18E | `9533099b` | Per-task model request budget with a hard stop; owner extension | Shipped binary, Podman, browser, mock model |
 | 18F | `e6b243f9` | `WebFetch` withheld from every guarded task; approved out-of-scope `Bash` shown to reach nothing | Shipped binary, Podman, mock model |
-| 19 | this commit | `chatgptplan.ProductionProvider` (fixed official endpoint, OAuth token only, reasoning round trip); plan live pilot mode (one task, three requests, synthetic target, confirmed start); hold on model error | Mock only: provider unit tests, real engine with Podman, shipped binary for the switch. No live request |
+| 19 | `c34e3362` | `chatgptplan.ProductionProvider` (fixed official endpoint, OAuth token only, reasoning round trip); plan live pilot mode (one task, three requests, synthetic target, confirmed start); hold on model error | Mock only: provider unit tests, real engine with Podman, shipped binary for the switch. No live request |
 
 ## Fully implemented and validated (within the stated boundary)
 
