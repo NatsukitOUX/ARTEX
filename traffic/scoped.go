@@ -103,7 +103,7 @@ func (t *Traffic) recordScopedOwned(ctx context.Context, taskID, executionID str
 			return false, errors.New("invalid scoped exchange id")
 		}
 		u, err := url.Parse(e.URL)
-		if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.ForceQuery || !capture.QueryAdmitted(u.RawQuery) || u.Fragment != "" || u.Opaque != "" {
 			return false, errors.New("invalid scoped URL")
 		}
 		if !validHeaderName(e.Method) || e.Status < 0 || e.Status > 599 {
@@ -112,8 +112,13 @@ func (t *Traffic) recordScopedOwned(ctx context.Context, taskID, executionID str
 		if len(e.RequestBody) > MaxCaptureBody || len(e.ResponseBody) > MaxCaptureBody {
 			return false, errors.New("capture body too large")
 		}
-		if len(e.RequestBody) != 0 {
-			return false, errors.New("request bodies are not admitted to scoped evidence")
+		// A request body is stored only with a complete exchange and only
+		// when it passes the same credential screen the proxy applied.
+		if len(e.RequestBody) != 0 && (!e.Complete || !capture.BodyAdmitted(e.RequestHeaders.Get("Content-Type"), e.RequestBody)) {
+			return false, errors.New("request body is not admitted to scoped evidence")
+		}
+		if !e.Complete && u.RawQuery != "" {
+			return false, errors.New("an incomplete capture carries no query string")
 		}
 		if err := validScopedHeaders(e.RequestHeaders); err != nil {
 			return false, err

@@ -40,7 +40,8 @@ selector and should stay hidden.
 | 17F | `2f2987ae` | Authenticated operator resume and retry; operator page | Re-executed test binary; page not in a browser |
 | 18A | `a0845d4b` | Guarded workflow in the shipped `cmd/artex` (validation mode); operator page validated in a browser; consent renewal; journal guard; fail-closed call-less dispatch | Shipped binary, embedded production UI, mock model |
 | 18B | `46007358` | Owner's list of guarded tasks on the recovery page | Shipped binary, browser |
-| 18C | see `git log` | Tool admission table; ARTEX's own planner and worker tools on the guarded path; `WebFetch` withheld | Shipped binary, Podman, mock model |
+| 18C | `86febc38` | Tool admission table; ARTEX's own planner and worker tools on the guarded path; `WebFetch` withheld | Shipped binary, Podman, mock model |
+| 18D | see `git log` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
 
 ## Fully implemented and validated (within the stated boundary)
 
@@ -88,8 +89,9 @@ live inference in the whole project is Phase 2's single fixed prompt.
   chat/main agent, side questions, retest, reporting, and any sub-agent
   coordination are not journaled or continuable.
 - **Evidence.** Plaintext HTTP only; HTTPS (`CONNECT`) is not decrypted and
-  never counts as evidence. Phase 15 limits on request shape (no body, no
-  query string) should be re-checked against 17D before relying on them.
+  never counts as evidence. Since 18D a query string and a form or JSON body
+  are kept when they pass a credential screen; a request with a cookie,
+  bearer or custom header is still captured incomplete and is not proof.
   Kubernetes has no capture path.
 - **Retry.** Only sandbox-dispatched actions; one attempt per action; the
   request must be identical.
@@ -147,8 +149,9 @@ on the owner's machine, fixture-level tools, every action approved by hand.
 1. ~~**18B — operator controls**~~: done (`46007358`).
 2. ~~**18C — tool admission framework**~~: done; ARTEX's own planner and
    worker tools run on the guarded path in the shipped binary, mock model.
-3. **18D — capture completeness**: request bodies and query strings in scoped
-   capture; a decision on HTTPS evidence.
+3. ~~**18D — capture completeness**~~: done for query strings and form/JSON
+   bodies. Open: authenticated requests (headers) and HTTPS evidence, which
+   need a design decision on storing credentials and on TLS interception.
 4. **18E — production provider, offline**: request builder and stream parser
    for the real endpoint, validated against recorded fixtures only.
 5. **18F — pilot entry point and metering.**

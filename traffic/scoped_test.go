@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -232,5 +233,64 @@ func TestScopedIngestBindsExecutionFromRunnerOnly(t *testing.T) {
 	defer reopened.Close()
 	if owner, scoped, err := reopened.ScopedOwner(t.Context(), e.ID); err != nil || !scoped || owner.ExecutionID != execA {
 		t.Fatalf("owner after reopen=%+v scoped=%v err=%v", owner, scoped, err)
+	}
+}
+
+// The ingest applies the credential screen itself: it does not rely on the
+// proxy having applied it.
+func TestScopedIngestScreensQueryAndBody(t *testing.T) {
+	tr, _ := openTraffic(t)
+	n := 0
+	record := func(mut func(*capture.Exchange)) error {
+		t.Helper()
+		e := scopedFixture()
+		n++
+		e.ID = fmt.Sprintf("scoped-%032x", n)
+		mut(&e)
+		_, _, err := tr.recordScopedOwned(context.Background(), "task-a", "", e)
+		return err
+	}
+	form := func(e *capture.Exchange) {
+		e.RequestHeaders = http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}
+	}
+	if err := record(func(e *capture.Exchange) { e.URL += "?id=7&sort=name" }); err != nil {
+		t.Fatalf("clean query refused: %v", err)
+	}
+	var withQuery string
+	if err := record(func(e *capture.Exchange) {
+		e.Method, e.URL = "POST", e.URL+"?v=2"
+		form(e)
+		e.RequestBody = []byte("name=alice&text=hello")
+		withQuery = e.ID
+	}); err != nil {
+		t.Fatalf("clean body refused: %v", err)
+	}
+	req, _, err := tr.Get(withQuery)
+	if err != nil || !strings.Contains(req, "?v=2") || !strings.Contains(req, "name=alice&text=hello") {
+		t.Fatalf("stored request %q err=%v", req, err)
+	}
+	refused := map[string]func(*capture.Exchange){
+		"sensitive query":     func(e *capture.Exchange) { e.URL += "?access_token=abc" },
+		"opaque query value":  func(e *capture.Exchange) { e.URL += "?v=" + strings.Repeat("k", 40) },
+		"bare question mark":  func(e *capture.Exchange) { e.URL += "?" },
+		"sensitive form body": func(e *capture.Exchange) { form(e); e.RequestBody = []byte("password=x") },
+		"untyped body":        func(e *capture.Exchange) { e.RequestBody = []byte("name=alice") },
+		"text body": func(e *capture.Exchange) {
+			e.RequestHeaders = http.Header{"Content-Type": {"text/plain"}}
+			e.RequestBody = []byte("x")
+		},
+		"body on incomplete": func(e *capture.Exchange) {
+			form(e)
+			e.RequestBody = []byte("name=a")
+			e.Complete, e.Reason = false, "interrupted HTTP body"
+		},
+		"query on incomplete": func(e *capture.Exchange) { e.URL += "?id=7"; e.Complete, e.Reason = false, "interrupted HTTP body" },
+		"userinfo":            func(e *capture.Exchange) { e.URL = strings.Replace(e.URL, "http://", "http://u:p@", 1) },
+		"fragment":            func(e *capture.Exchange) { e.URL += "#x" },
+	}
+	for name, mut := range refused {
+		if err := record(mut); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

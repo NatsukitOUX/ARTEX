@@ -30,7 +30,7 @@ import (
 // executionCaptureProxyImage is the egress proxy image built from this tree.
 // The proxy must drain in-flight capture deliveries on SIGTERM for a capture
 // session to be sealed, which images built before Phase 17D do not.
-const executionCaptureProxyImage = "artex-egress-proxy:phase17d"
+const executionCaptureProxyImage = "artex-egress-proxy:phase18d"
 
 var podmanSecret struct {
 	once sync.Once
@@ -592,8 +592,44 @@ func TestExecutionCaptureLineagePodman(t *testing.T) {
 		t.Fatalf("finding without complete capture verified: %v", err)
 	}
 
-	// ---- 9: cancellation and revocation.
+	// ---- 8b: a request with a screened query string and form body is
+	// captured whole and can verify a finding; the stored request shows both.
 	finish(a4)
+	a5 := admit(taskA, "curl -fsS -m 20 -d 'name=alice&text=hello' '"+target.URL+"/a5?id=7&sort=name'")
+	run(a5)
+	capA5 := capturesOf(a5.receipt.ID)
+	if len(capA5) != 1 || !capA5[0].complete {
+		head, _, _ := tr.Get(capA5[0].id)
+		t.Fatalf("screened query and body were not captured as complete: %+v\nstored request:\n%s", capA5, head)
+	}
+	storedReq, _, err := tr.Get(capA5[0].id)
+	if err != nil || !strings.Contains(storedReq, "/a5?id=7&sort=name") || !strings.Contains(storedReq, "name=alice&text=hello") {
+		t.Fatalf("stored request lacks its query or body: %q %v", storedReq, err)
+	}
+	findingA5, err := recordFinding(taskA, capA5[0].id)
+	if err != nil {
+		t.Fatalf("complete query-bearing capture refused as evidence: %v", err)
+	}
+	if err := verify(findingA5.FindingID); err != nil {
+		t.Fatalf("finding on a query-bearing capture did not verify: %v", err)
+	}
+	// A credential-bearing body keeps the exchange incomplete.
+	finish(a5)
+	a6 := admit(taskA, "curl -fsS -m 20 -d 'user=a&password=hunter2' '"+target.URL+"/a6'")
+	run(a6)
+	capA6 := capturesOf(a6.receipt.ID)
+	if len(capA6) != 1 || capA6[0].complete {
+		t.Fatalf("credential-bearing body was captured as complete: %+v", capA6)
+	}
+	if leaked, _, _ := tr.Get(capA6[0].id); strings.Contains(leaked, "hunter2") {
+		t.Fatal("a refused request body was stored")
+	}
+	if _, err := recordFinding(taskA, capA6[0].id); err == nil {
+		t.Fatal("incomplete capture accepted as finding evidence")
+	}
+
+	// ---- 9: cancellation and revocation.
+	finish(a6)
 	cancelled := admit(taskA, curl("/cancelled"))
 	if receipt, err := client.CancelExecution(ctx, taskA.id, cancelled.receipt.ID); err != nil || receipt.State != "not_executed" {
 		t.Fatalf("cancel: %+v %v", receipt, err)

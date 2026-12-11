@@ -112,11 +112,17 @@ func TestPhase18CArtexToolsShipped(t *testing.T) {
 		sc.artex = true
 		p := sc.start("", "")
 		sc.decide(p, sc.waitApproval("pending"), true)
-		sc.waitFor("the goal to be met", 180e9, func() bool { s := sc.snap(); return s.Goal == "met" || s.Status == "done" })
+		sc.waitFor("the goal to be met", 180e9, func() bool { s := sc.snap(); return s.Goal == "met" && s.Status == "done" })
 		after := sc.snap()
 		sc.log("finished", after)
 		if after.Hits != 1 || after.HTTPGetIssued != 1 || len(after.Approvals) != 1 || after.Dispatches != 1 || len(after.Admissions) != 1 || after.Findings != 1 || after.Bindings != 1 || after.Goal != "met" || !after.Lineage {
 			t.Fatalf("ARTEX tools: %s", after)
+		}
+		// The request carried a query string; the capture bound to the finding
+		// is complete and keeps it (18D).
+		var complete bool
+		if err := h.pg.QueryRowContext(t.Context(), `SELECT complete FROM chatgpt_plan_execution_captures WHERE task_id=$1 ORDER BY recorded_at DESC LIMIT 1`, sc.taskID()).Scan(&complete); err != nil || !complete {
+			t.Fatalf("query-bearing capture: complete=%v err=%v", complete, err)
 		}
 		sc.stop(p)
 	})
@@ -157,7 +163,7 @@ func TestPhase18CArtexToolsShipped(t *testing.T) {
 		p2 := sc.recover(p17eChildConfig{})
 		sc.wantResumed(p2, 1)
 		sc.decide(p2, sc.waitApproval("pending"), true)
-		sc.waitFor("the goal to be met", 180e9, func() bool { s := sc.snap(); return s.Goal == "met" || s.Status == "done" })
+		sc.waitFor("the goal to be met", 180e9, func() bool { s := sc.snap(); return s.Goal == "met" && s.Status == "done" })
 		after := sc.snap()
 		sc.log("finished", after)
 		if after.Hits != 1 || after.Dispatches != 1 || after.Findings != 1 || after.Goal != "met" || !after.Lineage {

@@ -94,7 +94,7 @@ func phase16ModelDrivenPodman(t *testing.T, forwardToolUse bool) {
 	}
 	backend := sandbox.NewDockerBackend(sandbox.DockerConfig{
 		SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkerImage: sandbox.DefaultWorkerImage,
-		ProxyImage: "artex-egress-proxy:phase17d", WorkspaceRoot: filepath.Join(root, "tasks"), HostWorkspaceRoot: filepath.Join(root, "tasks"),
+		ProxyImage: "artex-egress-proxy:phase18d", WorkspaceRoot: filepath.Join(root, "tasks"), HostWorkspaceRoot: filepath.Join(root, "tasks"),
 		AuditRoot: filepath.Join(root, "egress-audit"), HostAuditRoot: filepath.Join(root, "egress-audit"),
 		TaskNetPrefix: "artex-p16-task-", EgressNet: "artex-p16-egress-net", CaptureEnabled: true,
 	})

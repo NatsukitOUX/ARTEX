@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/Autumn-27/artex/capture"
 	"io"
 	"net"
 	"net/http"
@@ -114,23 +115,49 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.RequestURI = ""
 	outReq.Header.Del("Proxy-Connection")
 	outReq.Header.Del("Proxy-Authorization")
-	var capture ScopedExchange
-	var requestBytes, responseBytes boundedCapture
+	var exchange ScopedExchange
+	var bareURL string // the captured URL without its query, used when the exchange is incomplete
+	var responseBytes boundedCapture
+	var requestBody []byte
+	var requestBodyRead bool
 	if p.Capture != nil && r.URL.Scheme == "http" {
 		id, idErr := newScopedExchangeID()
 		if idErr == nil {
 			reqHeaders, sensitive := safeCaptureHeaders(outReq.Header)
 			captureURL := *r.URL
 			captureURL.User = nil
-			captureURL.RawQuery = ""
 			captureURL.ForceQuery = false
-			capture = ScopedExchange{ID: id, Method: r.Method, URL: captureURL.String(), RequestHeaders: reqHeaders}
-			capture.Complete = !sensitive && r.URL.RawQuery == "" && r.URL.User == nil && r.ContentLength == 0
-			if !capture.Complete {
-				capture.Reason = "sensitive or nonempty request"
+			// The query string is kept only when it passes the credential
+			// screen; otherwise it is dropped and the exchange is incomplete.
+			queryKept := capture.QueryAdmitted(r.URL.RawQuery)
+			bare := captureURL
+			bare.RawQuery = ""
+			bareURL = bare.String()
+			if !queryKept {
+				captureURL.RawQuery = ""
 			}
-			if outReq.Body != nil {
-				outReq.Body = io.NopCloser(io.TeeReader(outReq.Body, &requestBytes))
+			exchange = ScopedExchange{ID: id, Method: r.Method, URL: captureURL.String(), RequestHeaders: reqHeaders}
+			exchange.Complete = !sensitive && queryKept && r.URL.User == nil
+			if !exchange.Complete {
+				exchange.Reason = "sensitive request component omitted"
+			}
+			// A request body is read whole before it is forwarded, so what is
+			// recorded is exactly what is sent, whenever the target answers.
+			// Only a body of known, bounded length is read; any other is
+			// forwarded as it is and the exchange is incomplete.
+			switch {
+			case r.ContentLength == 0 || outReq.Body == nil || outReq.Body == http.NoBody:
+			case r.ContentLength > 0 && r.ContentLength <= MaxCaptureBody:
+				buffered, readErr := io.ReadAll(io.LimitReader(outReq.Body, r.ContentLength))
+				if readErr != nil || int64(len(buffered)) != r.ContentLength {
+					http.Error(w, "request body ended early", http.StatusBadRequest)
+					return
+				}
+				requestBody, requestBodyRead = buffered, true
+				outReq.Body = io.NopCloser(bytes.NewReader(buffered))
+			default:
+				exchange.Complete = false
+				exchange.Reason = "request body not admitted to evidence"
 			}
 		}
 	}
@@ -143,11 +170,12 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
-		if capture.ID != "" {
-			capture.Complete = false
-			capture.Reason = "upstream HTTP error"
-			capture.RequestBody = nil
-			_ = p.Capture.Capture(context.WithoutCancel(r.Context()), capture)
+		if exchange.ID != "" {
+			exchange.Complete = false
+			exchange.Reason = "upstream HTTP error"
+			exchange.RequestBody = nil
+			exchange.URL = bareURL
+			_ = p.Capture.Capture(context.WithoutCancel(r.Context()), exchange)
 		}
 		p.Policy.logDecision(host, port, addr.String(), "http", "error", 0)
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -161,30 +189,38 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	var output io.Writer = w
-	if capture.ID != "" {
+	if exchange.ID != "" {
 		output = io.MultiWriter(w, &responseBytes)
 	}
 	n, copyErr := io.Copy(output, resp.Body)
-	if capture.ID != "" {
-		capture.Status = resp.StatusCode
+	if exchange.ID != "" {
+		exchange.Status = resp.StatusCode
 		var responseSensitive bool
-		capture.ResponseHeaders, responseSensitive = safeCaptureHeaders(resp.Header)
+		exchange.ResponseHeaders, responseSensitive = safeCaptureHeaders(resp.Header)
 		if responseSensitive {
-			capture.Complete = false
-			capture.Reason = "sensitive response header"
+			exchange.Complete = false
+			exchange.Reason = "sensitive response header"
 		}
-		if capture.Complete {
-			capture.RequestBody = requestBytes.Bytes()
+		if exchange.Complete && requestBodyRead {
+			// The body is kept only when it passes the credential screen.
+			if !capture.BodyAdmitted(outReq.Header.Get("Content-Type"), requestBody) {
+				exchange.Complete = false
+				exchange.Reason = "request body not admitted to evidence"
+			} else {
+				exchange.RequestBody = requestBody
+			}
 		}
-		capture.ResponseBody = responseBytes.Bytes()
-		if requestBytes.overflow || responseBytes.overflow || copyErr != nil || n != resp.ContentLength && resp.ContentLength >= 0 {
-			capture.Complete = false
-			capture.Reason = "truncated or interrupted HTTP body"
+		exchange.ResponseBody = responseBytes.Bytes()
+		if responseBytes.overflow || copyErr != nil || n != resp.ContentLength && resp.ContentLength >= 0 {
+			exchange.Complete = false
+			exchange.Reason = "truncated or interrupted HTTP body"
 		}
-		if !capture.Complete {
-			capture.RequestBody = nil
+		if !exchange.Complete {
+			// An incomplete exchange keeps neither the body nor the query.
+			exchange.RequestBody = nil
+			exchange.URL = bareURL
 		}
-		_ = p.Capture.Capture(context.WithoutCancel(r.Context()), capture)
+		_ = p.Capture.Capture(context.WithoutCancel(r.Context()), exchange)
 	}
 	p.Policy.logDecision(host, port, addr.String(), "http", "allow", n)
 }

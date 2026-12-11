@@ -31,7 +31,8 @@ func TestPhase18AProviderRestoredAfterRestart(t *testing.T) {
 	var after p17eSnap
 	for time.Now().Before(deadline) {
 		after = sc.snap()
-		if after.Goal == "met" || after.Status == "done" {
+		// The goal is met a moment before the task is marked done.
+		if after.Goal == "met" && after.Status == "done" {
 			break
 		}
 		time.Sleep(time.Second)

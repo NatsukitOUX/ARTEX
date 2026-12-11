@@ -635,3 +635,133 @@ page change in this phase).
   widen it, by design.
 - Fixture-tool validation mode is unchanged and still offers `WebFetch` to
   its agents as before; only the ARTEX-tools mode withholds it.
+
+---
+
+# Phase 18D: query strings and request bodies in scoped evidence
+
+Continuation from `86febc38`. Since Phase 15 a scoped capture was complete,
+and so usable as finding proof, only for a request with no query string and
+no body. Almost every real request has one or the other. This phase keeps
+them when they pass a credential screen. The selector decision is unchanged:
+**NO-GO**.
+
+## What changed
+
+- `capture/screen.go`:
+  - `QueryAdmitted`: a query string of at most 4096 bytes whose parameter
+    names do not suggest a credential (`pass`, `token`, `key`, `auth`,
+    `secret`, `session`, `sig`, `code`, `csrf`, ... as substrings) and whose
+    values are not a JWT, an authorization scheme, or an unbroken token of 32
+    characters or more.
+  - `BodyAdmitted`: a body of at most 64 KiB that is
+    `application/x-www-form-urlencoded` or `application/json`, screened the
+    same way (JSON at any depth up to 32). Any other content type is refused,
+    because nothing can be said about what it holds.
+- `sandbox/proxy.go`: the proxy keeps the query and the body in the exchange
+  when both pass; otherwise it drops both, as before, and the exchange is
+  incomplete with a reason. An incomplete exchange never carries a query or a
+  body. What is sent to the target is never changed.
+- A request body is read whole by the proxy before it is forwarded, and only
+  when its length is declared and at most 64 KiB. A body of unknown length
+  (chunked) or a larger one is forwarded untouched and the exchange is
+  incomplete. A body shorter than its declared length is answered with 400
+  and not forwarded.
+- `traffic/scoped.go`: the panel's ingest applies the same screen itself and
+  refuses an exchange whose query or body does not pass, a body or query on
+  an incomplete exchange, user information, a fragment, and a bare `?`.
+- Request headers are unchanged: still the narrow allowlist, and any other
+  header (`Authorization`, `Cookie`, custom headers) still makes the exchange
+  incomplete.
+- Egress proxy image for the tests: `artex-egress-proxy:phase18d`, built from
+  this tree with `Dockerfile.egress-proxy`.
+
+The rule that an incomplete exchange is never finding proof is untouched.
+The change widens what can be captured whole; it does not accept anything
+that was dropped.
+
+## Validation
+
+- `capture/screen_test.go`: admitted and refused queries and bodies.
+- `sandbox/capture_request_parts_test.go`
+  (`TestScopedProxyKeepsScreenedQueryAndBody`): five requests kept whole
+  (GET with query, an SQL-injection-style probe value, form POST, JSON POST
+  with query, JSON PUT); eight dropped (password and `code` in the query, an
+  opaque 40-character value, credential in form and JSON bodies, `text/plain`,
+  multipart, a body over 64 KiB), each with no `?` and no body in the stored
+  exchange; the target still received every request unchanged.
+- `traffic/scoped_test.go` (`TestScopedIngestScreensQueryAndBody`): the
+  ingest accepts a screened query and body and shows them in the stored
+  request, and refuses ten forged exchanges.
+- `sandbox/execution_capture_podman_test.go`
+  (`TestExecutionCaptureLineagePodman`, real Podman, runner and proxy
+  container): `curl -d 'name=alice&text=hello' '.../a5?id=7&sort=name'` is
+  captured complete, the stored request shows query and body, and a finding
+  bound to it verifies through the lineage gate; `-d 'user=a&password=...'`
+  is incomplete, its body is not stored, and it is refused as evidence. The
+  existing `?secret=1` case is still incomplete.
+- The shipped-binary ARTEX-tools scenario now requests
+  `...?id=7&view=full` and still ends with a complete bound capture and the
+  goal met.
+
+## Defect found by the regression run and fixed
+
+The first version recorded the body through a tee on the outgoing stream. A
+target that answers before it has read the request lets the proxy finish
+while the body is still being sent, so the recorded body could be partial:
+`TestExecutionCaptureLineagePodman` failed in the first full run with an
+incomplete capture for the form POST. A partial body recorded as the request
+would have been wrong evidence. The proxy now reads the body first (above).
+`TestScopedProxyRecordsBodyWhenTargetAnswersEarly` (200 requests to a target
+that never reads the body, under `-race`) and
+`TestScopedProxyDoesNotRecordChunkedBody` cover it; the Podman test then
+passed five times in a row before the regression was repeated from the start.
+
+## Regression results
+
+Second full sequence, after the fix above, each suite on a fresh database.
+
+| Suite | Result |
+| --- | --- |
+| Frontend type check, lint, all `test:*` scripts, production build | pass |
+| Go build (plain and `embedui`), `go vet` of every package | pass |
+| gofmt | every file of this phase clean; the one file noted in 18A is unchanged |
+| `go test ./server` | pass, 270 s |
+| `go test ./db` | pass, 290 s |
+| `./agent ./intercept ./guard ./evidence ./traffic` (PostgreSQL) | pass |
+| All other packages, no database (includes `./capture`, `./chatgptplan`) | pass |
+| Race: small packages (includes `./sandbox`, `./traffic`), `./db`, `./agent`, `./server` | pass |
+| Sandbox, Podman, proxy image `phase18d` | 153 pass, 0 fail, 2 skipped (Kubernetes) |
+| Model-driven, Podman | pass |
+| Restart harness, re-executed test binary | 23 pass, 0 fail |
+| Restart harness, shipped binary | 26 pass, **1 fail** in the full sequence; 27 pass, 0 fail when repeated after the test fix below |
+| Panel container SIGKILL | pass |
+
+The one failure was `TestPhase18AProviderRestoredAfterRestart`: the task had
+its goal met and every count correct, and the test read the task status in
+the moment before it was marked done. The test stopped waiting as soon as
+the goal was met *or* the task was done; it now waits for both (the same
+condition was corrected in the three 18C scenarios). No product code changed
+for it. The shipped-binary harness was then run again in full: 27 pass.
+The first full sequence of this phase had one other failure, the defect
+described above.
+
+Not run: Kubernetes sandbox tests, any live-model test, a browser run (no
+page change in this phase).
+
+## Known limits
+
+- The screen is by name and shape. It errs toward dropping: `keyword=`,
+  `page_code=` or a 32-character hash as a value make the exchange
+  incomplete. It cannot recognise a secret under an innocent name with a
+  short value; such a value would be stored in the panel's traffic store,
+  where the model's own command (which contains it) is already stored in the
+  tool-call journal.
+- Request headers outside the allowlist still make an exchange incomplete,
+  so an authenticated request (cookie or bearer) is still not finding proof.
+  This is the main remaining evidence limit for real targets, together with
+  HTTPS.
+- HTTPS is unchanged: `CONNECT` is not decrypted and never counts as
+  evidence. No decision on HTTPS evidence was taken in this phase.
+- Multipart, XML and plain-text bodies are not admitted.
+- Kubernetes still has no capture path.

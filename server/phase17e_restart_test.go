@@ -563,7 +563,7 @@ func (sc *p17eScenario) startRunner() int {
 	cmd := exec.Command(sc.h.runnerBinary)
 	cmd.Env = append(os.Environ(), "ARTEX_RUNNER_ADDR="+sc.runnerAddr, "ARTEX_RUNNER_TOKEN="+p17eRunnerToken, "ARTEX_RUNNER_BACKEND=docker",
 		"DOCKER_HOST=unix://"+os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), "ARTEX_WORKER_IMAGE="+sandbox.DefaultWorkerImage,
-		"ARTEX_EGRESS_PROXY_IMAGE=artex-egress-proxy:phase17d",
+		"ARTEX_EGRESS_PROXY_IMAGE=artex-egress-proxy:phase18d",
 		"ARTEX_WORKSPACE_ROOT="+filepath.Join(sc.root, "tasks"), "ARTEX_HOST_WORKSPACE_ROOT="+filepath.Join(sc.root, "tasks"),
 		"ARTEX_AUDIT_ROOT="+filepath.Join(sc.root, "egress-audit"), "ARTEX_HOST_AUDIT_ROOT="+filepath.Join(sc.root, "egress-audit"),
 		"ARTEX_RUNNER_EXECUTION_DB="+filepath.Join(sc.root, "ledger", "executions.sqlite"),
@@ -705,7 +705,7 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 			// re-executed test panel ignores them.
 			name, args = "fixture_http_get", fmt.Sprintf(`{"url":%q}`, sc.h.targetURL+sc.path)
 			if sc.artex {
-				name, args = "Bash", fmt.Sprintf(`{"command":%q,"description":"Request the isolated endpoint"}`, "curl -fsS --max-time 60 "+sc.h.targetURL+sc.path)
+				name, args = "Bash", fmt.Sprintf(`{"command":%q,"description":"Request the isolated endpoint"}`, "curl -fsS --max-time 60 '"+sc.h.targetURL+sc.path+"?id=7&view=full'")
 			}
 			sc.mockMu.Lock()
 			sc.httpGet++
