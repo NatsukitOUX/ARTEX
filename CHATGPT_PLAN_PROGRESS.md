@@ -52,6 +52,7 @@ the task selector and should stay hidden.
 | 19 | `c34e3362` | `chatgptplan.ProductionProvider` (fixed official endpoint, OAuth token only, reasoning round trip); plan live pilot mode (one task, three requests, synthetic target, confirmed start); hold on model error | Mock only: provider unit tests, real engine with Podman, shipped binary for the switch. No live request |
 | 19 hardening | `7c7f8390` | Pilot task record and single GET claim (migration 0044); pilot tool takes only the approved URL; gate at the sandbox dispatch; admission trigger | Database, dispatch-level, Podman end to end, shipped binary. No live request |
 | 19C | `14df6e4a` | First supervised live request (one of three, failed: HTTP 200 refused as `unexpected_content_type`, task held, no tool, target not contacted); refused 200 responses now classified in the log and the hold reason; first event of a headerless stream no longer limited to 4096 bytes | **Live**: one request. Diagnostics: offline, real engine with Podman |
+| 19C follow-up | `910afb2d` | Stream failures after the content-type check tested (no code change needed); the 73 token failures and a later hang of the full server suite with the Podman variables traced to two leftovers of the shipped-binary tests in the shared test database (admin password, global `Bash` approval rule), both removed by a test-only cleanup; second pilot preparation procedure and GO for preparing it (`PHASE19_VALIDATION.md` section 7). No live request, no new task |
 
 ## Fully implemented and validated (within the stated boundary)
 
