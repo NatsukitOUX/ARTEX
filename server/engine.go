@@ -100,6 +100,10 @@ type Engine struct {
 	// Plan task this process owns, or nil. Wired by the server.
 	planContinuation func(taskID string) *agent.Continuation
 
+	// planBlock records why a guarded task cannot continue, holds it and
+	// pauses it. Wired by the server.
+	planBlock func(taskID, intentID int64, toolUseID, executionID, classification, reason string)
+
 	guardedSessionVersion func() int64
 	statefulGuardOnce     sync.Once
 	statefulGuard         *intercept.StatefulTargetGuard
@@ -245,6 +249,15 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 			}
 			call := agent.ContinuationCallFrom(callCtx)
 			if call == nil {
+				// A guarded task dispatches only from a journaled tool call. Refuse
+				// before the action journal is written, so no row is consumed.
+				guarded, err := pg.IsChatGPTPlanTask(callCtx, tid)
+				if err != nil {
+					return err
+				}
+				if guarded {
+					return e.refuseUnjournaledPlanDispatch(tid, run.IntentID, agent.SandboxToolUseFrom(callCtx))
+				}
 				return pg.MarkChatGPTPlanSandboxDispatch(callCtx, tid, run.TaskID, run.ExplorationID, run.IntentID)
 			}
 			// The journal row and the stored tool call are linked in one

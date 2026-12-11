@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -98,6 +99,11 @@ type planRecoveryView struct {
 	Blocks          []db.ChatGPTPlanRecoveryBlock    `json:"recovery_blocks"`
 	Claims          []db.ChatGPTPlanResumeClaim      `json:"claims"`
 	Decisions       []db.ChatGPTPlanOperatorDecision `json:"operator_decisions"`
+	// Consent is the state of the task's consent for this login session;
+	// ConsentRenewable is false once it is revoked.
+	Consent          db.ChatGPTPlanConsentState     `json:"consent"`
+	ConsentRenewable bool                           `json:"consent_renewable"`
+	ConsentRenewals  []db.ChatGPTPlanConsentRenewal `json:"consent_renewals"`
 }
 
 // planTaskStopped reports whether the task is paused in this process, so that
@@ -164,7 +170,8 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		}
 		view.ResumeBlocked = append(view.ResumeBlocked, report.Blocked...)
 	}
-	if own := s.planOwned.get(taskID); own == nil || !s.planProviderBound(own) {
+	// In plan validation mode the resume decision itself binds the provider.
+	if own := s.planOwned.get(taskID); s.planValidation == nil && (own == nil || !s.planProviderBound(own)) {
 		view.ResumeBlocked = append(view.ResumeBlocked, "this panel process has no guarded Plan provider for the task")
 	}
 	view.ResumeBlocked = append(view.ResumeBlocked, taskBlocked...)
@@ -184,6 +191,13 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		return view, err
 	}
 	if view.Decisions, err = pg.ChatGPTPlanOperatorDecisions(ctx, taskID); err != nil {
+		return view, err
+	}
+	if view.Consent, err = pg.ChatGPTPlanTaskConsent(ctx, taskID, actor, s.pwdVersion.Load()); err != nil {
+		return view, err
+	}
+	view.ConsentRenewable = view.Consent.State != "revoked"
+	if view.ConsentRenewals, err = pg.ChatGPTPlanConsentRenewals(ctx, taskID); err != nil {
 		return view, err
 	}
 	unresolved := map[int64]int{}
@@ -478,6 +492,22 @@ func (s *Server) chatgptPlanOperatorResume(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 403, "Forbidden")
 		return
 	}
+	// In plan validation mode the operator's authenticated request is what
+	// gives this process the task's guarded provider. Outside it there is none,
+	// and the resume below refuses.
+	if s.planValidation != nil {
+		if err := s.bindPlanValidation(r, runID, d.taskID); err != nil {
+			detail := "the guarded provider could not be bound: " + err.Error()
+			switch {
+			case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
+				detail = "consent for this task is revoked, expired, or belongs to another login session"
+			case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
+				detail = "another panel process owns the task: " + err.Error()
+			}
+			d.finish(w, 409, "blocked", detail, map[string]any{"report": PlanReconciliation{TaskID: d.taskID}})
+			return
+		}
+	}
 	report, err := s.resumeGuardedPlanTask(r, runID, d.taskID)
 	out := map[string]any{"report": report}
 	switch {
@@ -495,6 +525,58 @@ func (s *Server) chatgptPlanOperatorResume(w http.ResponseWriter, r *http.Reques
 		d.finish(w, 409, "blocked", detail, out)
 	default:
 		d.finish(w, 409, "blocked", "the task was not resumed: "+err.Error(), out)
+	}
+}
+
+// chatgptPlanRenewConsent records a fresh consent of the task's owner for a
+// guarded task whose consent expired or belongs to an earlier login session.
+// It changes the authorization's expiry and session version and nothing else:
+// no hold is released, no call is reconciled, no process gains or loses the
+// task, and nothing runs. The task continues only through a resume decision.
+func (s *Server) chatgptPlanRenewConsent(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Consent       bool   `json:"consent"`
+		Justification string `json:"justification"`
+	}
+	if !decodePlanDecision(w, r, &body) {
+		return
+	}
+	pg := s.planDB(w)
+	if pg == nil {
+		return
+	}
+	taskID, ok := planOperatorTask(w, r)
+	if !ok {
+		return
+	}
+	actor := s.approver(r)
+	if actor == "" {
+		writeErr(w, 401, "Unauthorized")
+		return
+	}
+	if _, err := pg.ChatGPTPlanTaskOwner(r.Context(), taskID, actor); err != nil {
+		if errors.Is(err, db.ErrChatGPTPlanRunUnauthorized) {
+			writeErr(w, 403, "Forbidden")
+		} else {
+			writeErr(w, 503, errDataSourceUnavailable)
+		}
+		return
+	}
+	why := strings.TrimSpace(body.Justification)
+	if !body.Consent || why == "" || len(why) > 4096 {
+		writeErr(w, 400, "explicit consent with a justification is required")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	renewal, err := pg.RenewChatGPTPlanTaskConsent(r.Context(), taskID, actor, s.pwdVersion.Load(), true, why, time.Now().Add(time.Hour))
+	switch {
+	case err == nil:
+		log.Printf("[plan] task %d: consent renewed by %s until %s", taskID, actor, renewal.ExpiresAt.UTC().Format(time.RFC3339))
+		writeJSON(w, 200, map[string]any{"outcome": "accepted", "renewal": renewal})
+	case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
+		writeJSON(w, 409, map[string]any{"outcome": "refused", "detail": "consent for this task cannot be renewed: it is revoked, already current for this login session, or its account or model profile is no longer usable"})
+	default:
+		writeErr(w, 503, errDataSourceUnavailable)
 	}
 }
 

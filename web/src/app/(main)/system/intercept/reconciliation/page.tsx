@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { apiFetch } from "@/lib/api-fetch";
-import { callKind, callKindLabel, receiptText, resumeRequest, retryRequest, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
+import { callKind, callKindLabel, consentKind, consentLabel, consentRequest, errorText, receiptText, resumeRequest, retryRequest, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
 
 type Assessment = { actor: string; outcome: string; justification: string; decided_at: string };
 type Action = { intent_id: number; first_dispatched_at: string; execution_state: string; assessment: Assessment | null };
@@ -13,8 +13,8 @@ async function request<T>(path: string, body?: object): Promise<T> {
   const response = await apiFetch(path, body ? {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   } : undefined);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  const data: unknown = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(errorText(response.status, data));
   return data as T;
 }
 
@@ -68,7 +68,12 @@ function RecoveryCallCard({ taskID, call, reload }: { taskID: number; call: Reco
     if (!body) return;
     setBusy(true); setError("");
     try { await request(`/chatgpt-plan/tasks/${taskID}/recovery/retry`, body); }
-    catch (e) { setError(e instanceof Error ? e.message : "Unable to record the retry decision"); }
+    catch (e) {
+      // A refused decision is not carried over to what is shown next: the
+      // operator reviews the refreshed records and decides again.
+      setError(e instanceof Error ? e.message : "Unable to record the retry decision");
+      setAcknowledged(false); setConsent(false);
+    }
     finally { setBusy(false); await reload(); }
   }
   const evidence = call.evidence;
@@ -97,6 +102,40 @@ function RecoveryCallCard({ taskID, call, reload }: { taskID: number; call: Reco
   </section>;
 }
 
+function Consent({ view, reload }: { view: RecoveryView; reload: () => Promise<void> }) {
+  const kind = consentKind(view);
+  const [justification, setJustification] = React.useState("");
+  const [consent, setConsent] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const body = consentRequest(view, { justification, consent });
+  const renewable = view.consent_renewable === true && (kind === "expired" || kind === "other_session");
+  async function renew() {
+    if (!body) return;
+    setBusy(true); setError("");
+    try { await request(`/chatgpt-plan/tasks/${view.task_id}/recovery/consent`, body); setJustification(""); setConsent(false); }
+    catch (e) { setError(e instanceof Error ? e.message : "Unable to renew consent"); }
+    finally { setBusy(false); await reload(); }
+  }
+  const renewals = view.consent_renewals ?? [];
+  return <div className="space-y-2 rounded border p-4" data-consent={kind}>
+    <h3 className="font-semibold">Consent</h3>
+    <p><strong>{consentLabel[kind]}</strong>{view.consent?.expires_at && kind !== "revoked" ? ` · ${kind === "current" ? "expires" : "expiry"} ${view.consent.expires_at}` : ""}</p>
+    {renewable && <>
+      <p>Renewing consent changes only its expiry and login session. It does not resume the task, release a hold, run or retry anything, or change which account, model, scope or execution the task is bound to.</p>
+      <label className="block">Justification
+        <textarea className="mt-1 block w-full rounded border p-2" maxLength={3000} value={justification} onChange={(e) => setJustification(e.target.value)} disabled={busy} />
+      </label>
+      <label className="block"><input type="checkbox" className="mr-2" checked={consent} onChange={(e) => setConsent(e.target.checked)} disabled={busy} />I consent again to this task under my current login session and its recorded scope.</label>
+      <Button disabled={busy || !body} onClick={renew}>Renew consent</Button>
+    </>}
+    {error && <p role="alert">{error}</p>}
+    {renewals.length > 0 && <details><summary>Consent renewals ({renewals.length})</summary>
+      <ul>{renewals.map((r) => <li key={r.id} className="whitespace-pre-wrap">{r.renewed_at} · {r.actor_subject} · until {r.expires_at} — {r.justification}</li>)}</ul>
+    </details>}
+  </div>;
+}
+
 function Recovery({ view, reload }: { view: RecoveryView; reload: () => Promise<void> }) {
   const [justification, setJustification] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -112,7 +151,8 @@ function Recovery({ view, reload }: { view: RecoveryView; reload: () => Promise<
   const calls = view.calls ?? [];
   return <section className="space-y-3">
     <h2 className="font-semibold">Guarded recovery</h2>
-    <p>Task is {view.paused ? "paused" : "running"}, {view.held ? "held for recovery" : "not held"}; owned by {view.owner.replace("_", " ")}.</p>
+    <p>Task is {view.paused ? "paused" : "not paused in this panel process"}, {view.held ? "held for recovery" : "not held"}; owned by {view.owner.replace("_", " ")}.</p>
+    <Consent view={view} reload={reload} />
     {calls.length === 0 && <p>No suspended or uncertain tool call is recorded.</p>}
     {calls.map((call) => <RecoveryCallCard key={`${call.response_id}:${call.tool_use_id}`} taskID={view.task_id} call={call} reload={reload} />)}
     <div className="space-y-2 rounded border p-4">
@@ -138,13 +178,18 @@ export default function ReconciliationPage() {
   const [recovery, setRecovery] = React.useState<RecoveryView | null>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const load = async (id: string) => {
-    setBusy(true); setError(""); setReview(null); setRecovery(null);
+  // refresh keeps the task on screen while its records are read again, so the
+  // outcome of a decision (a refusal above all) stays next to what it concerned.
+  // If the records cannot be read, nothing stale is left to decide on.
+  const load = async (id: string, refresh = false) => {
+    setBusy(true); setError("");
+    if (!refresh) { setReview(null); setRecovery(null); }
     try {
-      setReview(await request<Review>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/actions`));
-      setRecovery(await request<RecoveryView>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/recovery`));
+      const nextReview = await request<Review>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/actions`);
+      const nextRecovery = await request<RecoveryView>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/recovery`);
+      setReview(nextReview); setRecovery(nextRecovery);
     }
-    catch (e) { setError(e instanceof Error ? e.message : "Unable to load task"); }
+    catch (e) { setReview(null); setRecovery(null); setError(e instanceof Error ? e.message : "Unable to load task"); }
     finally { setBusy(false); }
   };
   return <main className="space-y-4 p-6">
@@ -158,9 +203,9 @@ export default function ReconciliationPage() {
     {review && <>
       <h2 className="font-semibold">Task {review.task_id}</h2>
       <p>{review.blocked_reason}</p>
-      {recovery && <Recovery view={recovery} reload={() => load(String(review.task_id))} />}
+      {recovery && <Recovery view={recovery} reload={() => load(String(review.task_id), true)} />}
       {review.actions.length === 0 && <p>No sandbox dispatch was recorded. Any persisted approval remains a separate decision.</p>}
-      {review.actions.map((action) => <ActionAssessment key={`${review.task_id}:${action.intent_id}`} taskID={review.task_id} action={action} reload={() => load(String(review.task_id))} />)}
+      {review.actions.map((action) => <ActionAssessment key={`${review.task_id}:${action.intent_id}`} taskID={review.task_id} action={action} reload={() => load(String(review.task_id), true)} />)}
       <p>The records below belong to this task. ARTEX has not established which execution produced each exchange.</p>
       <p>Runner receipts distinguish reserved, started (uncertain), completed commands, and cancelled before execution. Command completion alone does not prove an external effect or authorize retry.</p>
       <details><summary>Durable runner receipts</summary><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(review.runner_receipts, null, 2)}</pre></details>

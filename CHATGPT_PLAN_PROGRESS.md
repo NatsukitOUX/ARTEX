@@ -1,0 +1,154 @@
+# ChatGPT Plan integration: progress and remaining work
+
+Branch `feature/chatgpt-plan-provider`. This document summarizes the phase
+reports (`PHASE4_VALIDATION.md` … `PHASE18_VALIDATION.md`); those remain the
+evidence. Where the two disagree, the phase report for the phase in question
+is right.
+
+## Short answer
+
+ARTEX can sign in to a ChatGPT account, list its models and send one fixed
+harmless prompt. Separately, ARTEX can run a complete guarded task (planner,
+worker, human approval, sandbox, scoped capture, finding, proof, restart
+recovery, operator retry) **against a mock model with fixture tools**. The two
+halves are not connected: there is no provider that sends ARTEX's real agent
+requests to the real ChatGPT Plan endpoint, and none of ARTEX's ordinary tools
+are admitted to the guarded path. The provider is hidden from the task
+selector and should stay hidden.
+
+## What exists, by phase
+
+| Phase | Commit(s) | What it added | Evidence type |
+| --- | --- | --- | --- |
+| 1 | `891905cb` | ChatGPT Plan OAuth connection (PKCE, token storage encrypted at rest, revoke) | Unit tests; the sign-in used for the Phase 2 live request |
+| 2 | `3b6092e9`, `0c8aebae` | Model catalog (`GET /v1/models`) and a standalone Responses test | **Live**: one consented `Say exactly OK.` request |
+| 3 | `0759c902` | Local OAuth model profiles, kept out of `llm_profiles`, selectors and failover | Unit tests |
+| 4 | `ae41e428` | Controlled local validation of egress, approval, scope controls | Synthetic fixtures |
+| 5 | `894ce71c` | Feasibility: dedicated Responses provider chosen over Codex app-server | Document review |
+| 6 | `1e5fcb57` | `chatgptplan.CompatibilityProvider` prototype: Norma request → plan request shape, fail closed | Mock |
+| 7 | `9bbbff3e` | Durable per-run authorization (consent, owner, session); sequential tool-call streams | Mock |
+| 8 | `a0be03d7` | Norma output-cap incompatibility resolved for the mock contract | Mock |
+| 9 | `3010d07b` | Real `Engine.Run`, `Planner.Plan`, `Worker.Execute` driven by the adapter | Mock model, real engine |
+| 10 | `73bc1b71` | Run bound to exactly one task; approval lifecycle | Mock; full chain did not pass |
+| 11 | `9b1b71b6` | Rootless Podman worker tmpfs fix, isolation unchanged | Real Podman |
+| 12–14 | `baafe76a`, `319b1c75`, `95284b01` | Recording-chain investigation; upstream TLS verification; design B chosen | Probes and design |
+| 15 | `8c97dd1a` | Task proxy captures plaintext HTTP and submits it to an authenticated central ingress | Real Podman, synthetic target |
+| 16 | `2c7635f7` | One complete mock-model task through every component; pre-dispatch action journal | Mock model, real everything else |
+| 17A–C | `df09b2cd`, `2f9657e2`, `5007af5d` | Recovery holds, operator assessments, durable runner execution receipts, immutable task identity, verification gate | Real processes |
+| 17D | `a34fdba7` | Captures bound to runner executions; finding gate opens only on full lineage | Real Podman |
+| 17E | `b73e79cc` | Durable continuation journal; six panel-restart checkpoints | Re-executed test binary |
+| 17F | `2f2987ae` | Authenticated operator resume and retry; operator page | Re-executed test binary; page not in a browser |
+| 18A | this commit | Guarded workflow in the shipped `cmd/artex` (validation mode); operator page validated in a browser; consent renewal; journal guard; fail-closed call-less dispatch | Shipped binary, embedded production UI, mock model |
+
+## Fully implemented and validated (within the stated boundary)
+
+These hold for a guarded task with the mock model and fixture tools, on
+PostgreSQL with the runner and rootless Podman:
+
+- Consent: per-run, per-task, owner- and session-bound, one hour, revocable,
+  renewable by the owner; checked at every model request and every boundary.
+- Immutable task identity (account, profile, model) and exclusive ownership
+  of a task by one panel process.
+- Human approval of each sandbox action; a restart never re-requests or loses
+  an approval, and an automatic decision is never taken for a human one.
+- Sandbox execution with a durable runner receipt per execution; an execution
+  is never started twice.
+- Default-deny egress per task scope; scope changes refuse a retry.
+- Scoped capture of plaintext HTTP bound to the execution that produced it;
+  a finding is verified only with complete lineage.
+- Restart at six checkpoints of a tool call plus seven further scenarios;
+  uncertain outcomes hold the task.
+- Operator resume, retry as a new linked attempt, assessment, consent renewal;
+  all authenticated, owner-only, audited, and enforced server-side.
+- Action journal that the database refuses to change or delete.
+- The same, run by the shipped binary with the embedded production frontend.
+
+## Tested only with mock OpenAI responses
+
+Everything about the agent loop. Specifically never run against the real
+endpoint: tool-call request and response shapes, multi-turn history replay,
+streaming behaviour and partial streams, usage accounting, rate limits and
+quota errors, token refresh in the middle of a task, model refusals, and how
+a real model behaves when a call is blocked, replayed or retried. The only
+live inference in the whole project is Phase 2's single fixed prompt.
+
+## ARTEX features unsupported or untested on the guarded path
+
+- **Tools.** Only `fixture_add_intent`, `fixture_prove_goal`,
+  `fixture_traffic_search`, `fixture_report_finding`, `fixture_http_get`
+  (plus a small local graph set). Not admitted: shell (`Bash`, `shell_*`),
+  file tools, browser, `WebFetch`/`WebSearch`, MCP servers, skills, custom
+  tools, deferred tools via `ExecuteExtraTool`, scanners and the image's
+  security tooling, background tasks.
+- **Agents.** Planner and worker only. Goal decomposition (`agent/goals.go`),
+  chat/main agent, side questions, retest, reporting, and any sub-agent
+  coordination are not journaled or continuable.
+- **Evidence.** Plaintext HTTP only; HTTPS (`CONNECT`) is not decrypted and
+  never counts as evidence. Phase 15 limits on request shape (no body, no
+  query string) should be re-checked against 17D before relying on them.
+  Kubernetes has no capture path.
+- **Retry.** Only sandbox-dispatched actions; one attempt per action; the
+  request must be identical.
+- **Conversation.** After a retry or a provider failure the original worker
+  conversation ends; the model continues through a new intent.
+- **Operator UI.** One page, loaded by task id; no list of held tasks; English
+  only; approvals page not part of the validation.
+- **Deployment.** Root-started panel with privilege drop, release image, TLS,
+  Kubernetes, pooled PostgreSQL connections.
+
+## What prevents using a ChatGPT Plus subscription with the full agent system
+
+In order of how hard a blocker each is:
+
+1. **There is no production provider.** `CompatibilityProvider` accepts only
+   `http://127.0.0.1:<port>/v1/responses`. A provider for the real endpoint
+   must be written and validated against it, including the documented preview
+   limits (input array, `store:false`, `stream:true`, namespaced function
+   tools, no hosted tools, stop instead of switching billing path).
+2. **The real tools are not admitted.** Each ARTEX tool needs a continuation
+   classification (replay-safe, dispatch-journaled, or never-continue), an
+   approval rule, and evidence semantics before the guarded path may offer it.
+   This is the bulk of the remaining engineering.
+3. **Authorization scope.** The database accepts only the
+   `synthetic_local_fixture` scope, and guarded tasks are created only by the
+   validation route. A real consent flow, bound to a real account and to a
+   scope a human approved for real targets, does not exist.
+4. **Budget and quota.** Subscription usage is not metered per task; Phase 8
+   resolved the request-cap shape for the mock only.
+5. **Evidence over HTTPS.** Real targets are HTTPS; findings could not be
+   verified through the lineage gate.
+6. **Terms and policy.** Whether autonomous security testing is a permitted
+   use of plan-based access under OpenAI's current terms, and target
+   authorization for each engagement, are decisions for the account owner,
+   not something code settles. Phase 4 and 5 quote the then-current public
+   guidance; it must be re-read before any live use.
+
+## Before a restricted local pilot
+
+A pilot here means: the owner's own account, a live model, a synthetic target
+on the owner's machine, fixture-level tools, every action approved by hand.
+
+1. Production-endpoint provider behind an explicit start-time switch, with a
+   recorded-response conformance suite and a single supervised live smoke run.
+2. A non-validation way to create one guarded task with real consent, still
+   limited to non-public target addresses.
+3. Subscription usage metering and a hard per-task stop.
+4. Live failure handling: 401/refresh, 429, partial stream, mid-task revoke.
+5. Operator list of held tasks, so recovery does not depend on knowing an id.
+6. A written pilot procedure and a go/no-go review of the phase reports.
+
+## Next milestones, in priority order
+
+1. **18B — operator controls**: list of guarded tasks needing a decision;
+   pending approvals of a task on the recovery page.
+2. **18C — tool admission framework**: a per-tool continuation policy table
+   and the first real read-only tools on the guarded path, mock model.
+3. **18D — capture completeness**: request bodies and query strings in scoped
+   capture; a decision on HTTPS evidence.
+4. **18E — production provider, offline**: request builder and stream parser
+   for the real endpoint, validated against recorded fixtures only.
+5. **18F — pilot entry point and metering.**
+6. **Live smoke run**, by the owner, after a review.
+
+Milestones completed after this document was first written are recorded at
+the end of `PHASE18_VALIDATION.md` and in later phase reports.

@@ -1,9 +1,10 @@
-// Package faultpoint names the places where a test may stop the process.
+// Package faultpoint names the places where a harness may stop the process.
 //
-// Production code calls Hit at a boundary; nothing happens unless a test has
-// installed a handler with Set. No environment variable, flag, file or request
-// can install one: the only caller of Set is test code, which is not compiled
-// into any ARTEX binary.
+// Production code calls Hit at a boundary; nothing happens unless a handler is
+// installed. Tests install one with Set. The shipped panel installs one only
+// in plan validation mode (server.PlanValidationFromEnv), which is switched on
+// by the process environment at start and by nothing else: no flag, file,
+// setting or request can install a handler in a running process.
 package faultpoint
 
 import "sync/atomic"
@@ -43,4 +44,16 @@ func Hit(name, detail string) {
 	if h := handler.Load(); h != nil {
 		(*h)(name, detail)
 	}
+}
+
+// Install is Set for the panel's plan validation mode.
+func Install(h func(name, detail string)) { Set(h) }
+
+// Known reports whether name is one of the declared faultpoints.
+func Known(name string) bool {
+	switch name {
+	case PlanBeforeApproval, PlanApprovalPending, PlanAdmitted, PlanExecutionReturned, PlanToolExecuted, PlanToolCompleted:
+		return true
+	}
+	return false
 }

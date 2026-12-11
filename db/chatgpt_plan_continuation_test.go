@@ -303,6 +303,18 @@ VALUES(($1::bigint)::text,$2,'{}','fixture','pending',jsonb_build_object('run_id
 	pending("call_1", "other", digest, "exact")                       // other tool
 	pending("call_9", "http", digest, "exact")                        // other call
 	pending("call_1", "http", digest, "inferred")                     // not exactly correlated
+	// Records of automatic decisions on this very call are not its approval:
+	// the target gate's scope grant, an allow rule, the model judge.
+	for _, by := range []string{"system", "rule", "model"} {
+		if _, err := d.Exec(`INSERT INTO intercept_pending(task_id,tool_name,tool_input,reason,status,decided_at,decision_source,decided_by,audit)
+VALUES(($1::bigint)::text,'http','{}','automatic','allowed',now(),'target',$2,jsonb_build_object('run_id',$3::text,'tool_use_id','call_1','input_digest',$4::text,'correlation','exact'))`,
+			task.ID, by, run.String(), digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, found, err := d.ChatGPTPlanCallApproval(ctx, task.ID, session, "call_1", "http", digest); err != nil || found {
+		t.Fatalf("automatic decision adopted as the approval: %v %v", found, err)
+	}
 	want := pending("call_1", "http", digest, "exact")
 	id, gotRun, found, err := d.ChatGPTPlanCallApproval(ctx, task.ID, session, "call_1", "http", digest)
 	if err != nil || !found || id != want || gotRun != run.String() {

@@ -58,13 +58,21 @@ var fixtureToolName = regexp.MustCompile(`^fixture_[A-Za-z0-9_]{1,60}$`)
 
 const defaultCompatibilityOutputBudget = 32768
 
-func NewCompatibilityProvider(c CompatibilityConfig) (*CompatibilityProvider, error) {
-	u, err := url.Parse(c.ResponsesURL)
+// CheckLoopbackMockURL accepts exactly http://127.0.0.1:<port>/v1/responses.
+func CheckLoopbackMockURL(raw string) error {
+	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "/v1/responses" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return nil, errors.New("compatibility provider requires a loopback mock Responses URL")
+		return errors.New("compatibility provider requires a loopback mock Responses URL")
 	}
 	if host, _, err := net.SplitHostPort(u.Host); err != nil || host != "127.0.0.1" {
-		return nil, errors.New("compatibility provider requires a loopback mock Responses URL")
+		return errors.New("compatibility provider requires a loopback mock Responses URL")
+	}
+	return nil
+}
+
+func NewCompatibilityProvider(c CompatibilityConfig) (*CompatibilityProvider, error) {
+	if err := CheckLoopbackMockURL(c.ResponsesURL); err != nil {
+		return nil, err
 	}
 	g := c.Grant
 	if g.AccountID <= 0 || g.OwnerSubject == "" || g.ActorSubject != g.OwnerSubject || !g.Consent || !HasScope(g.Scopes, PlanScope) || !HasScope(g.Scopes, "resource.invoke") || g.Model == "" || len(g.Model) > 128 || c.Token == nil {

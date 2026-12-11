@@ -1,4 +1,4 @@
-import { callKind, resumeRequest, retryRequest } from "./plan-recovery.ts";
+import { callKind, consentKind, consentRequest, errorText, resumeRequest, retryRequest } from "./plan-recovery.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -40,4 +40,29 @@ test("resume needs the panel's offer and a justification, and is not a retry", (
   assert.deepEqual(resumeRequest({ resume_available: true }, " checked "), { decision: "resume", justification: "checked" });
   assert.equal(resumeRequest({ resume_available: false }, "checked"), null);
   assert.equal(resumeRequest({ resume_available: true }, ""), null);
+});
+
+test("consent renewal is built only when the panel allows it and the operator consents", () => {
+  const form = { justification: " held overnight ", consent: true };
+  const expired = { consent: { state: "expired", expires_at: "x" }, consent_renewable: true };
+  assert.deepEqual(consentRequest(expired, form), { consent: true, justification: "held overnight" });
+  assert.deepEqual(consentRequest({ ...expired, consent: { state: "other_session", expires_at: "x" } }, form), { consent: true, justification: "held overnight" });
+  assert.equal(consentRequest(expired, { ...form, consent: false }), null);
+  assert.equal(consentRequest(expired, { ...form, justification: "  " }), null);
+  assert.equal(consentRequest({ ...expired, consent_renewable: false }, form), null);
+  assert.equal(consentRequest({ consent: expired.consent }, form), null);
+  assert.equal(consentRequest({ consent: { state: "revoked", expires_at: "x" }, consent_renewable: true }, form), null);
+  assert.equal(consentRequest({ consent: { state: "something_new", expires_at: "x" }, consent_renewable: true }, form), null);
+  assert.equal(consentRequest({ consent_renewable: true }, form), null);
+  assert.equal(consentKind({}), "unknown");
+  assert.equal(consentKind({ consent: { state: "valid", expires_at: "x" } }), "unknown");
+  assert.equal(consentKind({ consent: { state: "current", expires_at: "x" } }), "current");
+});
+
+test("a refusal is shown in the panel's words", () => {
+  assert.equal(errorText(403, { error: "Forbidden" }), "Forbidden");
+  assert.equal(errorText(409, { outcome: "refused", detail: "stale review" }), "refused: stale review");
+  assert.equal(errorText(409, { detail: "blocked by scope" }), "blocked by scope");
+  assert.equal(errorText(502, null), "HTTP 502");
+  assert.equal(errorText(500, { error: 7 }), "HTTP 500");
 });

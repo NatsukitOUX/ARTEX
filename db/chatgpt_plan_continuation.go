@@ -688,6 +688,9 @@ func (c *ChatGPTPlanTaskClaim) Release() {
 // created after the stored response that is still open in this conversation.
 // A later response that repeats a tool-use id therefore never inherits an
 // earlier approval. More than one match is an error.
+// Only a request counts: a row that the target gate, a rule or the model judge
+// wrote already decided (the scope-grant record of the same call, for one) is
+// an audit record of that automatic decision, never the answer to an ask.
 func (d *DB) ChatGPTPlanCallApproval(ctx context.Context, taskID int64, sessionID, toolUseID, toolName, inputDigest string) (id int64, runID string, found bool, err error) {
 	if taskID <= 0 || sessionID == "" || toolUseID == "" || toolName == "" || inputDigest == "" {
 		return 0, "", false, nil
@@ -698,6 +701,7 @@ func (d *DB) ChatGPTPlanCallApproval(ctx context.Context, taskID int64, sessionI
  WHERE p.task_id=($1::bigint)::text AND p.tool_name=$4 AND p.audit->>'tool_use_id'=$3
  AND p.audit->>'correlation'='exact' AND p.audit->>'input_digest'=$5 AND p.created_at>=r.created_at
  AND c.state IN ('received','executing')
+ AND (p.status='pending' OR COALESCE(p.decided_by,'') NOT IN ('system','rule','model'))
  ORDER BY p.id LIMIT 2`, taskID, sessionID, toolUseID, toolName, inputDigest)
 	if err != nil {
 		return 0, "", false, err

@@ -92,7 +92,21 @@ func (c *ContinuationCall) Block(executionID, classification, reason string) {
 	c.blocked, c.executionID, c.classification, c.reason = true, executionID, classification, reason
 }
 
+// Blocked reports whether the call was blocked, and how.
+func (c *ContinuationCall) Blocked() (classification, reason string, blocked bool) {
+	if c == nil {
+		return "", "", false
+	}
+	return c.classification, c.reason, c.blocked
+}
+
 type continuationCallKey struct{}
+
+// WithContinuationCall attaches the stored call a tool body runs for. The tool
+// wrapper is the only production caller.
+func WithContinuationCall(ctx context.Context, call *ContinuationCall) context.Context {
+	return context.WithValue(ctx, continuationCallKey{}, call)
+}
 
 // ContinuationCallFrom returns the stored call the current tool body runs for,
 // or nil outside a guarded task.
@@ -177,7 +191,7 @@ func (t *continuationTool) Call(ctx context.Context, input json.RawMessage, tc *
 			return actool.Result{}, ErrContinuationBlocked
 		}
 	}
-	res, err := t.CoreTool.Call(context.WithValue(ctx, continuationCallKey{}, call), input, tc)
+	res, err := t.CoreTool.Call(WithContinuationCall(ctx, call), input, tc)
 	if call.blocked {
 		c.uncertain(session, tc.ToolUseID, intentID, call.executionID, call.classification, call.reason)
 		return actool.Result{}, ErrContinuationBlocked

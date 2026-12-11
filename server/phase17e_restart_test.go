@@ -394,7 +394,7 @@ func newP17eHarness(t *testing.T) *p17eHarness {
 	}
 	t.Cleanup(func() { pg.Close() })
 
-	h := &p17eHarness{pg: pg, ip: ip, runnerBinary: runnerBinary, hits: map[string]int{}, holds: map[string]chan struct{}{}, reached: make(chan string, 16)}
+	h := &p17eHarness{pg: pg, ip: ip, runnerBinary: runnerBinary, panelBinary: os.Getenv("ARTEX_PHASE18_PANEL_BINARY"), hits: map[string]int{}, holds: map[string]chan struct{}{}, reached: make(chan string, 16)}
 	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {
 		t.Fatal(err)
@@ -411,7 +411,10 @@ type p17eHarness struct {
 	pg           *db.DB
 	ip           string
 	runnerBinary string
-	targetURL    string
+	// panelBinary, when set, is a built cmd/artex the scenarios run against
+	// instead of the re-executed test binary (phase18a_shipped_test.go).
+	panelBinary string
+	targetURL   string
 
 	mu      sync.Mutex
 	hits    map[string]int
@@ -682,7 +685,9 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 			text("The captured response is recorded as a finding.")
 			return
 		default:
-			name, args = "fixture_http_get", `{}`
+			// The shipped fixture tool takes its target from the arguments; the
+			// re-executed test panel ignores them.
+			name, args = "fixture_http_get", fmt.Sprintf(`{"url":%q}`, sc.h.targetURL+sc.path)
 			sc.mockMu.Lock()
 			sc.httpGet++
 			sc.mockMu.Unlock()
@@ -708,6 +713,9 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 // launch starts a panel process and waits until it has finished starting.
 func (sc *p17eScenario) launch(cfg p17eChildConfig) *p17ePanel {
 	sc.t.Helper()
+	if sc.shipped() {
+		return sc.launchShipped(cfg)
+	}
 	if cfg.Root == "" {
 		cfg.Root = sc.root
 	}
@@ -835,6 +843,10 @@ func (sc *p17eScenario) waitResume(p *p17ePanel, attempt int) p17eResume {
 
 func (sc *p17eScenario) resumeAgain(p *p17ePanel, attempt int) {
 	sc.t.Helper()
+	if sc.shipped() {
+		sc.shippedResume(p, sc.root, attempt)
+		return
+	}
 	if err := os.WriteFile(filepath.Join(sc.root, "ctl", fmt.Sprintf("resume-again-%d", attempt)), nil, 0o600); err != nil {
 		sc.t.Fatal(err)
 	}
@@ -878,6 +890,10 @@ func (sc *p17eScenario) kill(p *p17ePanel, checkpoint string, at p17eSnap) {
 
 func (sc *p17eScenario) stopIn(root string, p *p17ePanel) {
 	sc.t.Helper()
+	if sc.shipped() {
+		sc.stopShipped(p)
+		return
+	}
 	stop := filepath.Join(root, "ctl", "stop")
 	if err := os.WriteFile(stop, nil, 0o600); err != nil {
 		sc.t.Fatal(err)
@@ -896,7 +912,7 @@ func (sc *p17eScenario) waitApproval(status string) int64 {
 	sc.t.Helper()
 	var id int64
 	sc.waitFor("approval "+status, 90*time.Second, func() bool {
-		return sc.h.pg.QueryRowContext(sc.t.Context(), `SELECT id FROM intercept_pending WHERE task_id=$1 AND tool_name='fixture_http_get' AND status=$2 ORDER BY id LIMIT 1`, sc.taskID(), status).Scan(&id) == nil
+		return sc.h.pg.QueryRowContext(sc.t.Context(), `SELECT id FROM intercept_pending WHERE task_id=$1 AND tool_name='fixture_http_get' AND status=$2 AND COALESCE(decided_by,'')<>'system' ORDER BY id LIMIT 1`, sc.taskID(), status).Scan(&id) == nil
 	})
 	return id
 }
@@ -1019,7 +1035,7 @@ func (sc *p17eScenario) snap() p17eSnap {
 		out.Calls = append(out.Calls, fmt.Sprintf("%s=%s/dispatched=%v/entries=%d/response=%s", tool, state, dispatched, attempts, response))
 		return err
 	})
-	list(`SELECT id, status, COALESCE(decided_by,'') FROM intercept_pending WHERE task_id=($1::bigint)::text AND tool_name='fixture_http_get' ORDER BY id`, func(scan func(...any) error) error {
+	list(`SELECT id, status, COALESCE(decided_by,'') FROM intercept_pending WHERE task_id=($1::bigint)::text AND tool_name='fixture_http_get' AND COALESCE(decided_by,'')<>'system' ORDER BY id`, func(scan func(...any) error) error {
 		var a p17eApproval
 		err := scan(&a.ID, &a.Status, &a.By)
 		out.Approvals = append(out.Approvals, a)

@@ -51,9 +51,16 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 	if err != nil {
 		return sandbox.ExecResponse{}, err
 	}
+	// Every guarded dispatch belongs to one journaled tool call. Without it
+	// nothing here can be recorded against a call, approved, resumed or retried,
+	// so nothing is reserved or started and the task is held.
+	call := agent.ContinuationCallFrom(ctx)
+	if call == nil {
+		return sandbox.ExecResponse{}, e.refuseUnjournaledPlanDispatch(tid, run.IntentID, agent.SandboxToolUseFrom(ctx))
+	}
 	// A call whose journal row was written by an earlier panel process never
 	// takes the fresh path below while an admission for it exists.
-	if call := agent.ContinuationCallFrom(ctx); call != nil && call.Resumed {
+	if call.Resumed {
 		admission, found, err := pg.ChatGPTPlanStoredAdmission(ctx, tid, run.IntentID)
 		if err != nil {
 			call.Block("", "unavailable", "the stored admission could not be read: "+err.Error())
@@ -73,7 +80,7 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 		return sandbox.ExecResponse{}, err
 	}
 	if retry != nil {
-		return e.dispatchRetryAttempt(ctx, pg, client, tid, taskID, run, req, key, digest, retry)
+		return e.dispatchRetryAttempt(ctx, pg, client, tid, taskID, run, req, key, digest, retry, call)
 	}
 	receipt, err := client.ReserveExecution(ctx, taskID, key, req)
 	if err != nil {
@@ -103,6 +110,17 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 	return resp, nil
 }
 
+// refuseUnjournaledPlanDispatch fails closed for a guarded sandbox dispatch
+// that carries no journaled tool call: the reason is recorded and the task is
+// held and paused. The runner is not contacted.
+func (e *Engine) refuseUnjournaledPlanDispatch(taskID, intentID int64, toolUseID string) error {
+	const reason = "a guarded sandbox dispatch arrived without a journaled tool call; nothing was reserved or started"
+	if e.planBlock != nil {
+		e.planBlock(taskID, intentID, toolUseID, "", "unavailable", reason)
+	}
+	return fmt.Errorf("%w: %s", db.ErrChatGPTPlanActionReconciliation, reason)
+}
+
 // dispatchRetryAttempt runs the first dispatch of an operator retry attempt.
 // The attempt is a new intent, so it has its own action-journal row (already
 // written), its own runner action key and therefore a new execution id; the
@@ -116,8 +134,12 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 // requires current consent, the operator's unchanged login session, an
 // unlapsed authorisation and one human approval of the re-issued call. A
 // refused attempt holds the task; it leaves no started execution behind.
-func (e *Engine) dispatchRetryAttempt(ctx context.Context, pg *db.DB, client durableSandboxClient, tid int64, taskID string, run agent.RunInfo, req sandbox.ExecRequest, key, digest string, attempt *db.ChatGPTPlanRetryAttempt) (sandbox.ExecResponse, error) {
-	call := agent.ContinuationCallFrom(ctx)
+func (e *Engine) dispatchRetryAttempt(ctx context.Context, pg *db.DB, client durableSandboxClient, tid int64, taskID string, run agent.RunInfo, req sandbox.ExecRequest, key, digest string, attempt *db.ChatGPTPlanRetryAttempt, call *agent.ContinuationCall) (sandbox.ExecResponse, error) {
+	if call == nil || attempt == nil {
+		// Unreachable from dispatchGuardedSandbox; kept so that this gate can
+		// never record a refusal through a call that does not exist.
+		return sandbox.ExecResponse{}, e.refuseUnjournaledPlanDispatch(tid, run.IntentID, agent.SandboxToolUseFrom(ctx))
+	}
 	refuse := func(reason string) (sandbox.ExecResponse, error) {
 		// "unavailable": the task is held and the reason recorded, and the
 		// re-issued call is not marked uncertain, because nothing was started.
@@ -126,7 +148,7 @@ func (e *Engine) dispatchRetryAttempt(ctx context.Context, pg *db.DB, client dur
 	}
 	toolUse := agent.SandboxToolUseFrom(ctx)
 	switch {
-	case call == nil || call.ToolUseID != attempt.RetryToolUseID || toolUse != attempt.RetryToolUseID:
+	case call.ToolUseID != attempt.RetryToolUseID || toolUse != attempt.RetryToolUseID || call.IntentID != attempt.RetryIntentID || run.IntentID != attempt.RetryIntentID:
 		return refuse("the dispatching call is not the re-issued call of the retry attempt")
 	case attempt.ExecutionID != "":
 		return refuse("the retry attempt already has an execution")

@@ -24,6 +24,9 @@ export type RecoveryView = {
   recovery_blocks: { classification: string; reason: string; recorded_at: string; tool_use_id?: string }[] | null;
   claims: { actor: string; kind: string; outcome: string; detail: string; claimed_at: string }[] | null;
   operator_decisions: OperatorDecision[] | null;
+  consent?: { state: string; expires_at: string };
+  consent_renewable?: boolean;
+  consent_renewals?: { id: number; actor_subject: string; justification: string; previous_expires_at: string; expires_at: string; renewed_at: string }[] | null;
 };
 
 export type CallKind = "safe_resume" | "retry_decision" | "superseded" | "blocked" | "none";
@@ -69,4 +72,39 @@ export function receiptText(call: Pick<RecoveryCall, "runner_receipt" | "runner_
   if (call.runner_receipt_error) return `unavailable — ${call.runner_receipt_error}`;
   if (call.execution_id) return `none for execution ${call.execution_id}`;
   return "no execution was admitted";
+}
+
+export type ConsentKind = "current" | "expired" | "other_session" | "revoked" | "unknown";
+
+// consentKind never reads an unrecognised or missing state as current.
+export function consentKind(view: Pick<RecoveryView, "consent">): ConsentKind {
+  const state: string | undefined = view.consent?.state;
+  if (state === "current" || state === "expired" || state === "other_session" || state === "revoked") return state;
+  return "unknown";
+}
+
+export const consentLabel: Record<ConsentKind, string> = {
+  current: "Consent is current for this login session",
+  expired: "Consent has expired — nothing can resume or retry until you consent again",
+  other_session: "Consent was given under an earlier login session — this session must consent again",
+  revoked: "Consent was revoked — it cannot be renewed and this task cannot continue",
+  unknown: "The panel did not report the consent state",
+};
+
+// consentRequest returns the body of a consent renewal, or null while the
+// panel does not allow one or the operator has not consented and justified it.
+export function consentRequest(view: Pick<RecoveryView, "consent" | "consent_renewable">, form: { justification: string; consent: boolean }): object | null {
+  const kind = consentKind(view);
+  if (view.consent_renewable !== true || kind === "revoked" || kind === "unknown") return null;
+  const justification = form.justification.trim();
+  if (!justification || !form.consent) return null;
+  return { consent: true, justification };
+}
+
+// errorText is what a refused request shows: the panel's own words.
+export function errorText(status: number, data: unknown): string {
+  const body = (typeof data === "object" && data !== null ? data : {}) as { error?: unknown; detail?: unknown; outcome?: unknown };
+  if (typeof body.error === "string" && body.error) return body.error;
+  if (typeof body.detail === "string" && body.detail) return typeof body.outcome === "string" && body.outcome ? `${body.outcome}: ${body.detail}` : body.detail;
+  return `HTTP ${status}`;
 }

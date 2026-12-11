@@ -64,6 +64,10 @@ type Server struct {
 	planOwned planOwnerships
 	// planReplaySafeExtra extends planReplaySafeTools; only fixtures set it.
 	planReplaySafeExtra map[string]bool
+	// planValidation is non-nil only in plan validation mode (start-up
+	// environment); planValidationRT is its runtime state.
+	planValidation   *PlanValidationConfig
+	planValidationRT planValidationState
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -299,8 +303,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// that router through Agent bindings and then the global provider, so adding a
 	// first chain to a running task takes effect on its very next LLM call.
 	s.engine.planContinuation = s.planContinuationFor
+	s.engine.planBlock = s.blockGuardedPlanTask
 	context.AfterFunc(s.ctx, s.releasePlanOwnerships)
 	s.engine.SetAuthoritativeAgentResolver(func(t *Task) (*agent.Planner, *agent.Worker) {
+		// A guarded Plan task runs with its guarded agents or not at all; the
+		// ordinary provider chain is never a fallback for it.
+		if pl, wk, guarded := s.planAgentsFor(t); guarded {
+			return pl, wk
+		}
 		if !s.taskRuntimeAvailable(t, "planner", "worker") {
 			return nil, nil
 		}
@@ -310,6 +320,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
 	s.engine.SetReadiness(func() bool {
+		if s.planValidationActive() {
+			return true
+		}
 		s.cfgMu.Lock()
 		defer s.cfgMu.Unlock()
 		return s.llmOn
@@ -368,7 +381,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
-		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
+		wireTools(m.pg, domainReg) // built-in tools table: filter per agent + override description/schema + inject defaults
+		// After the ordinary tool resolver is installed: validation wraps it.
+		s.initPlanValidation()
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
 		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
 		s.seedOrchestrationTools()   // seed P2 cross-task orchestration tools into the tools table (bindable per agent)

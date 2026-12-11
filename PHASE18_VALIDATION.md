@@ -1,0 +1,463 @@
+# Phase 18A: shipped application readiness
+
+Continuation from `2f2987ae` on `feature/chatgpt-plan-provider`.
+
+## Decision
+
+**GO for the Phase 18A scope.** The guarded ChatGPT Plan workflow now runs in
+the shipped `cmd/artex` executable, with the embedded production frontend,
+against a mock Responses endpoint. The six restart checkpoints, the seven
+further restart scenarios and the six operator-retry scenarios of Phase 17E/17F
+pass against that executable, the operator page was exercised in a browser
+against it, and four recovery limitations were closed or bounded.
+
+**NO-GO, unchanged, for exposing the ChatGPT Plan provider in the task
+selector.** Nothing in this phase adds the provider to a selector, a provider
+list or a routing file. The shipped-application requirement is met for mock
+inference only; the live-model readiness requirements have not been attempted
+and are listed under *Remaining blockers*.
+
+No live OpenAI inference, production service or non-synthetic target was used.
+Model traffic came from the mock Responses server of the test process. Targets
+were the counting listener on the isolated address `192.168.122.1` and
+documentation addresses. Migrations 0037–0040 are byte-identical; 0041 and
+0042 are new.
+
+## 1. The retry refusal path
+
+`dispatchRetryAttempt` (`server/chatgpt_plan_execution.go`) built its refusal
+as a closure that called `call.Block(...)`, while the validation above it
+handled `call == nil`.
+
+**Finding.** It could not panic: `(*agent.ContinuationCall).Block` is safe on
+a nil receiver (`agent/continuation.go`). But the path was reachable and did
+the wrong thing quietly. A guarded task's run context has no continuation call
+whenever the tool runs outside the journal wrapper or the process does not own
+the task (for one: its ownerships were released at shutdown while a worker
+step was starting). In that case:
+
+- the refusal was returned to the caller but **not recorded**, and the task
+  was **not held**;
+- `BeforeExec` in `Engine.withTaskSandbox` (`server/engine.go`) had already
+  written the retry intent's action-journal row through the call-less
+  `MarkChatGPTPlanSandboxDispatch`, before the retry check ran.
+
+**Change.** Every guarded sandbox dispatch without a journaled tool call is
+now refused before the journal and the runner, and the task is held:
+
+- `Engine.withTaskSandbox`: with no continuation call, a guarded task goes to
+  `refuseUnjournaledPlanDispatch` before any journal row is written. An
+  unguarded task is unaffected.
+- `dispatchGuardedSandbox`: takes the call once, refuses and holds if it is
+  nil, and passes it on explicitly.
+- `dispatchRetryAttempt`: explicit `call == nil || attempt == nil` guard; the
+  identity check additionally requires the call's intent and the run's intent
+  to be the attempt's retry intent.
+- `Engine.planBlock` (set to `Server.blockGuardedPlanTask`) records the
+  recovery block and pauses the task.
+
+**Tests** (`server/phase18a_dispatch_test.go`,
+`TestPlanDispatchWithoutAJournaledCallFailsClosed`): retry intent, original
+intent, planner and unknown intent with no call; a typed-nil call; direct
+`dispatchGuardedSandbox` and `dispatchRetryAttempt` with a nil call and a nil
+attempt; calls with a mismatched tool-use id, intent or digest; a valid but
+unapproved call; nil-receiver methods. Each asserts the error kind, the
+recorded hold and recovery block, the paused task, zero runner reserve/start
+calls, and unchanged admission and journal rows.
+
+## 2. The operator interface
+
+### Build
+
+`npm run build:static` (Next.js production static export, the build the
+Dockerfile and `build.sh` use), copied to `server/webui/dist`, compiled into
+the binary with `go build -tags embedui ./cmd/artex`. The browser talked to
+that one process; there was no dev server and no proxy.
+
+### Browser run
+
+Chrome, driven through the DevTools protocol in an isolated context, against
+the panel that `TestPhase18ABrowserFixture`
+(`server/phase18a_browser_fixture_test.go`) holds open: the shipped binary in
+validation mode, the real runner, rootless Podman and PostgreSQL, with a task
+of the signed-in account stopped over an action of uncertain outcome (runner
+receipt `started`, one request counted at the target), a guarded task of
+another account, and an ordinary task. Page:
+`/system/intercept/reconciliation/`.
+
+| Area | What was done | Observed |
+| --- | --- | --- |
+| Authentication | Opened the page with no session | Redirected to `/login`; nothing stored in the browser |
+| | Called the recovery, resume, consent and validation routes with no session | 401 each |
+| | Signed in with a wrong password | "Incorrect username or password"; still on `/login` |
+| | Signed in | Page available |
+| Disabled states | Empty and non-numeric task id (`1; drop`) | *Load task* disabled |
+| Task ownership | Loaded the other account's guarded task, and the ordinary task | "Forbidden" for both; no record of either shown |
+| Evidence and receipts | Loaded the held task | Paused, held, owner; consent state and expiry; the uncertain call with its recorded reason, classification, runner receipt `started (execution …)`, capture evidence (session not recorded, 0 exchanges), arguments; resume blocked with the server's reason |
+| Disabled states | Retry form: justification only; plus acknowledgement; consent without acknowledgement | *Authorize retry* disabled in each |
+| | Resume while blocked | Justification field and button disabled |
+| | Forced the disabled *Resume* button enabled in the DOM and clicked it | No request was sent |
+| Server decides | With the session token, outside the page: resume; retry without acknowledgement; without consent; with a forged digest; with no digest; naming another call; with extra identity fields; consent renewal without consent | 409 blocked; 409 refused; 409 refused; 409 blocked; 409 blocked; 409 blocked; 400; 400. No attempt created; task still held and paused |
+| Consent expiry | Expired the consent in the database, reloaded | "Consent has expired"; the retry form is gone ("Retry blocked: consent…"); resume blocked with both reasons; renewal form shown, *Renew consent* disabled until justification and the checkbox |
+| Consent renewal | Renewed through the page | Page refreshed: consent current with the new expiry, "Consent renewals (1)", retry form back; task still paused and held |
+| Stale digest | Filled the retry form; recorded an operator assessment through the API (as another tab would); clicked *Authorize retry* | 409; the page shows the server's words ("the action's outcome or evidence is not what was reviewed; load the recovery view again before deciding"), shows the refreshed records including the new assessment, and has cleared both acknowledgements; the button is disabled again; no attempt created |
+| Retry acknowledgement | Acknowledged and consented again, authorized | Attempt 1 shown with its new intent, "not yet admitted"; original marked "superseded … never runs again"; re-issued call "received / never started"; task still paused and held; nothing ran |
+| Resume decision | Entered a justification, clicked *Resume guarded task* | Accepted; page refreshed to not paused, not held; resume disabled ("the task is not stopped in this panel process") |
+| | | The re-issued call raised a **new** pending approval and did not run until it was allowed |
+| Refresh after decisions | Reloaded after the task finished | Original still `uncertain`, superseded; attempt 1 with its own execution id; decisions listed |
+| API errors | Stopped the panel, clicked *Load task* | "Failed to fetch"; the task and every decision control removed from the page |
+
+Final state of that task as the harness recorded it: task done, goal met, two
+target operations (the uncertain original and the one approved retry), two
+admissions with different execution ids, approvals `#2 allowed, #4 allowed`,
+one finding, one binding, lineage complete.
+
+### Defect found and fixed
+
+The first browser run showed that **a refused decision was invisible**. After
+any decision the page reloaded the task by clearing it first, which unmounted
+the card holding the error. A stale-digest retry was correctly refused by the
+server and created nothing, but the operator saw only a blank form.
+
+Fixed in `web/src/app/(main)/system/intercept/reconciliation/page.tsx`: a
+refresh after a decision keeps the task on screen while its records are read
+again, so the refusal stays next to the call it concerned; a refused retry
+clears the acknowledgement and consent checkboxes, so the operator has to
+review the refreshed records and decide again; if the records cannot be read,
+the task is removed rather than left stale. `errorText`
+(`web/src/lib/plan-recovery.ts`) shows the panel's `detail` for 409 answers
+instead of "HTTP 409". The table above is the second run, on the fixed build.
+
+### The interface cannot authorize against the server
+
+- The page never constructs a decision the panel did not offer: `callKind`,
+  `retryRequest`, `resumeRequest`, `consentKind` and `consentRequest`
+  (`web/src/lib/plan-recovery.ts`) return nothing for an unrecognised or
+  missing state, a missing digest or an incomplete form
+  (`web/src/lib/plan-recovery.test.mjs`, 5 tests).
+- Bypassing the page changes nothing, as the *Server decides* row shows: every
+  rule is enforced by the panel on the authenticated session, and identity
+  fields in a request body are rejected outright.
+
+Not covered by the browser run: the approvals page (the re-issued call was
+approved through the same API that page uses), other browsers, and
+accessibility beyond the roles the page already declares.
+
+## 3. The shipped application
+
+### Plan validation mode
+
+There was no way to run the guarded workflow in `cmd/artex`: no route creates
+a guarded task and nothing binds the Plan provider. Phase 17E/17F therefore
+re-executed the test binary as the panel. `server/chatgpt_plan_validation.go`
+adds **plan validation mode** to the shipped binary:
+
+| Property | How it is enforced |
+| --- | --- |
+| Off by default | `PlanValidationFromEnv` returns nil unless `ARTEX_PLAN_VALIDATION=synthetic-fixtures-only`. With the mode off the validation routes are not registered (`registerPlanValidationRoutes`) |
+| Start-time only | Read once from the environment in `cmd/artex/main.go`. No request, setting, database row or UI control turns it on or changes it |
+| Half-configured stops the start | A mock URL or faultpoint without the acknowledgement, another acknowledgement value, a missing mock URL, an unknown faultpoint, or a sandbox mode other than `required`: the process exits |
+| Loopback mock only | `ARTEX_PLAN_VALIDATION_MOCK_URL` must be exactly `http://127.0.0.1:<port>/v1/responses` (`chatgptplan.CheckLoopbackMockURL`), checked at start and again by `chatgptplan.NewCompatibilityProvider`, which accepts nothing else. There is no general endpoint override |
+| No OpenAI | The process's Plan OAuth client is pointed at the reserved issuer `https://plan-validation.invalid`: a real ChatGPT credential is refused, the synthetic one can never be refreshed, Plan OAuth login does not work in this mode |
+| Fixture tools only | A validation task's tools are replaced by `planValidationTools`: ARTEX's own `add_intent`, `prove_goal`, `traffic_search`, `report_finding` under `fixture_*` names, plus `fixture_http_get`, one `curl` GET inside the task sandbox. The provider admits only `fixture_*` names |
+| Synthetic targets only | The create route and `fixture_http_get` accept only a literal private, link-local, loopback or documentation address (`planValidationAddress`), plain `http`, no credentials; the task's scope, the target gate, the egress proxy and the human approval rule apply on top |
+| Authenticated, consented | `POST /api/chatgpt-plan/validation/tasks` and `.../{id}/start` need a login session; create needs explicit consent; start needs the task's owner |
+| Selector untouched | No selector, provider registry or task-router file changed. A startup warning names the mode on every start |
+| Guarded tasks never fall back | In every mode, the agent resolver gives a guarded task its guarded agents or none (`planAgentsFor` in `server/server.go`): the ordinary provider chain is never a fallback |
+
+`ARTEX_PLAN_VALIDATION_FAULTPOINT=<name>|<detail>` blocks the process at a
+named checkpoint after writing a marker file, so the harness can kill it
+exactly there; `observe` writes markers without blocking. `faultpoint` hooks
+are no-ops unless a handler is installed, and only this mode installs one.
+
+Unit tests: `server/phase18a_validation_mode_test.go` (environment parsing
+with 20 refused configurations including 15 non-loopback or malformed mock
+URLs; target validation; mode off: routes absent, a guarded task resolves no
+agents and is not runnable, an ordinary task is not treated as guarded).
+
+### Harness
+
+`server/phase18a_shipped_test.go`. With `ARTEX_PHASE18_PANEL_BINARY` set, the
+Phase 17E/17F scenarios start that executable instead of the re-executed test
+binary: `artex -addr 127.0.0.1:<free> -data <root> -proxy 127.0.0.1:0
+-exec-uid -1`, first-run account creation through `/api/auth/init` with the
+setup token from the panel's own log, login through `/api/auth/login`, task
+creation and start through the validation routes, restart recovery through the
+operator API, approvals and scope changes through the ordinary routes.
+
+Result with the embedded-UI binary: see *Regression results*,
+`harness_shipped`.
+
+### Two defects the shipped path exposed
+
+1. **An automatic decision could be taken for the human approval.**
+   `db.ChatGPTPlanCallApproval` adopts the approval request of a suspended
+   call after a restart. In the shipped path the fixture's arguments carry the
+   target URL, so the target gate writes its own already-decided record
+   ("covered by an operator-approved egress grant", `decided_by = system`) for
+   the same call, with the same tool-use id and digest. The lookup matched
+   that record, treated the call as approved, and the GET ran with no human
+   decision. The test-binary fixture never showed this because its tool took
+   no arguments. Fixed: the lookup now takes only a pending request or one a
+   human decided (never `system`, `rule` or `model`). Regression case in
+   `db/chatgpt_plan_continuation_test.go`
+   (`TestPlanCallApprovalBelongsToTheSuspendedCall`).
+2. The validation tool resolver was installed before the ordinary one and was
+   overwritten by it; the planner then offered the full tool set, which the
+   provider refuses. `initPlanValidation` now runs after `wireTools`.
+
+### Differences between the shipped binary and the re-executed test binary
+
+| | Re-executed test binary (17E/17F) | Shipped `cmd/artex` (18A) |
+| --- | --- | --- |
+| Start-up | Test code builds Manager, Server and Engine | `main()`: flags, environment, config, key files, migrations, listeners |
+| Frontend | None | Embedded production build |
+| Account | Password version set in code, token signed in the test | First-run setup token, `/api/auth/init`, `/api/auth/login` |
+| Task setup | Direct database calls in the child | `POST /api/chatgpt-plan/validation/tasks` |
+| Provider binding | Once, at child start | At the validation start route, and again at each operator resume decision (the operator's authenticated request is what binds it) |
+| "Provider refused" evidence | Error from binding at start | Derived from the refused resume |
+| Resume after restart | Control file read by the child | `POST /api/chatgpt-plan/tasks/{id}/recovery/resume` |
+| Agent resolver | Replaced wholesale by the child | The production resolver, with guarded tasks routed to their guarded agents |
+| HTTP fixture | Fixed `curl` to a configured URL | `fixture_http_get {"url"}`, validated, then `curl` in the sandbox; the target gate therefore also records its decision |
+| Checkpoints | Handler installed by test code | `ARTEX_PLAN_VALIDATION_FAULTPOINT` |
+| Graceful stop | Control file | `SIGTERM` |
+| Recovery view owner before the first decision | `this_process` | `none` until the resume decision binds the provider |
+
+What the shipped run still does not match in a deployment:
+
+- **Privilege drop.** The panel ran as a plain user with
+  `ARTEX_ALLOW_UNISOLATED=1 -exec-uid -1`; the UI shows the "agent isolation
+  is degraded" banner. Guarded tool calls run in the runner's containers, not
+  on the host, but host-side isolation of a root-started panel was not
+  exercised here.
+- **Container image.** The binary was built locally, not taken from the
+  release image; `start.sh`, the image's tool set and its user were not used.
+  The panel-in-a-container SIGKILL test (`panel_sigkill`) still uses the
+  earlier path.
+- **Harness assistance.** The harness creates the task's data directories with
+  open permissions (the runner's containers write there as another uid),
+  reads PostgreSQL and marker files directly to assert state, and expires or
+  revokes consent with SQL.
+- **TLS and reverse proxy.** Plain HTTP on loopback.
+
+## 4. Recovery limitations
+
+### Renewal of expired task consent — implemented
+
+Consent lasts one hour and belongs to the login session that gave it. A task
+held for recovery can outlive both, and until now nothing could continue it.
+
+- Migration `0041_chatgpt_plan_consent_renewals.sql`: an append-only record
+  (no update; no delete while the task exists).
+- `db.RenewChatGPTPlanTaskConsent` (`db/chatgpt_plan_consent.go`): in one
+  transaction, for the task's owner, with explicit consent and a justification,
+  moves **only** the authorization's expiry (one hour, never more than 24) and
+  login-session version, and records the renewal. Run id, task binding, actor,
+  account, profile, model, scope and `consented_at` are not written. It
+  refuses a revoked authorization, another actor, an authorization that no
+  longer matches the immutable task identity, and a credential or profile
+  that would fail the ordinary consent check. It neither claims nor releases
+  the task.
+- `POST /api/chatgpt-plan/tasks/{id}/recovery/consent`
+  (`chatgptPlanRenewConsent`): authenticated owner only; changes nothing else.
+  The task continues only through a separate resume decision.
+- Recovery view: `consent` (`current`, `expired`, `other_session`, `revoked`),
+  `consent_renewable`, `consent_renewals`. Operator page: consent panel and
+  renewal form.
+
+A renewal by a new login session (after a password change) is accepted: it is
+a fresh consent by the same authenticated subject, and the old session's
+token is refused everywhere as before. Revocation stays final.
+
+Validated: `db/chatgpt_plan_consent_test.go`
+(`TestPlanConsentRenewalKeepsIdentityAndOwnership`: identity columns and the
+owner's live claim unchanged; refused cases; append-only record),
+`server/phase18a_consent_test.go` (authentication, ownership, body
+validation, expiry, new session, revocation, another owner's task untouched),
+`server/phase18a_consent_restart_test.go`
+(`TestPhase18AConsentRenewalAfterRestart`, real processes, both panels: an
+approved and admitted action, panel killed, consent expired, the new panel
+refuses provider and resume, renewal leaves hold, receipt `reserved`, journal,
+admission and identity unchanged, then resume completes with the **same**
+execution id), and the browser run.
+
+### Provider failures after restart — validated, no code change needed
+
+`provider_interrupted_after_restart` (17E) already showed that when every
+model request of the restarted panel is cut, the conversation stops and
+nothing is repeated. `TestPhase18AProviderRestoredAfterRestart`
+(`server/phase18a_provider_test.go`) adds the other half: the endpoint comes
+back. The task then finishes through the planner's ordinary rounds on the
+work already recorded: one target operation, one approval, one dispatch, one
+admission, one finding, one binding, lineage complete, goal met.
+
+Limits: this is the mock's deterministic script. The worker intent whose
+conversation was cut stays `blocked`; anything a live model chose to do next
+would be a new intent with its own approval, which is safe but not the same
+as continuing the interrupted conversation. Rate limits, partial streams and
+authentication failures of a live endpoint are untested.
+
+### Takeover when the previous owner process has died — validated, bounded
+
+Ownership of a guarded task is a PostgreSQL session-level advisory lock held
+on a dedicated connection (`db.ClaimChatGPTPlanTask`). When the owner process
+dies, its connection closes and PostgreSQL releases the lock; the next panel
+claims the task with the owner's current consent. Every SIGKILL scenario is
+such a takeover, on both panels, and `second_panel_and_competing_claim` shows
+a second panel is refused while the owner lives.
+
+There is deliberately **no forced takeover**. If the owner's host vanishes
+without closing its TCP connection, the lock is held until PostgreSQL notices
+(TCP keepalive / `tcp_user_timeout` of the deployment). An API to break the
+lock earlier would let two processes run one task, so none was added; the
+bound is a deployment setting and is listed under *Deployment limitations*.
+
+### The immutable action journal — hardened
+
+The journal (`chatgpt_plan_sandbox_dispatches`) was append-only by
+convention. No code updated or deleted a row, but deleting the intent node of
+a dispatched action (a graph edit, `ExplorationStore.CancelIntent`) removed
+the row, and with it the runner admission and execution lineage, through the
+foreign-key cascade.
+
+Migration `0042_chatgpt_plan_action_journal_guard.sql`: the database refuses
+any update, and any delete while the task exists and is not archived. The row
+goes only with its task. `db/chatgpt_plan_journal_guard_test.go`
+(`TestPlanActionJournalIsKeptWhileItsTaskExists`): direct update, direct
+delete, deleting the intent node, and the graph edit are refused and leave
+the row unchanged; a second call-less dispatch of the same intent is refused;
+deleting the task removes the row.
+
+Nothing in this phase writes to the journal in a new way. Item 1 removed one
+write (the journal row of a refused, call-less dispatch).
+
+### Subagent continuation and unsupported tools — investigated, fail closed
+
+- There is no sub-agent tool in the `agent` package; a guarded task has
+  planner and worker conversations only.
+- The continuation journal wraps the tools of the planner round
+  (`captureRun`) and the worker. The goal-decomposition session
+  (`agent/goals.go`) and tools the SDK adds itself (`ExecuteExtraTool`,
+  `WebSearch`) are **not** journaled. For a guarded task none of them can
+  reach the sandbox: the provider refuses any request that lists a tool that
+  is not `fixture_*` (plus the small local graph set), and since item 1 a
+  sandbox dispatch without a journaled call is refused and holds the task.
+- A deferred tool reached through `ExecuteExtraTool` would arrive with a tool
+  name that does not match the stored call and is blocked.
+- Under the required sandbox, workers have background tasks disabled.
+
+So unsupported tools are refused, not continued. Making them continuable is
+not done and is listed below.
+
+## 5. Regression results
+
+One sequence on the final tree, each suite on a fresh database of the
+disposable PostgreSQL container, rootless Podman 5.4.2, Node 22.23.3.
+
+| Suite | Command (abridged) | Result |
+| --- | --- | --- |
+| Frontend type check | `tsc --noEmit` | pass |
+| Frontend lint | `biome lint` | pass (no errors) |
+| Frontend unit tests | all 21 `test:*` scripts, including `test:plan-recovery` (5 tests) | pass |
+| Frontend production build | `npm run build:static`, embedded with `-tags embedui` | pass |
+| Go build and vet | `cmd/artex` (plain and `embedui`), `cmd/artex-runner`, `go vet` of every package | pass |
+| gofmt | all Go files | every file of this phase clean; one file not touched by this phase, `sandbox/scoped_capture_podman_test.go`, was already unformatted at `2f2987ae` and is left as it is |
+| Server | `go test ./server` (PostgreSQL) | pass, 317 s |
+| Database | `go test ./db` (PostgreSQL) | pass, 328 s |
+| Other PostgreSQL packages | `./agent ./intercept ./guard ./evidence ./traffic` | pass |
+| All other packages | every package except `./server`, no database (includes `./chatgptplan` provider compatibility) | pass |
+| Race | `./intercept ./sandbox ./traffic ./evidence ./chatgptplan ./faultpoint` | pass |
+| Race | `./db -run 'Plan|Lineage|Retest|Continuation'` | pass |
+| Race | `./agent -run 'Continuation|Plan|Capture|Reissued'` | pass |
+| Race | `./server -run 'Plan|Guarded|Queue|Resume|Verif' -count=3` | pass |
+| Sandbox, Podman | `go test ./sandbox -v` with the runner binary and proxy image | 150 pass, 0 fail, 2 skipped (`TestKubeChartPolicy`, `TestKubeSandboxE2E`: no Kubernetes) |
+| Model-driven, Podman | `TestPhase16ModelDrivenPodmanHTTP`, `TestPhase17DModelDrivenLineagePodman` | pass |
+| Restart harness, re-executed test binary | 13 restart + 6 retry scenarios, consent renewal, provider restored | 23 pass, 0 fail, 337 s |
+| **Restart harness, shipped binary with embedded UI** | the same, `ARTEX_PHASE18_PANEL_BINARY` | **23 pass, 0 fail, 354 s** |
+| Panel container SIGKILL | `TestPhase17PanelProcessRecovery` | pass |
+| Browser | section 2 | manual run through the DevTools protocol; not an automated suite |
+
+Not run: Kubernetes sandbox tests (no cluster), `-race` on the restart
+harness (it starts separate processes), any live-model test.
+
+Reproduction of the shipped-binary harness:
+
+```
+cd web && npm run build:static && cd .. && rsync -a --delete web/out/ server/webui/dist/
+go build -tags embedui -o /tmp/artex-ui ./cmd/artex && go build -o /tmp/artex-runner ./cmd/artex-runner
+ARTEX_PG_DSN=... ARTEX_DNS_RESOLVERS=off ARTEX_PHASE16_E2E=1 ARTEX_PHASE17E=1 \
+ARTEX_SANDBOX_DOCKER_TEST=1 ARTEX_SANDBOX_TEST_SOCKET=/run/user/1000/podman/podman.sock \
+ARTEX_SANDBOX_TEST_TARGET_IP=<isolated address> ARTEX_PHASE17_RUNNER_BINARY=/tmp/artex-runner \
+ARTEX_PHASE18_PANEL_BINARY=/tmp/artex-ui \
+go test ./server -run 'TestPhase17ERestartCheckpoints|TestPhase17FOperatorRetry|TestPhase18A' -v
+```
+
+Add `ARTEX_PHASE18_BROWSER=<file>` and run `TestPhase18ABrowserFixture` to
+hold a panel open for a browser; create `<file>.done` to end it.
+
+## Source paths
+
+New:
+
+- `server/chatgpt_plan_validation.go` — plan validation mode.
+- `db/chatgpt_plan_consent.go`, `db/migrations/0041_chatgpt_plan_consent_renewals.sql` — consent renewal.
+- `db/migrations/0042_chatgpt_plan_action_journal_guard.sql` — journal guard.
+- `CHATGPT_PLAN_PROGRESS.md` — progress and remaining work across all phases.
+- Tests: `server/phase18a_dispatch_test.go`, `server/phase18a_validation_mode_test.go`,
+  `server/phase18a_consent_test.go`, `server/phase18a_consent_restart_test.go`,
+  `server/phase18a_provider_test.go`, `server/phase18a_shipped_test.go`,
+  `server/phase18a_browser_fixture_test.go`, `db/chatgpt_plan_consent_test.go`,
+  `db/chatgpt_plan_journal_guard_test.go`.
+
+Changed:
+
+- `server/chatgpt_plan_execution.go`, `server/engine.go`, `agent/continuation.go` — item 1.
+- `server/server.go` — `planBlock`, validation init, guarded-task agent resolution, readiness.
+- `server/chatgpt_plan.go`, `server/chatgpt_plan_operator.go` — validation and consent routes, consent in the recovery view, provider binding at the resume decision in validation mode.
+- `cmd/artex/main.go` — reads the validation environment.
+- `chatgptplan/compat_provider.go` — `CheckLoopbackMockURL` extracted; behaviour unchanged.
+- `faultpoint/faultpoint.go` — `Install`, `Known`.
+- `db/chatgpt_plan_continuation.go` (+ test) — approval lookup ignores automatic decisions.
+- `server/phase17e_restart_test.go`, `server/phase17f_retry_test.go` — shipped-binary mode; the mock issues `fixture_http_get` with a URL.
+- `web/src/lib/plan-recovery.ts` (+ test), `web/src/app/(main)/system/intercept/reconciliation/page.tsx` — consent, refusal display.
+
+## Deployment limitations
+
+- Plan validation mode is a test facility. A process started with it must not
+  be used for real work: Plan OAuth is disabled in it and it prints a warning
+  at every start. It must not be set in a production environment file.
+- Dead-owner takeover waits for PostgreSQL to drop the dead owner's session.
+  Set server-side TCP keepalives (or `tcp_user_timeout`) so that a vanished
+  host is noticed in bounded time; a connection pooler in transaction mode
+  between the panel and PostgreSQL would break session-level locks and is not
+  supported for this.
+- Migration 0042 makes the database refuse to delete a dispatched guarded
+  intent while its task exists. A graph edit that would do so now fails with
+  that error; delete or archive the task instead.
+- A renewed consent of a new login session does not reach a provider already
+  bound in a running process; that process keeps refusing until an operator
+  resume binds it again (validation mode) or the panel restarts.
+- The shipped run did not exercise privilege drop, the release container
+  image, TLS or a reverse proxy (see section 3).
+
+## Remaining blockers for selector exposure
+
+1. **No live-model run.** Every model response in Phases 16–18A came from a
+   mock. The provider (`chatgptplan.CompatibilityProvider`) is a loopback-only
+   prototype that accepts only `http://127.0.0.1` and `fixture_*` tools; a
+   production provider, its request shape against the real endpoint, streaming,
+   rate-limit and error handling do not exist.
+2. **No production entry point.** Guarded tasks are created only by the
+   validation route. A real consent flow, credential binding for a real
+   account, and scope selection for real targets are not designed.
+3. **Authorization scope.** `synthetic_local_fixture` is the only scope the
+   database accepts.
+4. **Tool coverage.** Only the fixture tools are journaled and continuable.
+   ARTEX's ordinary tools (shell, browser, MCP, skills, web fetch, deferred
+   tools, goal decomposition) have no continuation or replay classification.
+5. **Live failure modes after restart**: partial streams, rate limits, token
+   refresh during recovery.
+6. **Deployment path**: root-started panel with privilege drop, release
+   image, TLS, multi-panel deployments behind a pooler.
+7. **Operator interface**: validated in one browser on one page; the
+   approvals page and accessibility were not part of this run.

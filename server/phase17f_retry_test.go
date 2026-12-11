@@ -183,10 +183,7 @@ func TestPhase17FOperatorRetry(t *testing.T) {
 		if code, body := sc.operatorRetry(p2, call, call.Retry.ReviewDigest, true); code != 201 {
 			t.Fatalf("retry decision: %d %s", code, body)
 		}
-		if err := os.WriteFile(filepath.Join(sc.root, "ctl", "add-scope"), []byte("192.0.2.77"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		sc.waitFile(p2, sc.root, "add-scope-done", "the scope change")
+		sc.addScope(p2, "192.0.2.77")
 		if code, body := sc.operatorResume(p2, "continue with the authorized retry"); code != 200 {
 			t.Fatalf("resume: %d %s", code, body)
 		}
@@ -352,7 +349,7 @@ func (sc *p17eScenario) toUncertain(cfg p17eChildConfig) (*p17ePanel, p17eSnap) 
 	release()
 	cfg.NoResume = true
 	p2 := sc.recover(cfg)
-	if v := sc.view(p2); !v.Held || !v.Paused || v.ResumeAvailable || v.Owner != "this_process" {
+	if v := sc.view(p2); !v.Held || !v.Paused || v.ResumeAvailable || (v.Owner != "this_process" && !(sc.shipped() && v.Owner == "none")) {
 		sc.t.Fatalf("recovery view of the restarted panel: held=%v paused=%v resume=%v owner=%s", v.Held, v.Paused, v.ResumeAvailable, v.Owner)
 	}
 	if code, body := sc.operatorResume(p2, "first look after the restart"); code != 409 || !strings.Contains(body, "no completion") {
