@@ -225,8 +225,9 @@ one.
 2. **The tool** (`planPilotHTTPGet`) no longer takes the model's URL. The
    argument must equal the stored URL character for character, and the
    command is built from the stored URL:
-   `curl -fsS --globoff --max-redirs 0 --retry 0 --max-time 60 -- <url>`. One
-   execution is one request: no URL globbing, no redirect, no retry.
+   `curl -q -fsS --globoff --max-redirs 0 --retry 0 --max-time 60 -- <url>`.
+   One execution is one request: no configuration file, no URL globbing, no
+   redirect, no retry.
 3. **The dispatch gate** (`admitPlanPilotDispatch`, called from
    `dispatchGuardedSandbox` for every pilot task in every panel mode, after
    the call is journaled and before the runner is asked for anything):
@@ -280,6 +281,48 @@ The earlier pilot tests (section 2) pass unchanged on the new tool.
 Not rerun in this pass, because nothing they cover changed: the frontend
 suites, the sandbox package's own Podman suite, the re-executed-test-binary
 harness and the panel SIGKILL test. No request went to OpenAI.
+
+### Final preflight: curl configuration files
+
+`curl` reads `$CURL_HOME/.curlrc`, `$XDG_CONFIG_HOME/curlrc` or
+`$HOME/.curlrc` before its command line unless `-q` is the **first**
+argument. The worker's home, `/home/exec`, is a writable tmpfs and the first
+version of the pilot command had no `-q`.
+
+Measured in a real worker under rootless Podman, with a planted
+`/home/exec/.curlrc` (`url = …/planted`, `request = "POST"`,
+`data = "planted=1"`, `header = "X-Planted: yes"`, `location`):
+
+| Command, same worker, file in place | The target saw |
+| --- | --- |
+| Pilot command without `-q` (before the fix) | `POST /planted` and `POST /argv`, both with the planted header and body |
+| Pilot command with `-q` first | one `GET /argv`, no planted header, no body |
+
+The same run also showed that the pilot's guarded execution was given a new
+worker by the runner, whose home was empty: the file planted before the start
+was not there when the pilot's GET ran. So the exposure needed a file to
+appear in the home of the worker that runs the one guarded command, and the
+pilot offers the model no tool that writes one. `-q` removes the dependence
+on that.
+
+- `planPilotArgv` now starts `curl -q`. The dispatch gate compares the whole
+  argument list, so a request without `-q`, with `-q` elsewhere, or with
+  `-K <file>` is refused (three cases added to
+  `TestPlanPilotRequestMustBeTheApprovedGET`, 23 altered requests in all).
+- `TestPhase19PilotIgnoresPlantedCurlrcPodman`: plants the file through the
+  runner; shows a plain `curl` in that worker obeys it (control); runs the
+  pilot's exact command in that worker and requires one unaltered GET; then
+  runs the whole pilot and requires exactly one unaltered `GET /proof`.
+  It failed before the fix with the first row of the table above.
+
+Runs after this change (2026-12-11, fresh databases): all thirteen pilot tests
+with rootless Podman pass; the same set under the race detector passes;
+shipped binary rebuilt, `TestPhase19PilotSwitchShipped`,
+`TestPhase18CArtexToolsShipped` and `TestPhase18EModelBudgetShipped` pass;
+the full `go test ./server` passes. No request went to OpenAI.
+
+Proxy variables are still read from the environment; the sandbox sets them
+itself and the gate refuses a request that carries any environment.
 
 ### Left as it is
 

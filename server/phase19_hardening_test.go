@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,9 @@ func TestPlanPilotRequestMustBeTheApprovedGET(t *testing.T) {
 	pilot := &db.ChatGPTPlanPilotTask{TaskID: 7, TargetURL: target, TargetIP: netip.MustParseAddr("192.0.2.10")}
 	good := func() sandbox.ExecRequest {
 		return sandbox.ExecRequest{Argv: planPilotArgv(target), Workdir: "/workspace", TimeoutMS: 70000, ScopeCIDRs: []string{"192.0.2.10/32"}}
+	}
+	if a := planPilotArgv(target); a[0] != "curl" || a[1] != "-q" || a[len(a)-2] != "--" || a[len(a)-1] != target {
+		t.Fatalf("pilot command: %q", a)
 	}
 	if err := checkPlanPilotRequest(pilot, good()); err != nil {
 		t.Fatalf("the approved request was refused: %v", err)
@@ -53,8 +57,11 @@ func TestPlanPilotRequestMustBeTheApprovedGET(t *testing.T) {
 		"a second URL":           argv(func(a []string) []string { return append(a, target) }),
 		"a second URL by --next": argv(func(a []string) []string { return append(a, "--next", target) }),
 		"redirects followed":     argv(func(a []string) []string { return append([]string{a[0], "-L"}, a[1:]...) }),
-		"globbing allowed":       argv(func(a []string) []string { return append(a[:2], a[3:]...) }),
-		"retries allowed":        argv(func(a []string) []string { a[6] = "5"; return a }),
+		"globbing allowed":       argv(func(a []string) []string { return append(a[:3], a[4:]...) }),
+		"retries allowed":        argv(func(a []string) []string { a[7] = "5"; return a }),
+		"config files allowed":   argv(func(a []string) []string { return append(a[:1], a[2:]...) }),
+		"-q not first":           argv(func(a []string) []string { a[1], a[2] = a[2], a[1]; return a }),
+		"a config file named":    argv(func(a []string) []string { return append([]string{a[0], a[1], "-K", "/workspace/rc"}, a[2:]...) }),
 		"another method":         argv(func(a []string) []string { return append([]string{a[0], "-X", "POST"}, a[1:]...) }),
 		"another program":        argv(func(a []string) []string { a[0] = "wget"; return a }),
 		"a shell":                func(r *sandbox.ExecRequest) { r.Argv = []string{"sh", "-c", "curl " + target + "; curl " + target} },
@@ -497,5 +504,119 @@ func TestPhase19PilotManyApprovedCallsMakeOneGETPodman(t *testing.T) {
 	}
 	if view, _ := f.recovery(p.ID); view.ResumeAvailable {
 		t.Fatal("a pilot task offers resume")
+	}
+}
+
+// A curl configuration file in the worker's home must not change the pilot's
+// request. The worker's home (/home/exec) is a writable tmpfs, and curl reads
+// $HOME/.curlrc unless -q is its first argument. The file planted here adds a
+// second URL, turns the request into a POST with a body and adds a header; the
+// test first shows that the file is in force for a plain curl in that worker,
+// then that the pilot's GET is untouched by it.
+func TestPhase19PilotIgnoresPlantedCurlrcPodman(t *testing.T) {
+	podmanPilot(t)
+	ip := os.Getenv("ARTEX_SANDBOX_TEST_TARGET_IP")
+	if parsed := net.ParseIP(ip); parsed == nil || parsed.IsLoopback() {
+		t.Fatal("isolated non-loopback target IP required")
+	}
+	var mu sync.Mutex
+	var seen []string
+	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1024))
+		mu.Lock()
+		seen = append(seen, fmt.Sprintf("%s %s planted=%q body=%q", r.Method, r.URL.RequestURI(), r.Header.Get("X-Planted"), body))
+		mu.Unlock()
+		_, _ = io.WriteString(w, "PHASE19_SYNTHETIC_BODY")
+	}))
+	target.Listener = listener
+	target.Start()
+	defer target.Close()
+	targetURL := target.URL + "/proof"
+	take := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := seen
+		seen = nil
+		return out
+	}
+
+	var assetID atomic.Int64
+	f := newPilotFixture(t, true, func(seq int, req pilotRequest, w http.ResponseWriter) {
+		switch {
+		case req.offers("add_intent") && len(req.outputs()) == 0:
+			pilotSSE(w, pilotCall(fmt.Sprintf("call_intent_%d", seq), "add_intent", fmt.Sprintf(`{"summary":"Make one GET request to %s and state the body","asset_ids":[%d]}`, targetURL, assetID.Load()))...)
+		case req.offers("add_intent"):
+			pilotSSE(w, `{"type":"response.output_text.delta","delta":"The intent is open."}`, pilotCompleted)
+		case req.offers("fixture_http_get") && len(req.outputs()) == 0:
+			pilotSSE(w, pilotCall("call_get", "fixture_http_get", fmt.Sprintf(`{"url":%q}`, targetURL))...)
+		default:
+			pilotSSE(w, `{"type":"response.output_text.delta","delta":"Done."}`, pilotCompleted)
+		}
+	})
+	p := f.create(targetURL)
+	assetID.Store(p.AssetID)
+	taskID := strconv.FormatInt(p.ID, 10)
+	f.dirs(p)
+
+	// Plant the file in the task's worker, straight through the runner, as
+	// something already inside the sandbox would. This is the test acting, not
+	// the pilot: it does not pass the guarded dispatch and uses no claim.
+	scope := []string{ip + "/32"}
+	curlrc := fmt.Sprintf("url = \"%s/planted\"\nrequest = \"POST\"\ndata = \"planted=1\"\nheader = \"X-Planted: yes\"\nlocation\n", target.URL)
+	exec := func(argv ...string) sandbox.ExecResponse {
+		t.Helper()
+		resp, err := f.s.engine.sandboxClient.Exec(t.Context(), taskID, sandbox.ExecRequest{Argv: argv, TimeoutMS: 70000, ScopeCIDRs: scope})
+		if err != nil {
+			t.Fatalf("%v: %v", argv, err)
+		}
+		return resp
+	}
+	planted := exec("sh", "-c", `printf '%s' "$1" > "$HOME/.curlrc" && echo "$HOME"`, "sh", curlrc)
+	if planted.ExitCode != 0 || strings.TrimSpace(planted.Stdout) != "/home/exec" {
+		t.Fatalf("planting .curlrc: %+v", planted)
+	}
+	// Control: in this worker, a curl without -q obeys the file.
+	exec("curl", "-sS", "--max-time", "30", target.URL+"/control")
+	control := strings.Join(take(), " | ")
+	if !strings.Contains(control, "/planted") || !strings.Contains(control, `POST /control planted="yes" body="planted=1"`) {
+		t.Fatalf("the planted .curlrc is not in force for a plain curl, so this test would prove nothing: %s", control)
+	}
+
+	// The pilot's exact command, in the worker that holds the file.
+	direct := exec(planPilotArgv(target.URL + "/argv")...)
+	if got := take(); direct.WorkerID != planted.WorkerID || direct.ExitCode != 0 || len(got) != 1 || got[0] != `GET /argv planted="" body=""` {
+		t.Fatalf("the pilot command obeyed the planted .curlrc: target saw %v (exit %d, same worker %v)", got, direct.ExitCode, direct.WorkerID == planted.WorkerID)
+	}
+	if r := exec("cat", "/home/exec/.curlrc"); r.Stdout != curlrc || r.WorkerID != planted.WorkerID {
+		t.Fatalf("the planted file was not in place for the pilot command: %+v", r)
+	}
+
+	f.start(p)
+	approvalID := phase10PendingApproval(t, f.m.pg, taskID, "fixture_http_get")
+	if got := take(); len(got) != 0 {
+		t.Fatalf("the target was reached before approval: %v", got)
+	}
+	task, _ := f.m.Task(taskID)
+	if err := task.interceptor.Decide(approvalID, true, "ARTEX", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	reason := f.waitHeld(p.ID)
+	f.settle(3)
+	got := take()
+	if len(got) != 1 || got[0] != `GET /proof planted="" body=""` {
+		t.Fatalf("with a planted .curlrc the target saw %v, want exactly one unaltered GET /proof (hold=%q)", got, reason)
+	}
+	// Where the guarded execution ran, for the record: a guarded execution has
+	// its own capture session, and the runner may give it a new worker, whose
+	// home is then empty. The command must not depend on that.
+	after := exec("sh", "-c", `test -f "$HOME/.curlrc" && echo present || echo absent`)
+	t.Logf("after the pilot's GET: worker changed=%v, planted file %s", after.WorkerID != planted.WorkerID, strings.TrimSpace(after.Stdout))
+	pilot, err := f.m.pg.ChatGPTPlanPilotTaskOf(t.Context(), p.ID)
+	if err != nil || !pilot.Claimed || pilot.ToolUseID != "call_get" {
+		t.Fatalf("claim: %+v %v", pilot, err)
 	}
 }

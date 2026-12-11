@@ -126,8 +126,14 @@ func (s *Server) planPilotTools(role string, base []actool.CoreTool) []actool.Co
 // single GET of the approved URL. curl is told not to expand the URL into
 // several (globbing), not to follow a redirect and not to retry, so one
 // execution is one request.
+//
+// -q must stay the first argument: it is the only position in which curl
+// honours it, and without it curl reads $CURL_HOME, $XDG_CONFIG_HOME or
+// $HOME/.curlrc before the command line. The worker's home is writable, and a
+// file there can add URLs, change the method, add a body or headers, or
+// follow redirects.
 func planPilotArgv(target string) []string {
-	return []string{"curl", "-fsS", "--globoff", "--max-redirs", "0", "--retry", "0", "--max-time", "60", "--", target}
+	return []string{"curl", "-q", "-fsS", "--globoff", "--max-redirs", "0", "--retry", "0", "--max-time", "60", "--", target}
 }
 
 // planPilotHTTPGet is the worker's tool. Its argument must be the approved
