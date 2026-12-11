@@ -8,13 +8,14 @@ is right.
 ## Short answer
 
 ARTEX can sign in to a ChatGPT account, list its models and send one fixed
-harmless prompt. Separately, ARTEX can run a complete guarded task (planner,
-worker, human approval, sandbox, scoped capture, finding, proof, restart
-recovery, operator retry) **against a mock model with fixture tools**. The two
-halves are not connected: there is no provider that sends ARTEX's real agent
-requests to the real ChatGPT Plan endpoint, and none of ARTEX's ordinary tools
-are admitted to the guarded path. The provider is hidden from the task
-selector and should stay hidden.
+harmless prompt. Separately, the shipped ARTEX binary can run a complete
+guarded task (planner, worker, human approval, sandbox, scoped capture,
+finding, proof, restart recovery, operator retry, consent renewal, model
+request budget) with ARTEX's own core planner and worker tools **against a
+mock model**. The two halves are not connected: there is no provider that
+sends ARTEX's agent requests to the real ChatGPT Plan endpoint, and guarded
+tasks can be created only in validation mode, for synthetic targets. The
+provider is hidden from the task selector and should stay hidden.
 
 ## What exists, by phase
 
@@ -43,7 +44,7 @@ selector and should stay hidden.
 | 18C | `86febc38` | Tool admission table; ARTEX's own planner and worker tools on the guarded path; `WebFetch` withheld | Shipped binary, Podman, mock model |
 | 18D | `aa5537d5` | Screened query strings and form/JSON bodies kept in scoped evidence | Real Podman, runner, proxy container |
 | 18E | `9533099b` | Per-task model request budget with a hard stop; owner extension | Shipped binary, Podman, browser, mock model |
-| 18F | see `git log` | `WebFetch` withheld from every guarded task; approved out-of-scope `Bash` shown to reach nothing | Shipped binary, Podman, mock model |
+| 18F | `e6b243f9` | `WebFetch` withheld from every guarded task; approved out-of-scope `Bash` shown to reach nothing | Shipped binary, Podman, mock model |
 
 ## Fully implemented and validated (within the stated boundary)
 
@@ -166,3 +167,51 @@ on the owner's machine, fixture-level tools, every action approved by hand.
 
 Milestones completed after this document was first written are recorded at
 the end of `PHASE18_VALIDATION.md` and in later phase reports.
+
+## Handoff (state after Phase 18F)
+
+Everything that could be built and validated without a live model request or
+a decision by the account owner is done. What is left is blocked on one of
+those two.
+
+Decisions only the owner can take:
+
+1. **Live request.** Whether, and when, to send ARTEX agent requests with
+   tools to the real endpoint from the owner's account. Until then a
+   production provider cannot be validated, and writing one unvalidated
+   would add risk without evidence. Includes re-reading OpenAI's current
+   terms for plan-based access (see Phase 4 and 5 reports).
+2. **Real consent scope.** The database accepts only the
+   `synthetic_local_fixture` authorization scope (a committed migration). A
+   pilot entry point needs a new scope value and a decision on what a human
+   consents to (which targets, for how long, which tools).
+3. **Credentials in evidence.** A request with a cookie, bearer or custom
+   header is captured incomplete and is not proof. Making authenticated
+   requests provable means storing those headers, or a keyed digest of them,
+   in the panel. That is a data-handling decision.
+4. **HTTPS evidence.** Real targets are HTTPS. Evidence needs TLS
+   interception inside the task's egress proxy (a per-task CA trusted by the
+   sandbox) or a different proof model. Not designed.
+
+Engineering that does not need a decision but was not reached:
+
+- Goal decomposition, side questions, chat, retest and reporting are not on
+  the guarded path. For a guarded task they are either not used (validation
+  tasks carry an explicit goal) or would run through the ordinary provider
+  chain; this was not examined in depth and should be before a pilot.
+- Approvals are decided on the approvals page, not on the recovery page.
+- No per-account or per-day request limit; no paging in the task list.
+- Kubernetes: no capture path, sandbox tests not run (no cluster).
+- `sandbox/scoped_capture_podman_test.go` is not gofmt-clean since before
+  Phase 18; left untouched.
+
+Next implementation task once decision 1 is taken: a production provider
+that reuses `buildCompatibilityRequestAdmit` and `consumeCompatibilityStream`
+with the official endpoint, behind a start-time switch like validation mode,
+first exercised by one supervised request with a read-only tool against a
+synthetic target, with a budget of a handful of requests.
+
+Test environment used throughout Phase 18 (all local, synthetic): disposable
+PostgreSQL container `artex-p17-next-pg` on 127.0.0.1:55437, rootless Podman
+5.4.2, images `artex-worker:local` and `artex-egress-proxy:phase18d`, Node
+22.23.3. Reproduction commands are in `PHASE18_VALIDATION.md`.
