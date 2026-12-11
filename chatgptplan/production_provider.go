@@ -96,6 +96,12 @@ func NewProductionProvider(c ProductionConfig) (*ProductionProvider, error) {
 		observe: func(event string, status int, requestID string) {
 			slog.Info("[plan-live] model request "+event, "endpoint", OfficialEndpoints().Responses, "model", g.Model, "account", g.AccountID, "status", status, "request_id", requestID)
 		},
+		// A 200 that is not an event stream: labels only, never header or body bytes.
+		reject: func(rejected *APIError) {
+			slog.Warn("[plan-live] model response rejected: "+rejected.BodyShape, "endpoint", OfficialEndpoints().Responses, "model", g.Model, "account", g.AccountID,
+				"status", rejected.Status, "request_id", rejected.RequestID, "content_type_header", rejected.ContentTypeHeader,
+				"media_type", rejected.MediaType, "body_format", rejected.BodyFormat, "stream_start", rejected.StreamStart)
+		},
 	}
 	return p, nil
 }

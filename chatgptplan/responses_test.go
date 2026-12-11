@@ -104,9 +104,9 @@ func TestStandaloneResponsesRejectsOtherContentTypesAndBodies(t *testing.T) {
 		{"missing JSON", "", `{"output":[{"type":"message"}]}`, "missing", "json"},
 		{"missing HTML", "", "<!doctype html><html></html>", "missing", "html"},
 		{"missing invalid event", "", "data: {\"type\":\"unrelated\"}\n\n", "missing", "sse"},
-		{"explicit JSON carrying SSE", "application/json; charset=utf-8", "data: {\"type\":\"response.completed\"}\n\n", "application/json", "unread"},
-		{"explicit HTML", "text/html", "<html></html>", "text/html", "unread"},
-		{"untrusted MIME", "text/event-stream; secret=Bearer-token; bad", "data: {\"type\":\"response.completed\"}\n\n", "invalid", "unread"},
+		{"explicit JSON carrying SSE", "application/json; charset=utf-8", "data: {\"type\":\"response.completed\"}\n\n", "application/json", "sse"},
+		{"explicit HTML", "text/html", "<html></html>", "text/html", "html"},
+		{"untrusted MIME", "text/event-stream; secret=Bearer-token; bad", "data: {\"type\":\"response.completed\"}\n\n", "invalid", "sse"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

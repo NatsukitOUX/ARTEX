@@ -337,6 +337,9 @@ type responsesWire struct {
 	// request leaves, then "response" with the status and request id, or
 	// "no_response". It receives nothing of the request or response bodies.
 	observe func(event string, status int, requestID string)
+	// reject, when set, is told about a 200 response that was not read as an
+	// event stream. The error carries fixed labels only.
+	reject func(rejected *APIError)
 }
 
 func (p *responsesWire) note(event string, status int, requestID string) {
@@ -398,19 +401,13 @@ func streamResponses(ctx context.Context, req llm.CompletionRequest, p *response
 				yield(llm.StreamEvent{}, problemFromBody(resp.StatusCode, raw, id))
 				return
 			}
-			reader := io.Reader(resp.Body)
-			media := responseMediaType(resp.Header.Get("Content-Type"))
-			if media == "missing" {
-				prefix, remainder, ok := readFirstSSEEvent(resp.Body)
-				if !ok {
-					resp.Body.Close()
-					yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: media, BodyFormat: bodyFormat(prefix)})
-					return
-				}
-				reader = io.MultiReader(bytes.NewReader(prefix), remainder)
-			} else if media != "text/event-stream" {
+			reader, rejected := openResponseStream(resp, id)
+			if rejected != nil {
 				resp.Body.Close()
-				yield(llm.StreamEvent{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: media})
+				if p.reject != nil {
+					p.reject(rejected)
+				}
+				yield(llm.StreamEvent{}, rejected)
 				return
 			}
 			localBudget := req.MaxTokens

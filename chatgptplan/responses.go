@@ -44,6 +44,12 @@ type APIError struct {
 	BodyShape  string    `json:"body_shape,omitempty"`
 	MediaType  string    `json:"media_type,omitempty"`
 	BodyFormat string    `json:"body_format,omitempty"`
+	// ContentTypeHeader is "present" or "absent" and StreamStart says why the
+	// start of the body was not taken for a Responses event stream. Like
+	// MediaType and BodyFormat they are fixed labels, set only for a 200
+	// response that was not read as a stream; no header or body bytes are kept.
+	ContentTypeHeader string `json:"content_type_header,omitempty"`
+	StreamStart       string `json:"stream_start,omitempty"`
 }
 
 func (e *APIError) Error() string {
@@ -260,20 +266,52 @@ func (c *Client) InferStandalone(ctx context.Context, accessToken, model string)
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return InferenceResult{}, problemFromBody(resp.StatusCode, raw, id)
 	}
-	mediaType := responseMediaType(resp.Header.Get("Content-Type"))
-	if mediaType == "text/event-stream" {
-		return consumeResponseStream(io.LimitReader(resp.Body, 2<<20), model, id)
+	stream, rejected := openResponseStream(resp, id)
+	if rejected != nil {
+		return InferenceResult{}, rejected
 	}
-	if mediaType == "missing" {
-		// The live public Responses endpoint has returned a valid SSE body
-		// without Content-Type. Accept only a framed, typed first event.
-		prefix, remainder, ok := readFirstSSEEvent(resp.Body)
-		if ok {
-			return consumeResponseStream(io.LimitReader(io.MultiReader(bytes.NewReader(prefix), remainder), 2<<20), model, id)
+	return consumeResponseStream(io.LimitReader(stream, 2<<20), model, id)
+}
+
+const (
+	// sniffLineLimit bounds one line of the first event when a response has no
+	// Content-Type. It is the stream parser's own line limit: the first event
+	// of a real response (response.created) repeats the request's instructions
+	// and tools and is far longer than a network buffer.
+	sniffLineLimit = 2 << 20
+	// rejectedBodyPrefix is how much of a refused body is read to classify it.
+	rejectedBodyPrefix = 512
+)
+
+// openResponseStream decides whether a 200 response may be read as a Responses
+// event stream. It may when the response says text/event-stream, or when it
+// has no Content-Type and its body starts with one framed, typed Responses
+// event. Anything else is refused with fixed labels: whether the header was
+// there, the media type's class, the class of a bounded prefix of the body,
+// and for a headerless body why its start was not accepted. The body of a
+// refused response is not parsed, returned, logged or stored.
+func openResponseStream(resp *http.Response, id string) (io.Reader, *APIError) {
+	header := "absent"
+	if len(resp.Header.Values("Content-Type")) > 0 {
+		header = "present"
+	}
+	media := responseMediaType(resp.Header.Get("Content-Type"))
+	if media == "text/event-stream" {
+		return resp.Body, nil
+	}
+	rejected := &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: media, ContentTypeHeader: header}
+	if media == "missing" {
+		prefix, remainder, why := readFirstSSEEvent(resp.Body)
+		if why == "" {
+			return io.MultiReader(bytes.NewReader(prefix), remainder), nil
 		}
-		return InferenceResult{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: mediaType, BodyFormat: bodyFormat(prefix)}
+		rejected.BodyFormat, rejected.StreamStart = bodyFormat(prefix), why
+		return nil, rejected
 	}
-	return InferenceResult{}, &APIError{Kind: KindUpstream, Status: 200, RequestID: id, BodyShape: "unexpected_content_type", MediaType: mediaType, BodyFormat: "unread"}
+	prefix := make([]byte, rejectedBodyPrefix)
+	n, _ := io.ReadFull(resp.Body, prefix)
+	rejected.BodyFormat = bodyFormat(prefix[:n])
+	return nil, rejected
 }
 
 // responseMediaType reports only a fixed, safe label. MIME parameters and
@@ -287,7 +325,7 @@ func responseMediaType(raw string) string {
 		return "invalid"
 	}
 	switch mediaType {
-	case "text/event-stream", "application/json", "text/html", "application/problem+json":
+	case "text/event-stream", "application/json", "text/html", "application/problem+json", "text/plain":
 		return mediaType
 	default:
 		return "other"
@@ -312,38 +350,68 @@ func bodyFormat(prefix []byte) string {
 	return "other"
 }
 
-// readFirstSSEEvent bounds the missing-header sniff to two short lines. It
-// replays those bytes to the normal parser; no response body is logged.
-func readFirstSSEEvent(body io.Reader) ([]byte, io.Reader, bool) {
+// readFirstSSEEvent reads the first event of a body that came without a
+// Content-Type: an optional "event:" line and a "data:" line, each at most
+// sniffLineLimit long. It returns what it read, the reader to continue from,
+// and "" when that is a typed Responses event; otherwise a fixed label for
+// why it is not. The bytes are replayed to the normal parser on success and
+// never logged.
+func readFirstSSEEvent(body io.Reader) ([]byte, io.Reader, string) {
 	reader := bufio.NewReaderSize(body, 4096)
-	first, err := reader.ReadSlice('\n')
-	if err != nil {
-		return append([]byte(nil), first...), reader, false
+	first, why := readSniffLine(reader)
+	prefix := first
+	if why != "" {
+		return prefix, reader, why
 	}
-	prefix := append([]byte(nil), first...)
 	line := strings.TrimSpace(string(first))
 	if strings.HasPrefix(line, "event:") {
 		eventType := strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		if !responseEventType(eventType) {
-			return prefix, reader, false
+			return prefix, reader, "event_not_a_response_event"
 		}
-		second, err := reader.ReadSlice('\n')
+		second, why := readSniffLine(reader)
 		prefix = append(prefix, second...)
-		if err != nil {
-			return prefix, reader, false
+		if why != "" {
+			return prefix, reader, why
 		}
 		line = strings.TrimSpace(string(second))
 	}
 	if !strings.HasPrefix(line, "data:") {
-		return prefix, reader, false
+		return prefix, reader, "no_data_line"
 	}
 	var event struct {
 		Type string `json:"type"`
 	}
-	if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &event) != nil || !responseEventType(event.Type) {
-		return prefix, reader, false
+	if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &event) != nil {
+		return prefix, reader, "data_not_json"
 	}
-	return prefix, reader, true
+	if !responseEventType(event.Type) {
+		return prefix, reader, "data_not_a_response_event"
+	}
+	return prefix, reader, ""
+}
+
+// readSniffLine reads one line, newline included, of at most sniffLineLimit
+// bytes. The label is "" for a complete line, "empty_body" or
+// "line_not_terminated" when the body ends first, and "line_too_long".
+func readSniffLine(reader *bufio.Reader) ([]byte, string) {
+	var line []byte
+	for {
+		part, err := reader.ReadSlice('\n')
+		line = append(line, part...)
+		switch {
+		case err == nil:
+			return line, ""
+		case errors.Is(err, bufio.ErrBufferFull):
+			if len(line) > sniffLineLimit {
+				return line, "line_too_long"
+			}
+		case len(bytes.TrimSpace(line)) == 0:
+			return line, "empty_body"
+		default:
+			return line, "line_not_terminated"
+		}
+	}
 }
 
 func responseEventType(v string) bool { return v == "error" || strings.HasPrefix(v, "response.") }

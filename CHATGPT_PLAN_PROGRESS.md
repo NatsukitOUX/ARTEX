@@ -14,9 +14,10 @@ finding, proof, restart recovery, operator retry, consent renewal, model
 request budget) with ARTEX's own core planner and worker tools **against a
 mock model**. Since Phase 19 a production provider for the real endpoint exists, behind
 a start-time switch that allows one supervised task with three model requests
-against a synthetic target. **It has not been run against OpenAI**: it is
-validated against a local mock only, and the first live request waits for the
-owner's go-ahead (`PHASE19_VALIDATION.md`, sections 4 and 5). Guarded tasks
+against a synthetic target. **One supervised live request was sent on
+2026-12-11 and failed before the response was read** (`PHASE19_VALIDATION.md`,
+section 6); everything else is validated against a local mock only, and a
+second live run needs the owner's separate go-ahead. Guarded tasks
 can still be created only for synthetic targets. The provider is hidden from
 the task selector and should stay hidden.
 
@@ -50,6 +51,7 @@ the task selector and should stay hidden.
 | 18F | `e6b243f9` | `WebFetch` withheld from every guarded task; approved out-of-scope `Bash` shown to reach nothing | Shipped binary, Podman, mock model |
 | 19 | `c34e3362` | `chatgptplan.ProductionProvider` (fixed official endpoint, OAuth token only, reasoning round trip); plan live pilot mode (one task, three requests, synthetic target, confirmed start); hold on model error | Mock only: provider unit tests, real engine with Podman, shipped binary for the switch. No live request |
 | 19 hardening | `7c7f8390` | Pilot task record and single GET claim (migration 0044); pilot tool takes only the approved URL; gate at the sandbox dispatch; admission trigger | Database, dispatch-level, Podman end to end, shipped binary. No live request |
+| 19C | this commit | First supervised live request (one of three, failed: HTTP 200 refused as `unexpected_content_type`, task held, no tool, target not contacted); refused 200 responses now classified in the log and the hold reason; first event of a headerless stream no longer limited to 4096 bytes | **Live**: one request. Diagnostics: offline, real engine with Podman |
 
 ## Fully implemented and validated (within the stated boundary)
 

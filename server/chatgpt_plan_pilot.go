@@ -557,7 +557,9 @@ func planModelErrorReason(err error) string {
 		if api.Status != 0 {
 			out += fmt.Sprintf(", HTTP %d", api.Status)
 		}
-		for _, f := range [][2]string{{"code", api.Code}, {"param", api.Param}, {"shape", api.BodyShape}, {"request", api.RequestID}} {
+		for _, f := range [][2]string{{"code", api.Code}, {"param", api.Param}, {"shape", api.BodyShape},
+			{"content-type header", api.ContentTypeHeader}, {"media type", api.MediaType}, {"body format", api.BodyFormat}, {"stream start", api.StreamStart},
+			{"request", api.RequestID}} {
 			if f[1] != "" {
 				out += ", " + f[0] + " " + f[1]
 			}

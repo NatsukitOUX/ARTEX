@@ -3,9 +3,10 @@
 Branch `feature/chatgpt-plan-provider`. This phase adds the provider that sends
 an ARTEX task's model requests to the documented ChatGPT plan endpoint, a
 start-time switch that allows exactly one supervised task to use it, and the
-offline validation of both. **No live model request was sent in this phase.**
-Every test ran against a local mock; the general task selector is unchanged
-and stays NO-GO.
+offline validation of both. No live model request was sent while sections 1
+to 5 were written; every test ran against a local mock. **One supervised live
+request has been sent since, and it failed: see section 6.** The general task
+selector is unchanged and stays NO-GO.
 
 Sources: OpenAI's Sign in with ChatGPT pages for open-source apps (overview,
 models and inference, preview limitations, sign-in, accounts and sessions,
@@ -83,9 +84,10 @@ What the mode enforces:
   `synthetic_local_fixture`. The hardening pass added one migration,
   `0044_chatgpt_plan_pilot_tasks.sql`; 0037–0043 are unchanged.
 
-### 19C. Supervised test: prepared, not run
+### 19C. Supervised test
 
-Section 4 is the procedure. Nothing in it has been executed against OpenAI.
+Section 4 is the procedure. It was run once on 2026-12-11; section 6 is the
+record of that run and of the diagnostic change that followed.
 
 ## 2. Offline validation (19B)
 
@@ -341,8 +343,10 @@ itself and the gate refuses a request that carries any environment.
 
 ## 3. Limitations
 
-- **Never run against OpenAI.** Everything about the live route is from the
-  documentation. Section 5 lists what the first live request will test.
+- **One live request, which failed before the stream was read** (section 6).
+  Everything else about the live route is still from the documentation.
+  Section 5 lists what a live request is expected to test; none of it has
+  been answered yet.
 - **The budget of three does not close the loop on the worker's tool.** The
   planner uses two requests (its call and the turn after it) and the worker
   one. The worker's GET runs after approval and its result is stored, but the
@@ -500,3 +504,185 @@ The owner's decisions:
    content. Whether this use is acceptable under OpenAI's terms for the
    account is not something this report can settle.
 2. **The go-ahead itself**, given at step 7, after steps 1–6 have been checked.
+
+## 6. First supervised live request (19C) and response diagnostics
+
+### The run, 2026-12-11
+
+Carried out by the account owner's instruction, following section 4, with the
+binary built from `5851f5f3`.
+
+What differed from the procedure as written:
+
+- **The owner's installation was at migration 31, not 43.** Its database (the
+  Compose stack's volume) holds the only real ChatGPT connection. Starting
+  this branch's binary on it would have applied 0032 to 0044, after which the
+  installed image no longer starts. The pilot therefore ran on a restored
+  `pg_dump` of that database in the local test PostgreSQL; the original was
+  dumped and left as it was.
+- **The existing connection could not be used as it stood.** It predates
+  migration 0032, so it had no owner, and the pilot refuses an account the
+  caller does not own. The owner reconnected through OAuth in an ordinary
+  panel start; nothing was written to the credential row by hand.
+- **Task directories were not made world-writable.** Mode 0770 with an ACL
+  entry for the container user's mapped uid was enough for the worker and the
+  proxy under rootless Podman; `chmod 777` in step 6 is not needed.
+- The panel listened on the OAuth callback port (8787), since the callback is
+  served by the panel itself.
+
+Before the start: one task, `started:false`, budget 3, model `gpt-5.6-luna`
+(listed for the account), target `http://192.168.122.1:18080/proof` on the
+host's inactive libvirt bridge, GET claim empty, target log empty, runner
+`ok`/`docker:true`. A sandbox probe reached the target through the task proxy
+and got 403 for another private address, the LAN address and a public name. A
+second preparation was refused with 409. The resume, retry, budget and start
+routes were not called for testing on the live task.
+
+The owner authorized task 1 by name. Result:
+
+| | |
+| --- | --- |
+| Model requests sent | 1 of 3 (planner), to `https://api.openai.com/v1/responses` |
+| Response | HTTP 200 after about two seconds, no `X-Request-Id` |
+| Outcome | Refused by the provider before the stream parser: `upstream_error, HTTP 200, shape unexpected_content_type` |
+| Task | Held, "the model was not asked again"; requests 2 and 3 not sent; nothing retried |
+| Tools | None called; no intent, no approval request, no sandbox dispatch |
+| Target | Not contacted; access log empty; GET claim unused; no runner admission |
+| Tokens counted | 0 in, 0 out |
+| OAuth | No refresh |
+
+The panel was then stopped. Task 1 stays held in the pilot database; it is not
+resumed or retried.
+
+### What the record did not say
+
+The provider reads a 200 response as a stream when its `Content-Type` is
+`text/event-stream`, or when the header is absent and the body begins with one
+framed Responses event. It had already classified the response when it
+refused it, but only the shape reached the hold reason and the log. So the run
+does not show whether the header was absent, or which type it named, or what
+kind of body came with it. The four questions of section 5 were not reached.
+
+### A defect found while reading the code
+
+For a response without `Content-Type`, the first event was read with a 4096
+byte line buffer, and a longer first line was treated as "not a stream". The
+first event of a real response, `response.created`, repeats the request's
+instructions and tool declarations. For an ARTEX planner request that is many
+times 4096 bytes; for the Phase 2 standalone prompt, where the live route was
+seen to answer without `Content-Type`, it was not. A valid headerless stream
+for a task request was therefore refused offline, in a test, with exactly the
+shape the live run recorded.
+
+**This is a possible cause of the live failure, not an established one.** The
+live response was not kept, and a JSON or HTML body would have produced the
+same record.
+
+### Changes
+
+- `chatgptplan/responses.go`
+  - `openResponseStream` is now the single decision for both the standalone
+    request and the task providers. Acceptance is unchanged in kind:
+    `text/event-stream`, or no header and a typed first Responses event.
+    JSON, HTML and every other type are still refused, including when their
+    body is a valid stream.
+  - A refused response is classified with fixed labels only (below). A body
+    that came with a wrong header is classified from its first 512 bytes; it
+    was previously not read at all (`unread`).
+  - The first event of a headerless body may now be as long as the stream
+    parser's own line limit (2 MiB per line, at most two lines), instead of
+    4096 bytes. Beyond that the response is refused as `line_too_long`.
+  - `text/plain` is named as a media type instead of falling under `other`.
+- `chatgptplan/compat_provider.go`: uses `openResponseStream`; the wire has a
+  `reject` callback next to `observe`.
+- `chatgptplan/production_provider.go`: logs
+  `[plan-live] model response rejected: unexpected_content_type` with the
+  labels.
+- `server/chatgpt_plan_pilot.go`: the hold reason includes the labels.
+- `server/chatgpt_plan.go`: the standalone test route's error answer includes
+  the two new fields.
+
+Diagnostic fields of a refused 200 response (`chatgptplan.APIError`):
+
+| Field | Values |
+| --- | --- |
+| `upstream_status` | 200 |
+| `request_id` | The `X-Request-Id`, kept only if it is at most 128 printable ASCII characters (unchanged) |
+| `content_type_header` (new) | `present`, `absent` |
+| `media_type` | `missing`, `invalid`, `text/event-stream`, `application/json`, `application/problem+json`, `text/html`, `text/plain`, `other` |
+| `body_format` | `sse`, `json`, `html`, `empty`, `other` |
+| `stream_start` (new; headerless bodies only) | `empty_body`, `line_not_terminated`, `line_too_long`, `event_not_a_response_event`, `no_data_line`, `data_not_json`, `data_not_a_response_event` |
+
+A hold now reads, for example: `the plan request failed: upstream_error, HTTP
+200, shape unexpected_content_type, content-type header present, media type
+application/json, body format json, request req_…; the model was not asked
+again`.
+
+Not recorded, by construction: header values (MIME parameters included), any
+byte of the body, the access token, cookies. The labels are constants chosen
+by comparison; nothing from the response is copied into them.
+
+### Tests
+
+New, all offline (a test transport carries requests addressed to the
+official endpoint to a local mock):
+
+| Test | What it shows |
+| --- | --- |
+| `chatgptplan` `TestProductionRejectedResponseDiagnostics` (21 cases) | HTTP 200 with `application/json` (plain, with charset, problem+json), `text/html`, `text/plain`, an unlisted type, an empty octet stream, a malformed header carrying a marker, a header that is one word; a JSON or plain-text header on a body that is a valid stream; 3 MiB bodies with a marker at the start or the end; no header with JSON, HTML, text, nothing, a foreign event, a foreign event name, non-JSON data, and a first line that never ends. Each: refused, one request, no event released, the expected four labels, the request id kept, one bounded log line with the labels, and no body text, header value, cookie or access token in the error, its JSON form or the log. |
+| `chatgptplan` `TestProductionAcceptsOnlyEventStreams` (8 cases) | `text/event-stream` (plain, with charset, upper case) and a headerless valid stream are read: one tool call, one completion, nothing logged as rejected. Includes a first event of about 600 KB with and without an `event:` line; the headerless one was refused before this change. |
+| `chatgptplan` `TestFirstSSEEventSniffIsBoundedAndReplayed` | The sniff hands back every byte it read; an endless first line stops at the limit. |
+| `chatgptplan` `TestStandaloneResponsesRejectsOtherContentTypesAndBodies` (existing, updated) | The standalone route now classifies the body of a wrongly typed response instead of reporting `unread`. |
+| `server` `TestPlanModelErrorReasonNamesTheResponseClassification` | The hold text carries the labels; an unrelated error reads as before. |
+| `server` `TestPhase19PilotUnexpectedContentTypeHoldsWithLabels` (Podman, real engine) | The live failure reproduced with a JSON answer and with a headerless HTML answer: one request, task held with the labels in its record, no body text or token there, usage 1 of 3, no tool call, no admission, GET claim unused, second start 409, no further request. |
+
+Runs on the final code, 2026-12-11, each database suite on a fresh database:
+
+| Suite | Result |
+| --- | --- |
+| `go vet ./chatgptplan ./server ./agent ./db`; `gofmt` on the changed files | pass |
+| `go test ./chatgptplan` | pass |
+| `go test -race ./chatgptplan` | pass |
+| `./server -run 'TestPhase19\|TestPlanLivePilot\|TestPlanPilot\|TestPlanModelErrorReason\|TestPlanDispatch'` with rootless Podman and the rebuilt shipped binary | 16 pass: the 13 earlier pilot tests unchanged (budget, approval, one GET, curl `-q`, refresh, usage limit, shipped switch), `TestPlanDispatchWithoutAJournaledCallFailsClosed`, and the two new ones |
+| The same selection under `-race` | pass |
+| `TestPhase16ModelDrivenPodmanHTTP`, `TestPhase16RestartHoldsUnacknowledgedAction`, `TestPhase17DModelDrivenLineagePodman` (mock model through the shared wire code) | pass |
+| `go test ./agent` with PostgreSQL | pass |
+| `go test ./server` (full), with only `ARTEX_PG_DSN` set, as in the earlier regressions | pass |
+
+Not run in this pass: the frontend suites, `./db`, the sandbox package's own
+Podman suite, the restart harness and `TestPhase18CArtexToolsShipped` /
+`TestPhase18EModelBudgetShipped` (selected, but skipped by their own
+environment gate). Nothing they cover was changed, except that the restart
+harness's mock goes through `openResponseStream` with `text/event-stream`,
+the path the Phase 16, 17D and 19 Podman tests above exercise.
+
+One run to disregard: the full `./server` suite was first started with the
+Podman test variables also set. From about five minutes in, 73 unrelated
+tests answered `401 token is invalid or expired`. The same code passed when
+the suite was run the documented way. Running the whole package with the
+model-driven Podman tests enabled in the same process is not a supported
+combination; why was not investigated.
+
+No request went to OpenAI in this pass.
+
+### Before a second supervised pilot
+
+1. The owner's separate authorization, naming the new task. A second pilot is
+   a new panel process, a new task and a new one-hour consent.
+2. Rebuild the binary from the commit that contains this section and confirm
+   its revision.
+3. The account: still connected, still owned, both scopes, model still
+   listed. The access token will have expired; the first request refreshes it.
+4. Runner, proxy image, target and sandbox probe as in the first run; target
+   log empty.
+5. Know what the second run can show. If the response is a headerless stream,
+   it is now read and the run proceeds to the questions of section 5. If it is
+   not, the hold names the header, media type and body format, and the next
+   step follows from them: `application/json` or `json` means the route did
+   not stream and the request needs a change; `text/html` or `html` points to
+   something in front of the API, not to ARTEX; `stream_start` names what the
+   sniff did not accept.
+6. Known gaps in the sniff, left as they are: a headerless body that starts
+   with an SSE comment (`:`), an `id:` or `retry:` field, or a blank line is
+   refused (`no_data_line`). The label would show it.
+7. The use decision of section 5 is unchanged and is still the owner's.
