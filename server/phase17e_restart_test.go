@@ -39,35 +39,7 @@ import (
 // provider to a mock endpoint, and adding one would be a production path to a
 // provider that must stay hidden.
 func TestPhase17ERestartCheckpoints(t *testing.T) {
-	runnerBinary := os.Getenv("ARTEX_PHASE17_RUNNER_BINARY")
-	if os.Getenv("ARTEX_PHASE17E") != "1" || runnerBinary == "" {
-		t.Skip("requires built runner, disposable PostgreSQL, rootless Podman and an isolated target address")
-	}
-	skipWithoutDSN(t)
-	ip := os.Getenv("ARTEX_SANDBOX_TEST_TARGET_IP")
-	if parsed := net.ParseIP(ip); parsed == nil || parsed.IsLoopback() {
-		t.Fatal("isolated non-loopback target IP required")
-	}
-	dsn, _, err := db.DSN()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pg.Close()
-
-	h := &p17eHarness{pg: pg, ip: ip, runnerBinary: runnerBinary, hits: map[string]int{}, holds: map[string]chan struct{}{}, reached: make(chan string, 16)}
-	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := httptest.NewUnstartedServer(http.HandlerFunc(h.serveTarget))
-	target.Listener = listener
-	target.Start()
-	defer target.Close()
-	h.targetURL = target.URL
+	h := newP17eHarness(t)
 
 	// 1. Before human approval.
 	t.Run("1_before_approval", func(t *testing.T) {
@@ -399,6 +371,42 @@ func TestPhase17ERestartCheckpoints(t *testing.T) {
 	})
 }
 
+// newP17eHarness starts the synthetic target and opens the disposable
+// database for the real-process restart tests.
+func newP17eHarness(t *testing.T) *p17eHarness {
+	t.Helper()
+	runnerBinary := os.Getenv("ARTEX_PHASE17_RUNNER_BINARY")
+	if os.Getenv("ARTEX_PHASE17E") != "1" || runnerBinary == "" {
+		t.Skip("requires built runner, disposable PostgreSQL, rootless Podman and an isolated target address")
+	}
+	skipWithoutDSN(t)
+	ip := os.Getenv("ARTEX_SANDBOX_TEST_TARGET_IP")
+	if parsed := net.ParseIP(ip); parsed == nil || parsed.IsLoopback() {
+		t.Fatal("isolated non-loopback target IP required")
+	}
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pg.Close() })
+
+	h := &p17eHarness{pg: pg, ip: ip, runnerBinary: runnerBinary, hits: map[string]int{}, holds: map[string]chan struct{}{}, reached: make(chan string, 16)}
+	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewUnstartedServer(http.HandlerFunc(h.serveTarget))
+	target.Listener = listener
+	target.Start()
+	t.Cleanup(target.Close)
+	h.targetURL = target.URL
+	return h
+}
+
 type p17eHarness struct {
 	pg           *db.DB
 	ip           string
@@ -435,7 +443,14 @@ func (h *p17eHarness) hold(path string) (release func()) {
 	h.holds[path] = ch
 	h.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(func() { close(ch) }) }
+	return func() {
+		once.Do(func() {
+			close(ch)
+			h.mu.Lock()
+			delete(h.holds, path)
+			h.mu.Unlock()
+		})
+	}
 }
 
 func (h *p17eHarness) hitCount(path string) int {
@@ -655,8 +670,8 @@ func (sc *p17eScenario) serveModel(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(last, "fixture_traffic_search_"):
 			var exchange string
 			var intent int64
-			_ = sc.h.pg.QueryRowContext(ctx, `SELECT exchange_id FROM chatgpt_plan_execution_captures WHERE task_id=$1 AND complete ORDER BY recorded_at LIMIT 1`, st.TaskID).Scan(&exchange)
-			_ = sc.h.pg.QueryRowContext(ctx, `SELECT n.id FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.kind='intent' ORDER BY n.id LIMIT 1`, st.TaskID).Scan(&intent)
+			_ = sc.h.pg.QueryRowContext(ctx, `SELECT exchange_id FROM chatgpt_plan_execution_captures WHERE task_id=$1 AND complete ORDER BY recorded_at DESC LIMIT 1`, st.TaskID).Scan(&exchange)
+			_ = sc.h.pg.QueryRowContext(ctx, `SELECT n.id FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.kind='intent' ORDER BY n.id DESC LIMIT 1`, st.TaskID).Scan(&intent)
 			if exchange == "" || intent == 0 {
 				text("No complete capture is available.")
 				return

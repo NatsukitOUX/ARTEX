@@ -24,7 +24,11 @@ func (d *DB) BindChatGPTPlanActionCall(ctx context.Context, taskID, intentID int
 	if taskID <= 0 || intentID <= 0 || toolUseID == "" || len(toolUseID) > 256 {
 		return false, nil
 	}
-	res, err := d.ExecContext(ctx, `WITH approvals AS (
+	return bindPlanActionCall(ctx, d, taskID, intentID, toolUseID)
+}
+
+func bindPlanActionCall(ctx context.Context, q planExecer, taskID, intentID int64, toolUseID string) (bool, error) {
+	res, err := q.ExecContext(ctx, `WITH approvals AS (
  SELECT p.id, p.tool_name, p.audit->>'input_digest' AS digest, COALESCE(p.audit->>'approver','') AS approver
  FROM intercept_pending p
  WHERE p.task_id=($1::bigint)::text AND p.status='allowed' AND p.decided_by='human'

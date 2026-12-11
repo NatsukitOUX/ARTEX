@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -328,6 +329,15 @@ func TestPhase17EPanelChild(t *testing.T) {
 			api.Close()
 			s.releasePlanOwnerships()
 			os.Exit(0)
+		}
+		// The harness changes the task's scope through the panel, as an
+		// operator would, to prove a retry does not follow it.
+		if raw, err := os.ReadFile(filepath.Join(ctl, "add-scope")); err == nil {
+			_ = os.Remove(filepath.Join(ctl, "add-scope"))
+			if _, err := m.Assets().AddOperatorScope(state.TaskID, "ip", strings.TrimSpace(string(raw)), "phase17f changed scope"); err != nil {
+				t.Errorf("add scope: %v", err)
+			}
+			_ = os.WriteFile(filepath.Join(ctl, "add-scope-done"), nil, 0o600)
 		}
 		again := filepath.Join(ctl, fmt.Sprintf("resume-again-%d", attempt+1))
 		if _, err := os.Stat(again); err == nil {

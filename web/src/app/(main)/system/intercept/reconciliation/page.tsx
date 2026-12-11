@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { apiFetch } from "@/lib/api-fetch";
+import { callKind, callKindLabel, receiptText, resumeRequest, retryRequest, type RecoveryCall, type RecoveryView } from "@/lib/plan-recovery";
 
 type Assessment = { actor: string; outcome: string; justification: string; decided_at: string };
 type Action = { intent_id: number; first_dispatched_at: string; execution_state: string; assessment: Assessment | null };
@@ -48,27 +49,107 @@ function ActionAssessment({ taskID, action, reload }: { taskID: number; action: 
       <label className="block">Justification and evidence checked
         <textarea className="mt-1 block w-full rounded border p-2" maxLength={3000} value={justification} onChange={(e) => setJustification(e.target.value)} disabled={busy} />
       </label>
-      <p>This permanent assessment does not authorize a retry or verify a finding.</p>
+      <p>This permanent assessment does not authorize a retry or verify a finding. An assessment of completed blocks retry.</p>
       <Button disabled={busy || !justification.trim()} onClick={submit}>Record assessment</Button>
     </>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }
 
+function RecoveryCallCard({ taskID, call, reload }: { taskID: number; call: RecoveryCall; reload: () => Promise<void> }) {
+  const kind = callKind(call);
+  const [justification, setJustification] = React.useState("");
+  const [acknowledged, setAcknowledged] = React.useState(false);
+  const [consent, setConsent] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const body = retryRequest(call, { justification, acknowledged, consent });
+  async function submit() {
+    if (!body) return;
+    setBusy(true); setError("");
+    try { await request(`/chatgpt-plan/tasks/${taskID}/recovery/retry`, body); }
+    catch (e) { setError(e instanceof Error ? e.message : "Unable to record the retry decision"); }
+    finally { setBusy(false); await reload(); }
+  }
+  const evidence = call.evidence;
+  return <section className="space-y-2 rounded border p-4" data-call-kind={kind}>
+    <h3 className="font-semibold">{call.tool} · {call.tool_use_id}{call.retry_of_attempt ? ` · re-issued by retry attempt ${call.retry_of_attempt}` : ""}</h3>
+    <p><strong>{callKindLabel[kind]}</strong></p>
+    <p>Call state: {call.call_state}{call.class ? ` · recovery classification: ${call.class}` : ""}{call.intent_id ? ` · intent ${call.intent_id}` : ""}</p>
+    {call.reason && <p className="whitespace-pre-wrap">Recorded: {call.reason}</p>}
+    {call.class_reason && <p className="whitespace-pre-wrap">Classification: {call.class_reason}</p>}
+    <p>Runner receipt: {receiptText(call)}</p>
+    {evidence && <p>Evidence: capture session {evidence.session_recorded ? "recorded" : "not recorded"}{evidence.session_recorded ? ` (${evidence.exclusive ? "exclusive" : "not exclusive"}, ${evidence.sealed ? "sealed" : "not sealed"})` : ""} · {evidence.captures} captured exchange(s), {evidence.complete_captures} complete</p>}
+    {call.assessment && <p className="whitespace-pre-wrap">Operator assessment: {call.assessment.outcome} — {call.assessment.actor}, {call.assessment.decided_at}: {call.assessment.justification}</p>}
+    <details><summary>Arguments</summary><pre className="overflow-auto whitespace-pre-wrap">{call.input}</pre></details>
+    {call.retry?.attempt && <p>Retry attempt {call.retry.attempt.id} authorized by {call.retry.attempt.actor} at {call.retry.attempt.authorized_at}; new intent {call.retry.attempt.retry_intent_id}, {call.retry.attempt.execution_id ? `execution ${call.retry.attempt.execution_id}` : "not yet admitted"}. This original execution is never started again.</p>}
+    {kind === "blocked" && (call.retry?.blocked_reasons ?? []).map((reason) => <p key={reason} className="whitespace-pre-wrap">Retry blocked: {reason}</p>)}
+    {kind === "retry_decision" && <div className="space-y-2 border-t pt-3">
+      <p>The runner started this action and no completion was recorded. The target may already have received it. A retry creates a new, linked attempt; it does not run until you make a separate resume decision and a human approves the re-issued call.</p>
+      <label className="block">Justification and evidence checked
+        <textarea className="mt-1 block w-full rounded border p-2" maxLength={3000} value={justification} onChange={(e) => setJustification(e.target.value)} disabled={busy} />
+      </label>
+      <label className="block"><input type="checkbox" className="mr-2" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} disabled={busy} />I acknowledge that retrying may cause the external effect a second time.</label>
+      <label className="block"><input type="checkbox" className="mr-2" checked={consent} onChange={(e) => setConsent(e.target.checked)} disabled={busy} />I consent to this retry under my current login session and the task&apos;s recorded scope.</label>
+      <Button variant="destructive" disabled={busy || !body} onClick={submit}>Authorize retry as a new attempt</Button>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}
+
+function Recovery({ view, reload }: { view: RecoveryView; reload: () => Promise<void> }) {
+  const [justification, setJustification] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const body = resumeRequest(view, justification);
+  async function resume() {
+    if (!body) return;
+    setBusy(true); setError("");
+    try { await request(`/chatgpt-plan/tasks/${view.task_id}/recovery/resume`, body); setJustification(""); }
+    catch (e) { setError(e instanceof Error ? e.message : "Unable to resume"); }
+    finally { setBusy(false); await reload(); }
+  }
+  const calls = view.calls ?? [];
+  return <section className="space-y-3">
+    <h2 className="font-semibold">Guarded recovery</h2>
+    <p>Task is {view.paused ? "paused" : "running"}, {view.held ? "held for recovery" : "not held"}; owned by {view.owner.replace("_", " ")}.</p>
+    {calls.length === 0 && <p>No suspended or uncertain tool call is recorded.</p>}
+    {calls.map((call) => <RecoveryCallCard key={`${call.response_id}:${call.tool_use_id}`} taskID={view.task_id} call={call} reload={reload} />)}
+    <div className="space-y-2 rounded border p-4">
+      <h3 className="font-semibold">Safe resume</h3>
+      <p>Resume continues only calls that provably never started and answers calls that provably completed. It never runs an action whose outcome is uncertain, and it is refused while one is unresolved.</p>
+      {(view.resume_blocked ?? []).map((reason) => <p key={reason} className="whitespace-pre-wrap">Resume blocked: {reason}</p>)}
+      <label className="block">Justification
+        <textarea className="mt-1 block w-full rounded border p-2" maxLength={3000} value={justification} onChange={(e) => setJustification(e.target.value)} disabled={busy || !view.resume_available} />
+      </label>
+      <Button disabled={busy || !body} onClick={resume}>Resume guarded task</Button>
+      {error && <p role="alert">{error}</p>}
+    </div>
+    <details><summary>Operator decisions ({(view.operator_decisions ?? []).length})</summary>
+      <ul>{(view.operator_decisions ?? []).map((d) => <li key={d.id} className="whitespace-pre-wrap">{d.decided_at} · {d.actor} · {d.decision} · {d.outcome} — {d.justification}{d.detail ? ` (${d.detail})` : ""}</li>)}</ul>
+    </details>
+    <details><summary>Recovery blocks and resume claims</summary><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify({ recovery_blocks: view.recovery_blocks, claims: view.claims, retry_attempts: view.retry_attempts }, null, 2)}</pre></details>
+  </section>;
+}
+
 export default function ReconciliationPage() {
   const [task, setTask] = React.useState("");
   const [review, setReview] = React.useState<Review | null>(null);
+  const [recovery, setRecovery] = React.useState<RecoveryView | null>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const load = async (id: string) => {
-    setBusy(true); setError(""); setReview(null);
-    try { setReview(await request<Review>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/actions`)); }
+    setBusy(true); setError(""); setReview(null); setRecovery(null);
+    try {
+      setReview(await request<Review>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/actions`));
+      setRecovery(await request<RecoveryView>(`/chatgpt-plan/tasks/${encodeURIComponent(id)}/recovery`));
+    }
     catch (e) { setError(e instanceof Error ? e.message : "Unable to load task"); }
     finally { setBusy(false); }
   };
   return <main className="space-y-4 p-6">
     <h1 className="text-xl font-semibold">Guarded action review</h1>
-    <p>Review an interrupted ChatGPT Plan task. Execution stays blocked while its outcome is uncertain. Retries are currently unavailable.</p>
+    <p>Review an interrupted ChatGPT Plan task. Execution stays blocked while its outcome is uncertain. Resuming and retrying are separate, explicit decisions; nothing is retried automatically.</p>
     <form className="flex gap-3" onSubmit={(e) => { e.preventDefault(); void load(task); }}>
       <label>Task ID <input className="rounded border p-2" inputMode="numeric" value={task} onChange={(e) => setTask(e.target.value)} /></label>
       <Button disabled={busy || !/^[1-9]\d*$/.test(task)}>Load task</Button>
@@ -77,6 +158,7 @@ export default function ReconciliationPage() {
     {review && <>
       <h2 className="font-semibold">Task {review.task_id}</h2>
       <p>{review.blocked_reason}</p>
+      {recovery && <Recovery view={recovery} reload={() => load(String(review.task_id))} />}
       {review.actions.length === 0 && <p>No sandbox dispatch was recorded. Any persisted approval remains a separate decision.</p>}
       {review.actions.map((action) => <ActionAssessment key={`${review.task_id}:${action.intent_id}`} taskID={review.task_id} action={action} reload={() => load(String(review.task_id))} />)}
       <p>The records below belong to this task. ARTEX has not established which execution produced each exchange.</p>

@@ -1,3 +1,296 @@
+# Phase 17F: authenticated operator retry and the operator resume workflow
+
+Continuation from `b73e79cc` on `feature/chatgpt-plan-provider`.
+
+## Decision
+
+**GO for the Phase 17F scope: an authenticated operator can resume a held
+guarded task, and can authorize a retry of an action whose outcome is
+uncertain as a new, linked attempt. Both were validated against a real panel
+process, the built runner, rootless Podman and PostgreSQL, and the six Phase
+17E restart checkpoints still pass.**
+
+**NO-GO, unchanged, for exposing the ChatGPT Plan provider in the task
+selector.** The provider remains hidden. The only `web/` change is the
+restricted operator page described below; no selector, provider list or
+routing file changed. Migrations 0037, 0038 and 0039 are byte-identical; 0040
+is new.
+
+No live OpenAI inference, production service or non-synthetic target was
+used. Model traffic came from the mock Responses server in the test process;
+the target is the counting listener on the isolated address.
+
+## Operator retry
+
+### What a retry is
+
+A retry never touches the uncertain execution. It is a **new intent** whose
+worker conversation starts with a stored model response that re-issues the
+original tool with the original argument bytes under a new tool-use id
+(`<original id>_retry<attempt id>`). The model is not asked. Because the
+re-issued call is an ordinary journaled call of a new intent, it passes every
+gate an ordinary call passes, each with a new identity:
+
+| Gate | Original | Retry |
+| --- | --- | --- |
+| Intent | unchanged, set `blocked` ("superseded") | new intent, linked by the attempt row |
+| Model response / tool call | call stays `uncertain` forever; response closed | new response, new tool-use id |
+| Human approval | kept as recorded | a new pending approval; the original approval is not reused |
+| Action journal, action key | `plan-intent-<original>` | `plan-intent-<retry>` |
+| Runner execution | receipt stays `started`; the runner refuses start and cancel | new execution id, reserved then started once |
+| Admission, capture session, lineage | kept | new rows keyed by the new intent |
+
+`chatgpt_plan_retry_attempts` (migration 0040) links the two: original
+response, tool-use id, intent and execution id, the receipt state the operator
+saw, both digests, the retry intent/response/tool-use id, the operator, login
+session version, run, justification, acknowledgement, consent, the digest of
+what was reviewed, authorization and expiry time, and — set once, at
+admission — the retry's execution id. Unique constraints allow one attempt per
+original call and per original intent. The row cannot be updated except for
+that one-time binding and cannot be deleted except with its task.
+`chatgpt_plan_operator_decisions` is an append-only record of every resume and
+retry decision, accepted or not.
+
+### Authorization (`POST /api/chatgpt-plan/tasks/{id}/recovery/retry`)
+
+One transaction (`db.AuthorizeChatGPTPlanRetry`), holding the task row lock:
+
+1. The caller is the task's immutable owner, in the login session the task's
+   consent was given under, and that consent is neither revoked nor expired.
+2. The task is held and stopped in this panel process.
+3. The named call is `uncertain`, went through the sandbox dispatch, and has no
+   attempt. An existing attempt is reported as such (409) whatever else changed.
+4. No other call of the same response is unresolved.
+5. The admission in PostgreSQL names the execution whose receipt the panel
+   just read from the runner; the receipt matches task, action key and request
+   digest, and its state is `started` or `not_executed`. `completed`,
+   `reserved`, a missing receipt, an unreadable runner or any mismatch block.
+6. No operator assessment records the action as completed.
+7. The request carries `acknowledge_duplicate_effect: true`, `consent: true`,
+   a justification, and `review_digest` — the SHA-256 of the outcome and
+   evidence the recovery view displayed (call, reason, execution id, runner
+   receipt, capture evidence, assessment). If what it names has changed since
+   it was displayed, the decision is refused.
+
+On success the transaction inserts the new intent, the re-issued response and
+call, the attempt and the audit row, blocks the original intent and closes the
+original response. **It runs nothing and does not release the hold.** The
+response says so (`executed: false`, `hold_released: false`).
+
+### What still has to happen before anything runs
+
+1. A separate operator **resume** decision (below).
+2. A fresh **human approval** of the re-issued call.
+3. The retry gate at dispatch (`dispatchRetryAttempt`), which re-checks at the
+   last moment: the call is the attempt's call; the request digest computed
+   now — command, arguments, scope and limits — equals the digest of the
+   originally admitted request; the original receipt is still in the state the
+   operator saw; the attempt has not lapsed (one hour); the login session
+   version is the authorizing one; consent is current; exactly one human
+   approval exists for this tool-use id. Any failure blocks the call, holds
+   the task again and starts nothing.
+
+There is no automatic retry anywhere: reconciliation classifies, it never
+re-issues.
+
+## Resume API and operator page
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/chatgpt-plan/tasks/{id}/recovery` | Read-only view: held/paused/owner, every suspended or uncertain call with its arguments, recovery classification, runner receipt (or why it could not be read), capture evidence, operator assessment, retry eligibility with each blocking reason, retry attempts, recovery blocks, resume claims and operator decisions. Writes nothing; classification is a dry run of the reconciliation a resume would perform |
+| `POST …/recovery/resume` | Body `{decision:"resume", justification}`. Runs `resumeGuardedPlanTask`: continues calls that provably never started, answers calls that provably completed, and refuses (409) while any call is uncertain |
+| `POST …/recovery/retry` | Above |
+
+All three require a current login session (401 otherwise) and the task's
+owner (403 otherwise, including for unknown and unguarded tasks, so task ids
+cannot be probed). Decision bodies reject unknown fields. Operator decisions
+in one panel are serialized.
+
+Each call in the view carries one of: `safe_resume`, `retry_decision`,
+`superseded`, `blocked`, `none`. The page
+(`/system/intercept/reconciliation`, linked from the approvals page) renders
+them differently: the resume box states that it never runs an uncertain
+action and is disabled while the panel does not offer resume; the retry form
+appears only on a call the panel marked eligible, shows the recorded outcome,
+receipt and evidence first, and enables its button only with a justification
+and both checkboxes (duplicate-effect acknowledgement, consent). The request
+bodies are built by `web/src/lib/plan-recovery.ts`, which returns nothing
+unless the decision is complete and never upgrades what the panel said.
+
+Ordinary paths do not bypass this: `POST /api/tasks/{id}/control` (`resume`,
+`resume_planning`) is refused while a guarded task has anything unreconciled;
+intent rerun routes do not reopen a dispatched intent; a superseded intent is
+excluded from re-claim. One gap was closed here: a resume in a panel process
+that has no guarded provider for the task is now refused instead of releasing
+the hold (see "Defects").
+
+## Validation
+
+### Real processes (`TestPhase17FOperatorRetry`, `server/phase17f_retry_test.go`)
+
+Same parts as the 17E harness (table in the 17E section below): panel as its
+own OS process killed with SIGKILL, built `artex-runner`, rootless Podman
+worker and proxy, PostgreSQL, counting target, mock model. Every scenario
+first reaches checkpoint 4 — the target performed the operation, the panel is
+killed before hearing of it — and restarts the panel. Everything the operator
+does afterwards goes through the HTTP routes with a login-session token.
+
+| Scenario | Result |
+| --- | --- |
+| Retry runs as a new linked attempt | First resume refused, call recorded `uncertain`. View shows receipt `started` and the admitted execution id. Ordinary `/control` resume: 409. Eight concurrent retry decisions: one 201, seven 409, one attempt; a ninth click: 409 "already exists". After the decision alone: target operations 1, admissions 1, hold kept, no model request. After resume: a new pending approval, still nothing run. After approval: goal met; target operations 2; two approvals, two journal rows, two admissions with different execution ids; original receipt `started`, retry receipt `completed`; the runner refuses to start or cancel the original; original call still `uncertain`, original intent `blocked`; one sealed exclusive capture session for the retry; finding bound, lineage complete, stored as verified. The model issued the HTTP tool call once |
+| Panel killed after the retry decision, then approval denied | Attempt survives the restart unadmitted and is shown as safe to resume. After resume and a **denied** approval: target operations 1, admissions 1, no retry execution, no finding |
+| Panel killed after the retry was admitted, before it started | At the kill: two admissions, retry receipt `reserved`, original `started`, target operations 1. New panel classifies the retry as never started; resume starts **the same** retry execution; it completes once (target operations 2) |
+| Scope changed after the decision | An address is added to the task's scope through the panel. After resume and approval the gate refuses ("scope changed"): task held, target operations 1, admissions 1 |
+| Original receipt gone | The runner ledger is deleted and the runner restarted after the decision. The gate refuses: task held, nothing run |
+| Consent revoked after the decision | Operator resume: 409; ordinary resume: 409; hold kept, no model request, nothing run |
+
+### HTTP and database tests (PostgreSQL, in-process durable runner)
+
+`server/chatgpt_plan_operator_test.go`:
+
+- No session, a forged token and a token of another password version: 401 on
+  all three routes. Another owner's task, an unknown task, an unguarded task:
+  403. Malformed, implicit or over-specified decisions: 400. None of these
+  creates an audit row or changes anything.
+- After a password change the old token is 401 and the new session cannot act
+  on the old consent: retry not offered, retry and resume 409, both recorded
+  as `blocked`.
+- Retry blocked for: missing acknowledgement; missing consent; missing or
+  wrong review digest; receipt `completed`; receipt `reserved`; no runner
+  receipt for the admitted execution; an assessment of `confirmed_completed`;
+  evidence changed between display and decision; a call named under another
+  task of the same owner; revoked consent; a task that is not stopped.
+- Twelve concurrent retry decisions: one attempt, one `accepted` and the rest
+  `refused` in the audit. The decision leaves hold, admissions and the
+  original receipt untouched; `Execute` and `Cancel` on the original execution
+  fail. The view then shows the original as `superseded` and the re-issued
+  call as `safe_resume`. Resume without a guarded provider in the process:
+  409, hold kept. Resume with it: 200, recorded with operator and
+  justification.
+
+`db/chatgpt_plan_retry_test.go`: authorization is refused for a missing
+acknowledgement, consent, justification or review digest; another actor or
+login session; a receipt that was not read, belongs to another execution or
+task, or is `completed`, `reserved` or unknown; a call of another task or an
+unknown call; a task that is not held; an action assessed as completed; and
+revoked consent — leaving no attempt and no new intent. 16 concurrent
+authorizations produce one attempt. The original call, response, intent,
+admission and journal rows are unchanged and cannot be updated; the attempt
+row is immutable. Admission binding is refused before the journal row exists,
+without a human approval of the re-issued call (the original call's approval
+and a rule decision do not count), for a changed request digest, another
+session, another call, the original execution id, another intent, a lapsed
+attempt, a second execution, and after consent is revoked. Not covered at
+this level: expiry of the task consent itself, and a call that is uncertain
+but was never dispatched (the latter is refused in code and shown as blocked
+in the view; no test builds that state).
+
+`web/src/lib/plan-recovery.test.mjs`: the retry body is built only from a
+complete decision on a call the panel marked eligible.
+
+### Phase 17E restart checkpoints, rerun
+
+`TestPhase17ERestartCheckpoints`, all 13 scenarios including the six
+checkpoints, passed in the same run as the 17F scenarios (see below).
+
+## Regression results
+
+All runs used the disposable PostgreSQL container, one fresh database per
+suite.
+
+| Suite | Result |
+| --- | --- |
+| `TestPhase17FOperatorRetry`, 6 scenarios, real panel process / runner / rootless Podman | Pass, 83.4 s |
+| `TestPhase17ERestartCheckpoints`, 13 scenarios (six checkpoints included), same run | Pass, 166.5 s (17E run of record: 164.9 s) |
+| Full `./server` with PostgreSQL, run alone | Pass, 299.2 s (17E: 278.4 s; three new HTTP test functions) |
+| `./db` with PostgreSQL, including migration replay with 0040 | Pass, 301.4 s |
+| `./agent`, `./intercept`, `./guard`, `./evidence`, `./traffic` with PostgreSQL | Pass (98.7 s, 31.5 s, 12.1 s, 14.2 s, 40.5 s) |
+| All Go packages without PostgreSQL (`./server` excluded, run above) | Pass, 30 packages with tests |
+| `-race`: `./intercept`, `./sandbox`, `./traffic`, `./evidence`, `./chatgptplan` | Pass |
+| `-race`: `./db` Plan, lineage, retest, continuation and retry tests | Pass, 61.1 s |
+| `-race`: `./agent` continuation, Plan and capture tests | Pass, 47.4 s |
+| `-race`: `./server` Plan (operator routes included), guarded, queue, resume and verification tests, 3 iterations | Pass, 188.0 s |
+| `./sandbox` against rootless Podman | Pass: 145 passed, 2 Kubernetes tests skipped; the two runner-binary tests (`TestExecutionCaptureLineagePodman`, `TestExecutionRunnerProcessRecoveryPodman`) were skipped in that run for a missing variable and passed in a separate run |
+| Model-driven Podman tasks (`TestPhase16ModelDrivenPodmanHTTP`, `TestPhase17DModelDrivenLineagePodman`) | Pass |
+| Panel container SIGKILL (`TestPhase17PanelProcessRecovery`), `cmd/artex` built from this tree, real runner container | Pass |
+| Frontend, Node 22.23.3 | `tsc --noEmit` passed; `biome lint` reports no error and nothing new in the changed files. All 21 `test:*` scripts pass, among them auth 40, provider compatibility 10, scope approval 11, task egress 5, traffic stream 7, reducers 156, i18n 11, and the new `test:plan-recovery` 3 (added to the CI `web` job). No browser or visual check |
+| `gofmt`, `go vet`, `git diff --check` | Clean |
+
+One test case (a lapsed retry attempt is refused admission) was added to
+`db/chatgpt_plan_retry_test.go` while the full `./db` run was in progress; the
+retry tests were rerun with it on a fresh database and pass.
+
+Not run: the restart and retry harnesses under `-race` (17E "Known limits"),
+Kubernetes sandbox tests, `next build`, any browser check, any live inference.
+
+## Defects found and fixed while validating
+
+- `resumeGuardedPlanTask` could release the hold in a panel process that had
+  never been given the task's guarded provider. Unreachable before (no route),
+  reachable through the new resume route. It now refuses, and the view says
+  why.
+- A repeated retry decision after the task had moved on was reported as "task
+  not held" instead of as the existing attempt.
+- A superseded intent could have been re-claimed by the resumable-intent
+  query. It is now excluded.
+- Harness only: the mock model picked the oldest intent and capture, and the
+  target's hold map kept a released entry.
+
+## Known limits
+
+- The killed panel process is still the server package in a re-executed test
+  binary, not `cmd/artex` (17E section).
+- Only an action that went through the sandbox dispatch can be retried. An
+  uncertain call of any other tool stays blocked.
+- One attempt per uncertain action. If the retry is refused at the gate
+  (scope, receipt, lapse, session, consent) the task is held and that action
+  cannot be authorized again; if the retry's own outcome becomes uncertain it
+  is a new uncertain action and can be retried by a new decision.
+- Task consent cannot be renewed. Once it is revoked or its hour has passed,
+  resume and retry are blocked for that task for good; the retry's "fresh
+  consent" is the operator's explicit consent in the current session on top of
+  the still-valid task consent, not a new task authorization.
+- The retried request must equal the original one. A task whose scope
+  legitimately changed cannot have the action retried.
+- The model sees the retry as a new intent; the original conversation ends
+  with the superseded intent and is not told the retry's result.
+- The operator page was type-checked, linted and its decision logic unit
+  tested. It was not exercised in a browser, and its text is English only.
+- The operator must load a task by id; there is no list of held tasks.
+- Decisions are serialized per panel process; across processes the database
+  transaction and the ownership claim are the guard.
+- Remaining 17E limits (output digest only, sub-agent sessions, approval
+  timeout restart, takeover needs a restart, no streaming, no `-race` on the
+  restart harness) are unchanged.
+
+## What is still open
+
+1. The checkpoints and the retry scenarios against the shipped `cmd/artex`
+   binary, which needs a decision on how a hidden provider is reached in a
+   deployed panel.
+2. Any validation with real ChatGPT Plan inference. None was run, by
+   instruction.
+3. A browser-level check of the operator page, and a way to renew consent for
+   a held task.
+4. An operator path for a conversation whose provider failed after a restart.
+
+## Go / no-go
+
+**GO** for operator retry and the operator resume workflow as described.
+
+**NO-GO** for enabling or exposing the ChatGPT Plan provider in the selector.
+
+## Reproduction
+
+As for 17E (below), with
+`-run 'TestPhase17FOperatorRetry|TestPhase17ERestartCheckpoints' -timeout 60m`.
+HTTP and database tests need only `ARTEX_PG_DSN`:
+`go test ./server -run TestPlanOperator` and `go test ./db -run TestPlanRetry`.
+
+---
+
+The remainder of this document is historical. Where it conflicts with the sections above, the sections above are current.
+
 # Phase 17E: durable tool continuation and the six panel restart checkpoints
 
 Continuation from `a34fdba7` on `feature/chatgpt-plan-provider`.

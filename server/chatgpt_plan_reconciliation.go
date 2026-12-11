@@ -11,8 +11,10 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// These routes are investigation-only. No request can release a recovery hold,
-// recreate a provider, mark a finding verified, or dispatch a retry.
+// These two routes are investigation-only. Neither can release a recovery
+// hold, recreate a provider, mark a finding verified, or authorize a retry;
+// an assessment is evidence for the operator's later decision, which is taken
+// through the recovery routes in chatgpt_plan_operator.go.
 func (s *Server) chatgptPlanActionReview(w http.ResponseWriter, r *http.Request) {
 	pg := s.planDB(w)
 	if pg == nil {
@@ -85,7 +87,7 @@ func (s *Server) chatgptPlanActionReview(w http.ResponseWriter, r *http.Request)
 	// Do not infer one from timestamps, tool inputs or a successful tool result.
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"task_id": taskID, "actions": actions, "runner_receipts": receipts, "task_approvals": details, "task_findings": findings, "task_evidence": bindings, "findings_page_size": 100,
-		"lineage_complete": false, "retry_allowed": false, "blocked_reason": "durable runner-to-exchange execution lineage is unavailable; operator assessments do not release execution"})
+		"lineage_complete": false, "retry_allowed": false, "blocked_reason": "operator assessments do not release execution; resume and retry are separate operator decisions in the recovery view"})
 }
 
 func (s *Server) chatgptPlanAssessAction(w http.ResponseWriter, r *http.Request) {

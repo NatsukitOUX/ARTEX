@@ -57,6 +57,9 @@ func (s *Server) guardedLocalPlanProviderForTaskFixture(r *http.Request, runID u
 	if err != nil {
 		return nil, err
 	}
+	s.planOwned.mu.Lock()
+	own.provider = true
+	s.planOwned.mu.Unlock()
 	return own.cont.Provider(provider), nil
 }
 

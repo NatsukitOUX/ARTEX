@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -65,6 +66,15 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 		// runner's reservation for this action key, if one was made, is returned
 		// again by ReserveExecution and must still be unstarted.
 	}
+	// An intent created by an operator retry runs under the retry gate, which
+	// replaces the admission below with a stricter, transactional one.
+	retry, err := pg.ChatGPTPlanRetryAttemptForIntent(ctx, tid, run.IntentID)
+	if err != nil {
+		return sandbox.ExecResponse{}, err
+	}
+	if retry != nil {
+		return e.dispatchRetryAttempt(ctx, pg, client, tid, taskID, run, req, key, digest, retry)
+	}
 	receipt, err := client.ReserveExecution(ctx, taskID, key, req)
 	if err != nil {
 		return sandbox.ExecResponse{}, err
@@ -82,6 +92,69 @@ func (e *Engine) dispatchGuardedSandbox(ctx context.Context, pg *db.DB, taskID s
 		log.Printf("[plan] task %s intent %d: tool call/approval lineage not recorded: %v", taskID, run.IntentID, err)
 	} else if !bound {
 		log.Printf("[plan] task %s intent %d: no single human approval matches this tool call; lineage stays incomplete", taskID, run.IntentID)
+	}
+	faultpoint.Hit(faultpoint.PlanAdmitted, taskID)
+	resp, err := client.StartExecution(ctx, taskID, receipt.ID, req)
+	if err != nil {
+		return resp, err
+	}
+	faultpoint.Hit(faultpoint.PlanExecutionReturned, taskID)
+	e.recordExecutionSession(pg, tid, run.IntentID, receipt.ID, resp.CaptureSession)
+	return resp, nil
+}
+
+// dispatchRetryAttempt runs the first dispatch of an operator retry attempt.
+// The attempt is a new intent, so it has its own action-journal row (already
+// written), its own runner action key and therefore a new execution id; the
+// original execution is only read, never started, cancelled or relabelled.
+//
+// Everything is checked again here, at the moment of execution, and any doubt
+// blocks: the dispatching call must be the re-issued call; the sandbox request
+// must be the one the original admission was given (command, limits and
+// scope); the runner must still report the original execution exactly as it
+// did when the operator authorised the retry; and the admission transaction
+// requires current consent, the operator's unchanged login session, an
+// unlapsed authorisation and one human approval of the re-issued call. A
+// refused attempt holds the task; it leaves no started execution behind.
+func (e *Engine) dispatchRetryAttempt(ctx context.Context, pg *db.DB, client durableSandboxClient, tid int64, taskID string, run agent.RunInfo, req sandbox.ExecRequest, key, digest string, attempt *db.ChatGPTPlanRetryAttempt) (sandbox.ExecResponse, error) {
+	call := agent.ContinuationCallFrom(ctx)
+	refuse := func(reason string) (sandbox.ExecResponse, error) {
+		// "unavailable": the task is held and the reason recorded, and the
+		// re-issued call is not marked uncertain, because nothing was started.
+		call.Block("", "unavailable", fmt.Sprintf("retry attempt %d refused: %s", attempt.ID, reason))
+		return sandbox.ExecResponse{}, fmt.Errorf("%w: %s", db.ErrChatGPTPlanRetryBlocked, reason)
+	}
+	toolUse := agent.SandboxToolUseFrom(ctx)
+	switch {
+	case call == nil || call.ToolUseID != attempt.RetryToolUseID || toolUse != attempt.RetryToolUseID:
+		return refuse("the dispatching call is not the re-issued call of the retry attempt")
+	case attempt.ExecutionID != "":
+		return refuse("the retry attempt already has an execution")
+	case digest != attempt.RequestDigest:
+		return refuse("the retried request differs from the originally admitted request (arguments or scope changed)")
+	}
+	original, err := client.Execution(ctx, taskID, attempt.OriginalExecutionID)
+	if err != nil {
+		return refuse("the runner receipt of the original execution could not be read: " + err.Error())
+	}
+	if original.ID != attempt.OriginalExecutionID || original.TaskID != taskID || original.ActionKey != planActionKey(attempt.OriginalIntentID) ||
+		original.RequestDigest != attempt.RequestDigest || original.State != attempt.OriginalReceiptState {
+		return refuse(fmt.Sprintf("the runner now reports the original execution as %q, not %q as when the retry was authorized", original.State, attempt.OriginalReceiptState))
+	}
+	receipt, err := client.ReserveExecution(ctx, taskID, key, req)
+	if err != nil {
+		return refuse("the runner did not reserve the new execution: " + err.Error())
+	}
+	if receipt.TaskID != taskID || receipt.ActionKey != key || receipt.State != "reserved" || receipt.RequestDigest != digest || receipt.ID == attempt.OriginalExecutionID {
+		return refuse("the runner's reservation is not a new, unstarted execution of this request")
+	}
+	if err := pg.BindChatGPTPlanRetryAdmission(ctx, tid, run.IntentID, receipt.ID, digest, e.guardedSessionVersion(), toolUse); err != nil {
+		// The reservation stays unstarted. Only this gate can start it, and the
+		// same request reserves the same id if a later entry is permitted.
+		if errors.Is(err, db.ErrChatGPTPlanRetryBlocked) {
+			return refuse(strings.TrimPrefix(err.Error(), db.ErrChatGPTPlanRetryBlocked.Error()+": "))
+		}
+		return refuse("the retry admission could not be recorded: " + err.Error())
 	}
 	faultpoint.Hit(faultpoint.PlanAdmitted, taskID)
 	resp, err := client.StartExecution(ctx, taskID, receipt.ID, req)

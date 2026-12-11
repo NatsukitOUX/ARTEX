@@ -384,6 +384,7 @@ WHERE t.id=$1 AND t.exploration_id=$2 AND n.id=$3 AND n.kind='intent' AND n.stat
     SELECT 1 FROM chatgpt_plan_sandbox_dispatches a
     JOIN exploration_nodes prior ON prior.id=a.intent_id
     WHERE a.task_id=t.id AND a.intent_id<>n.id AND prior.state<>'done'
+      AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_retry_attempts ra WHERE ra.task_id=a.task_id AND ra.original_intent_id=a.intent_id)
   )
 ON CONFLICT(task_id,intent_id) DO NOTHING`, taskID, explorationID, intentID)
 	if err != nil {
@@ -619,7 +620,8 @@ SELECT task_id,instance,backend_pid,actor_subject,session_version,run_id,'resume
 // ReleaseRecoveryHold lifts the restart hold of the claimed task. It does so
 // only on the claim's own session, only while consent is current, and only
 // when the database itself sees nothing unreconciled: no uncertain tool call
-// and no action-journal row that a stored tool call does not account for.
+// that lacks an operator retry attempt, and no action-journal row that a
+// stored tool call does not account for.
 // Whether each accounted action may continue is decided by the caller from the
 // runner's receipts before this is called.
 func (c *ChatGPTPlanTaskClaim) ReleaseRecoveryHold(ctx context.Context) error {
@@ -634,7 +636,7 @@ func (c *ChatGPTPlanTaskClaim) ReleaseRecoveryHold(ctx context.Context) error {
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var clear bool
-	err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM chatgpt_plan_tool_calls c WHERE c.task_id=t.id AND c.state='uncertain')
+	err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM chatgpt_plan_tool_calls u WHERE u.task_id=t.id AND u.state='uncertain' AND NOT `+planCallSupersededSQL+`)
  AND NOT EXISTS(SELECT 1 FROM chatgpt_plan_sandbox_dispatches j JOIN exploration_nodes node ON node.id=j.intent_id
    WHERE j.task_id=t.id AND node.state<>'done'
    AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_tool_calls c WHERE c.task_id=j.task_id AND c.intent_id=j.intent_id AND c.dispatched))
@@ -801,13 +803,15 @@ func (d *DB) ChatGPTPlanTaskOwnedByLiveProcess(ctx context.Context, taskID int64
 // planIntentResumableSQL is true for an intent of exploration_nodes whose
 // guarded sandbox dispatch belongs to a journaled tool call of a task that a
 // live panel process owns exclusively, that carries no recovery hold and no
-// call of uncertain outcome. Only such an intent may be claimed again after its
+// call of uncertain outcome (other than one an operator retry superseded). Only such an intent may be claimed again after its
 // dispatch: the worker then re-enters the stored tool call, which reconciles the
 // dispatch with the runner receipt instead of issuing a new one. Every other
-// dispatched intent stays unclaimable.
+// dispatched intent stays unclaimable, and so does an intent whose action an
+// operator retry superseded: that action continues only as its retry attempt.
 const planIntentResumableSQL = `EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispatches j WHERE j.intent_id=exploration_nodes.id
  AND EXISTS (SELECT 1 FROM chatgpt_plan_tool_calls c WHERE c.task_id=j.task_id AND c.intent_id=j.intent_id AND c.dispatched)
- AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_tool_calls u WHERE u.task_id=j.task_id AND u.state='uncertain')
+ AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_tool_calls u WHERE u.task_id=j.task_id AND u.state='uncertain' AND NOT ` + planCallSupersededSQL + `)
+ AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_retry_attempts ra WHERE ra.task_id=j.task_id AND ra.original_intent_id=j.intent_id)
  AND NOT EXISTS (SELECT 1 FROM chatgpt_plan_recovery_holds h WHERE h.task_id=j.task_id)
  AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.locktype='advisory' AND l.granted
    AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())

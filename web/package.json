@@ -31,6 +31,7 @@
     "test:activity-merge": "node --test src/lib/activity-merge.test.mjs",
     "test:chat-mentions": "node --test src/lib/chat-mentions.test.mjs",
     "test:format": "node --test src/lib/format.test.mjs",
+    "test:plan-recovery": "node --test src/lib/plan-recovery.test.mjs",
     "test:http-href": "node --test src/lib/http-href.test.mjs",
     "test:markdown": "node --import ./scripts/register-alias.mjs --test src/components/markdown.test.mjs"
   },

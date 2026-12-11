@@ -27,7 +27,16 @@ func (d *DB) BindChatGPTPlanRunnerAdmission(ctx context.Context, taskID, intentI
 	if _, err := hex.DecodeString(digest); err != nil {
 		return ErrChatGPTPlanActionReconciliation
 	}
-	res, err := d.ExecContext(ctx, `INSERT INTO chatgpt_plan_runner_admissions(task_id,intent_id,execution_id,request_digest,run_id,actor_subject,account_id,profile_id,model)
+	return bindPlanRunnerAdmission(ctx, d, taskID, intentID, id, digest, sessionVersion)
+}
+
+// planExecer is satisfied by *DB and *sql.Tx.
+type planExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func bindPlanRunnerAdmission(ctx context.Context, q planExecer, taskID, intentID int64, id uuid.UUID, digest string, sessionVersion int64) error {
+	res, err := q.ExecContext(ctx, `INSERT INTO chatgpt_plan_runner_admissions(task_id,intent_id,execution_id,request_digest,run_id,actor_subject,account_id,profile_id,model)
  SELECT j.task_id,j.intent_id,$3,$4,a.run_id,a.actor_subject,a.account_id,a.profile_id,a.model
  FROM chatgpt_plan_sandbox_dispatches j
  JOIN tasks t ON t.id=j.task_id

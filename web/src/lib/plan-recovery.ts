@@ -1,0 +1,72 @@
+// Operator recovery of an interrupted guarded ChatGPT Plan task. The panel
+// decides everything; this module only shapes what the operator sees and
+// refuses to build a decision the operator has not fully made.
+
+export type RunnerReceipt = { id: string; state: string; request_digest?: string; updated_at?: string };
+export type ExecutionEvidence = { session_recorded: boolean; exclusive: boolean; sealed: boolean; captures: number; complete_captures: number; exchanges: string[] | null };
+export type RetryAttempt = {
+  id: number; original_execution_id: string; original_receipt_state: string; original_intent_id: number;
+  retry_intent_id: number; retry_tool_use_id: string; actor: string; justification: string;
+  authorized_at: string; expires_at: string; execution_id?: string; retry_call_state: string;
+};
+export type RetryView = { eligible: boolean; blocked_reasons: string[] | null; review_digest?: string; attempt?: RetryAttempt };
+export type RecoveryCall = {
+  response_id: number; response_state: string; session_id: string; tool_use_id: string; tool: string; input: string;
+  intent_id?: number; call_state: string; reason?: string; dispatched: boolean; retry_of_attempt?: number;
+  execution_id?: string; runner_receipt?: RunnerReceipt; runner_receipt_error?: string; evidence?: ExecutionEvidence;
+  assessment?: { actor: string; outcome: string; justification: string; decided_at: string };
+  class?: string; class_reason?: string; decision: string; retry?: RetryView;
+};
+export type OperatorDecision = { id: number; actor: string; decision: string; justification: string; outcome: string; detail: string; tool_use_id?: string; attempt_id?: number; decided_at: string };
+export type RecoveryView = {
+  task_id: number; paused: boolean; held: boolean; owner: string; resume_available: boolean; resume_blocked: string[] | null;
+  calls: RecoveryCall[] | null; retry_attempts: RetryAttempt[] | null;
+  recovery_blocks: { classification: string; reason: string; recorded_at: string; tool_use_id?: string }[] | null;
+  claims: { actor: string; kind: string; outcome: string; detail: string; claimed_at: string }[] | null;
+  operator_decisions: OperatorDecision[] | null;
+};
+
+export type CallKind = "safe_resume" | "retry_decision" | "superseded" | "blocked" | "none";
+
+// callKind never upgrades what the panel said: anything unrecognised is blocked.
+export function callKind(call: Pick<RecoveryCall, "decision" | "retry">): CallKind {
+  const decision: string = call.decision;
+  if (decision === "safe_resume" || decision === "superseded" || decision === "none") return decision;
+  if (decision === "retry_decision" && call.retry?.eligible && call.retry.review_digest && !call.retry.attempt) return "retry_decision";
+  return "blocked";
+}
+
+export const callKindLabel: Record<CallKind, string> = {
+  safe_resume: "Safe to resume — never started, or completed with a recorded result",
+  retry_decision: "Outcome uncertain — a retry needs your explicit decision",
+  superseded: "Outcome uncertain — superseded by a retry attempt; never runs again",
+  blocked: "Blocked — the records do not support resume or retry",
+  none: "No decision available while the task is running",
+};
+
+export type RetryForm = { justification: string; acknowledged: boolean; consent: boolean };
+
+// retryRequest returns the body of a retry decision, or null while the
+// operator has not reviewed, acknowledged, consented and justified it.
+export function retryRequest(call: RecoveryCall, form: RetryForm): object | null {
+  if (callKind(call) !== "retry_decision") return null;
+  const justification = form.justification.trim();
+  if (!justification || !form.acknowledged || !form.consent) return null;
+  return {
+    decision: "retry", response_id: call.response_id, tool_use_id: call.tool_use_id, justification,
+    acknowledge_duplicate_effect: true, consent: true, review_digest: call.retry?.review_digest,
+  };
+}
+
+export function resumeRequest(view: Pick<RecoveryView, "resume_available">, justification: string): object | null {
+  const why = justification.trim();
+  if (!view.resume_available || !why) return null;
+  return { decision: "resume", justification: why };
+}
+
+export function receiptText(call: Pick<RecoveryCall, "runner_receipt" | "runner_receipt_error" | "execution_id">): string {
+  if (call.runner_receipt) return `${call.runner_receipt.state} (execution ${call.runner_receipt.id})`;
+  if (call.runner_receipt_error) return `unavailable — ${call.runner_receipt_error}`;
+  if (call.execution_id) return `none for execution ${call.execution_id}`;
+  return "no execution was admitted";
+}

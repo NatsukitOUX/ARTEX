@@ -25,6 +25,10 @@ type planOwnership struct {
 	// resumeAdmitted is set only for the duration of the admission call that
 	// follows a successful reconciliation in this process.
 	resumeAdmitted bool
+	// provider is set once this process has handed the task its guarded Plan
+	// provider wrapped in the continuation journal. Without it the task cannot
+	// be continued here: no other provider may stand in for it.
+	provider bool
 }
 
 type planOwnerships struct {
@@ -34,6 +38,8 @@ type planOwnerships struct {
 	// foreign lists guarded tasks that another live panel process owned when
 	// this one started. This process never started their loops.
 	foreign map[string]bool
+	// decide serialises operator resume and retry decisions in this process.
+	decide sync.Mutex
 }
 
 func (p *planOwnerships) get(taskID int64) *planOwnership {
@@ -181,10 +187,15 @@ const (
 	PlanActionUncertain PlanActionClass = "uncertain"
 	// PlanActionUnavailable: the runner could not be asked. Nothing is decided.
 	PlanActionUnavailable PlanActionClass = "unavailable"
+	// PlanActionSuperseded: the call is uncertain and stays so, and an operator
+	// authorised a retry attempt for it. The call itself is never run again;
+	// the attempt is a separate call with its own verdict.
+	PlanActionSuperseded PlanActionClass = "superseded_by_retry"
 )
 
 // PlanActionVerdict is one line of a reconciliation report.
 type PlanActionVerdict struct {
+	ResponseID  int64           `json:"response_id"`
 	SessionID   string          `json:"session_id"`
 	ToolUseID   string          `json:"tool_use_id"`
 	Tool        string          `json:"tool"`
@@ -197,6 +208,8 @@ type PlanActionVerdict struct {
 	// SessionRestored is set when the capture session row was rebuilt from the
 	// runner receipt during this reconciliation.
 	SessionRestored bool `json:"session_restored,omitempty"`
+	// RetryAttempt is the operator retry attempt that superseded the call.
+	RetryAttempt int64 `json:"retry_attempt,omitempty"`
 }
 
 // PlanReconciliation is the outcome of reconciling a guarded task's suspended
@@ -262,6 +275,13 @@ func (s *Server) restorePlanExecutionSession(ctx context.Context, taskID, intent
 // process left suspended. It may rebuild capture-session rows from runner
 // receipts and may mark calls uncertain; it never releases a hold.
 func (s *Server) reconcileGuardedPlanTask(ctx context.Context, taskID int64) (PlanReconciliation, error) {
+	return s.planReconcile(ctx, taskID, true)
+}
+
+// planReconcile is reconcileGuardedPlanTask. With commit false it only
+// observes: it writes nothing, so the operator's view can show what a resume
+// would conclude without concluding it.
+func (s *Server) planReconcile(ctx context.Context, taskID int64, commit bool) (PlanReconciliation, error) {
 	pg := s.m.pg
 	out := PlanReconciliation{TaskID: taskID}
 	id := strconv.FormatInt(taskID, 10)
@@ -279,7 +299,7 @@ func (s *Server) reconcileGuardedPlanTask(ctx context.Context, taskID int64) (Pl
 		return out, err
 	}
 	for _, a := range missing {
-		if runner == nil {
+		if runner == nil || !commit {
 			break
 		}
 		admission := db.ChatGPTPlanAdmission{ExecutionID: a.ExecutionID, RequestDigest: a.RequestDigest}
@@ -297,9 +317,21 @@ func (s *Server) reconcileGuardedPlanTask(ctx context.Context, taskID int64) (Pl
 	if err != nil {
 		return out, err
 	}
+	attempts, err := pg.ChatGPTPlanRetryAttempts(ctx, taskID)
+	if err != nil {
+		return out, err
+	}
+	superseded := func(responseID int64, toolUseID string) int64 {
+		for _, a := range attempts {
+			if a.OriginalResponseID == responseID && a.OriginalToolUseID == toolUseID {
+				return a.ID
+			}
+		}
+		return 0
+	}
 	for _, r := range responses {
 		for _, c := range r.Calls {
-			v := PlanActionVerdict{SessionID: r.SessionID, ToolUseID: c.ToolUseID, Tool: c.ToolName, IntentID: c.IntentID, CallState: c.State}
+			v := PlanActionVerdict{ResponseID: r.ID, SessionID: r.SessionID, ToolUseID: c.ToolUseID, Tool: c.ToolName, IntentID: c.IntentID, CallState: c.State}
 			switch c.State {
 			case db.PlanCallReceived:
 				v.Class = PlanActionNotStarted
@@ -307,6 +339,9 @@ func (s *Server) reconcileGuardedPlanTask(ctx context.Context, taskID int64) (Pl
 				v.Class = PlanActionCompleted
 			case db.PlanCallUncertain:
 				v.Class, v.Reason = PlanActionUncertain, c.Reason
+				if id := superseded(r.ID, c.ToolUseID); id != 0 {
+					v.Class, v.RetryAttempt = PlanActionSuperseded, id
+				}
 			case db.PlanCallExecuting:
 				switch {
 				case !c.Dispatched && s.planToolReplaySafe(c.ToolName):
@@ -335,7 +370,7 @@ func (s *Server) reconcileGuardedPlanTask(ctx context.Context, taskID int64) (Pl
 					v.Class, v.Reason = classifyPlanExecution(id, c.IntentID, admission, receipt, rerr)
 					v.SessionRestored = restored[admission.ExecutionID]
 				}
-				if v.Class == PlanActionUncertain {
+				if v.Class == PlanActionUncertain && commit {
 					if err := pg.MarkChatGPTPlanToolCallUncertain(ctx, taskID, r.SessionID, c.ToolUseID, v.Reason); err != nil {
 						return out, err
 					}
@@ -353,10 +388,9 @@ func (s *Server) reconcileGuardedPlanTask(ctx context.Context, taskID int64) (Pl
 	return out, nil
 }
 
-// resumeGuardedPlanTask continues a guarded task after a panel restart. Like
-// the provider seam it has no HTTP route: the ChatGPT Plan provider is not
-// offered by the task selector, and this is reachable only from the local
-// fixture.
+// resumeGuardedPlanTask continues a guarded task after a panel restart. It is
+// reached from the operator's resume decision (chatgptPlanOperatorResume) and
+// from the local fixture.
 //
 // The caller must be the task's authenticated owner with current consent. This
 // process must own the task exclusively. Every suspended tool call is
@@ -375,6 +409,14 @@ func (s *Server) resumeGuardedPlanTask(r *http.Request, runID uuid.UUID, taskID 
 	own, err := s.ownGuardedPlanTask(ctx, runID, taskID, actor, s.pwdVersion.Load())
 	if err != nil {
 		return PlanReconciliation{TaskID: taskID}, err
+	}
+	s.planOwned.mu.Lock()
+	bound := own.provider
+	s.planOwned.mu.Unlock()
+	if !bound {
+		// Releasing the hold here would hand the task to whatever provider this
+		// process runs tasks with. There is no fallback provider for a guarded task.
+		return PlanReconciliation{TaskID: taskID}, fmt.Errorf("%w: this panel process has no guarded Plan provider for the task", db.ErrChatGPTPlanActionReconciliation)
 	}
 	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
 	if !ok {

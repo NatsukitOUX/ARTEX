@@ -34,6 +34,9 @@ func (s *Server) planOAuth() *chatgptplan.Client {
 func (s *Server) registerChatGPTPlanRoutes(m *apiMux) {
 	s.handle(m, "GET /api/chatgpt-plan/tasks/{id}/actions", perm.Authenticated, s.chatgptPlanActionReview)
 	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/actions/{intent}/assessment", perm.Authenticated, s.chatgptPlanAssessAction)
+	s.handle(m, "GET /api/chatgpt-plan/tasks/{id}/recovery", perm.Authenticated, s.chatgptPlanRecovery)
+	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/recovery/resume", perm.Authenticated, s.chatgptPlanOperatorResume)
+	s.handle(m, "POST /api/chatgpt-plan/tasks/{id}/recovery/retry", perm.Authenticated, s.chatgptPlanOperatorRetry)
 	s.handle(m, "GET /api/chatgpt-plan/accounts", perm.Authenticated, s.chatgptPlanAccounts)
 	s.handle(m, "POST /api/chatgpt-plan/start", perm.Authenticated, s.chatgptPlanStart)
 	s.handle(m, "POST /api/chatgpt-plan/accounts/{id}/refresh", perm.Authenticated, s.chatgptPlanRefresh)

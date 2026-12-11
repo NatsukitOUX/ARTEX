@@ -223,6 +223,21 @@ func (c *Continuation) block(intentID int64, toolUseID, executionID, classificat
 	}
 }
 
+// ReissuedToolCall builds the stored model response with which an operator
+// retry attempt begins its conversation: one request for the original tool with
+// the original arguments, under the attempt's own tool-use id. The provider
+// wrapper replays it like any stored response, so the model is not asked and
+// the call meets every gate a model-issued call meets.
+func ReissuedToolCall(toolUseID, toolName, input string) ([]byte, string, error) {
+	if toolUseID == "" || toolName == "" || !json.Valid([]byte(input)) {
+		return nil, "", errors.New("the original tool call cannot be re-issued")
+	}
+	raw, err := json.Marshal(llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockToolUse, ID: toolUseID, Name: toolName, Input: json.RawMessage(input)},
+	}})
+	return raw, "tool_use", err
+}
+
 // Provider wraps a guarded task's model provider.
 func (c *Continuation) Provider(inner llm.Provider) llm.Provider {
 	return &continuationProvider{inner: inner, c: c}
