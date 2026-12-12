@@ -1097,3 +1097,110 @@ no (its worker never read the result), task 5 yes.
 Not run: the full server suite, the race detector, and the new test without
 the change (to see it fail). **Not yet tried on the live route**; the running
 pilot panel was built before this change.
+
+## 11. Fourth supervised live run (2026-12-12): the cycle completes as done
+
+### The request of 02:54:28: attributed
+
+The second line in the target log of the third run was the owner's browser.
+Chrome's download record has `http://192.168.122.1:18080/proof`, started
+02:54:28, 21 bytes, saved as `~/Downloads/proof` (the target serves the file
+without a text type, so it is downloaded and leaves no history visit). The
+owner confirmed it. It was not made by ARTEX and does not touch the
+one-GET rule: task 5 has one claim, one approval, one dispatch, one audit
+line. Note kept in `~/artex-pilot-19c/investigation/`.
+
+The three background processes of the third run (runner, target, panel)
+ended in a clean system shutdown at 05:20; the machine was started again at
+15:34. The test PostgreSQL container was stopped by the same shutdown and was
+started again; the pilot database was intact.
+
+### Changes before the run
+
+- `2ef8cc9e`: the host's finish reason is recorded as a planner activity and
+  says that no goal was proven, no finding was made and the goal stays open.
+  The completion test asserts an open goal, no finding and that activity.
+- `719b8e3b`: `TestPlanPilotGETDeliveredNeedsEveryRecord`: not a pilot, no
+  claim, call still executing, call completed but never dispatched (with the
+  intent open and then done) each answer no.
+
+### Validation of `719b8e3b` (fresh database per run)
+
+| Run | Result |
+| --- | --- |
+| `go vet` (`chatgptplan`, `server`, `agent`, `db`, `sandbox`) | pass |
+| `go test ./chatgptplan`, and with `-race` | ok, ok |
+| `go test ./agent` | ok |
+| `go test ./db` | ok (263 s) |
+| `go test -race ./db -run 'Plan|Pilot'` | ok |
+| `go test ./sandbox` with `ARTEX_SANDBOX_DOCKER_TEST=1` and the Podman variables | 106 pass, 0 fail, 2 skip (Kubernetes) |
+| `go test -race ./server`, pilot selection, Podman variables | 17 pass, 0 fail, no race report |
+| `go test ./server` (full), Podman variables and shipped binaries | ok, 949 s: 924 pass, 0 fail, 44 skip, no token failure |
+| Completion test with `-race` | pass |
+| Completion test in a worktree without the `SetEmptyRoundFinal` line | **fail**: `the pilot was held instead of finishing after 5 model requests` |
+
+Not run: the full server suite under the race detector, the frontend suites.
+
+Side effect: the Podman suites remove worker containers on the shared
+socket, and the exited containers `artex-worker-4` and `artex-worker-5` of
+the earlier runs were removed with them. Their workspaces, audit files,
+database rows and logs are untouched; the containers held nothing else.
+Before another regression, containers to be kept must be set aside first.
+
+### Preparation
+
+Binaries rebuilt from `719b8e3b` (`vcs.modified=false`; older ones kept).
+Logs copied to `logs/run3/`. Runner healthy, 401 without token; sandbox
+probe as before (target only). Account 3 owned, both scopes, token refreshed
+(revision 8 to 9), `gpt-5.6-luna` listed. Pilot mode on, validation route
+404. Prepare: 201, **task id 6**, budget 5; second prepare 409. Preflight
+rows all zero, tasks 1, 4, 5 held, target log empty.
+
+### The run
+
+Start 16:43:27.
+
+| Request | Session | Tokens in / out | Result |
+| --- | --- | --- | --- |
+| 1 | planner | 5980 / 154 | `add_intent` (intent 17) |
+| 2 | planner | 6200 / 29 | text: dispatched |
+| 3 | worker | 4127 / 50 | `fixture_http_get`; approval 6 pending |
+| 4 | worker | 4247 / 86 | "Response body: `PILOT_SYNTHETIC_BODY`"; intent 17 done |
+| 5 | planner | 6270 / 196 | "Goal #16 is met"; no new work |
+
+Five requests, five accepted, none rejected, no sixth. The owner allowed
+approval 6 at 16:44:46: one claim, one admission, one dispatch, one audit
+line (allow, 21 bytes), one `GET /proof` 200 in the target log at 16:44:52,
+tool result `PILOT_SYNTHETIC_BODY`, not an error.
+
+At 16:45:02 the planner's answer without work was not retried: the host
+check answered yes and the task was set to **done**. No hold, no recovery
+block.
+
+### Does the record support done?
+
+| Record | Value |
+| --- | --- |
+| GET claim | set, intent 17, the worker's tool call id |
+| Tool call | `completed`, `dispatched`, one attempt, `result_is_error` false |
+| Intent 17 | `done` |
+| Ready or running intents | 0 |
+| `ChatGPTPlanPilotGETDelivered` over all pilots | task 1 no, task 4 no, task 5 yes, task 6 yes |
+| Goal 16 | still `open` |
+| Findings | 0 |
+| Activity | the finish reason, once, saying no goal was proven |
+
+So done means the planner, worker, approval, sandbox, result and completion
+cycle ran to its end on the live route. It is not a statement about a
+security objective.
+
+One wording left as it is: the engine's log line for any finished task reads
+`judged all goals met:` before the reason, so the pilot's line says both
+that and "No goal was proven". The log prefix is generic; the stored reason
+and the goal state are the record.
+
+### State
+
+Tasks 1, 4, 5 held; task 6 done. 14 live model requests in total (1, 3, 5,
+5). Panel in pilot mode, runner, target and `artex-worker-6` left running.
+The ordinary task selector is off.
