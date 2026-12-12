@@ -825,3 +825,158 @@ Still open before 20C can be called fully validated:
   during the 401 resend) have expected outcomes from the design and no
   test.
 - The full server and agent suites were not run under the race detector.
+
+## 20C crash-recovery tests and the limit raise
+
+Authorized by the owner ("Go ahead with the four remaining Phase 20C
+crash-recovery tests"), continuing from `e33e9fb6`. Production provider on
+the mock transport, synthetic fixtures, scratch databases. No live request,
+pilot, historical resume or new execution tool. No existing limit was
+raised: the pilot database was not opened, and its limits are not yet
+stored anywhere (it is at migration 0044).
+
+### Harness
+
+`server/phase20c_kill_test.go`. The child panel process can now die at the
+nth time a checkpoint is reached, be killed by the parent at a point only
+the mock route can see (the middle of a response), send a resume instead of
+starting a task, and be started with its own daily limit. Four checkpoints
+were added for the harness (`plan.model.reserved`, `plan.model.resend`,
+`plan.resume.claimed`, `plan.resume.hold_released`). They are not in
+`faultpoint.Known`, so the panel's validation mode cannot be told to stop
+at them, and without a handler `Hit` does nothing.
+
+### Results (`TestPhase20CKilledMidRequestOrResumePodman`, SIGKILL, budget 5)
+
+| Killed | Found by the next panel | After the owner's resume |
+|---|---|---|
+| While request 3 streamed, the GET call half received | Held. 3 HTTP requests, 3 counted; the third stays `sent` (no outcome). No tool call, approval or admission from the half response | Asked again (request 4), GET approved and run once, reported (request 5). Held at 5 of 5: the cut request cost the one the planner would have closed with |
+| While request 4 streamed, after the GET ran | Held. 4 counted, the fourth `sent`. GET completed and stored | GET **not** sent again; the stored result is reported in request 5. Held at 5 of 5 |
+| After reserving request 3, before sending it | Held. **2** HTTP requests, **3** counted | 4 HTTP requests, 5 counted, GET once. Held at 5 of 5 |
+| The same, with the stored account limit at 3 and the dying panel configured with 5000 | Held. Stored limit still 3 | Resume refused (409, "3 of 3"): the request that was never sent is not given back. Nothing sent |
+| Inside the resume, after the claim | Held. Approval request still pending. 3 requests. The dead panel's resume claim is on record | A new resume is accepted; the **same** approval request is answered by a person; GET once; `done`, `workflow_complete`, 5 requests |
+| Inside the resume, after the restart hold was released | Held again by the next panel's start. Approval still pending | As above: `done`, `workflow_complete`, 5 requests |
+| In the 401 sequence: first request closed, second not reserved | Held. 3 HTTP, 3 counted; row 3 `failed`, `unauthorized_before_refresh` | GET once; held at 5 of 5 |
+| In the 401 sequence: second request reserved, not sent | Held. 3 HTTP, 4 counted (row 4 `sent`, attempt 2) | One request left brings the GET call; GET once; held at 5 of 5 with 4 HTTP requests |
+
+Checked in every case:
+
+- **Accounting is conservative.** HTTP requests received by the route ≤
+  ledger rows = requests counted against the budget, before and after the
+  resume; never more than 5; the count does not move while the task is
+  held. A request with no known outcome stays counted for good.
+- **Stored limits bind.** The per-task limit and "no automatic retries"
+  are reported unchanged by the next panel; in the limit case the
+  database's 3 holds against a panel configured with 5000.
+- **Approvals.** A pending approval request survives the kill and is the
+  one a person answers. No GET approval is decided by anything but a
+  person; the GET is put to a person at most once; no GET runs without an
+  allowed approval.
+- **Ambiguity is held.** Every case is held after the kill; nothing is
+  sent or run before the owner's resume with the phrase (400 without it).
+- **No repetition.** At most one GET at the target, one admission, one
+  dispatch. A task is `done` only with one delivered GET.
+
+No defect was found by these eight cases. One cost is now measured rather
+than assumed: with a budget of 5 and a workflow that needs exactly 5, any
+request lost to a crash leaves the task held at its budget instead of
+complete. That is the safe outcome; finishing such a task needs a budget
+extension, which is an operator decision outside the pilot.
+
+### Review of `ARTEX_PLAN_DAILY_LIMITS_RAISE` (changed)
+
+As committed in `b81eb88a` the variable was a fixed phrase. Reviewed
+against the four requirements:
+
+| Requirement | `b81eb88a` | Now |
+|---|---|---|
+| Explicitly authorized | Yes: unset, or the exact phrase; anything else a startup error | Yes: `from=<account>/<system>,to=<account>/<system>`; anything else, or a `to` that is not exactly the panel's configured limits, is a startup error |
+| Audited | Yes: append-only history with previous values and panel instance | Same, and the usage route returns the last 20 changes (`limit_changes`) |
+| Cannot occur accidentally | **No.** The phrase said nothing about what was being raised. Left in a unit file or shell, it re-applied at every start: a panel restarting later would silently lift a limit that another panel had lowered since | The raise names the stored limits it replaces. It happens only while those are the stored limits; if the stored limits already are the target it does nothing; otherwise it is refused, logged as an error, and the panel runs under the stored limits |
+| Consistent across concurrent panels | Partly: serialized by the usage lock, but two raising panels could overwrite each other in start order | Ten concurrent raises written for the same stored limits: exactly one happens, nine are refused |
+
+Also confirmed: the database refuses a raise or a delete of the ceiling row
+outside the raising transaction; a panel without the variable never raises,
+whatever it is configured with; a refused raise does not switch live mode
+off and counts as an ordinary declaration (it can lower a limit to the
+panel's own number, never lift one); limits are read per reservation, so a raise or a
+lowering by one panel applies to every running panel at its next request,
+each still bound by its own lower number.
+
+Remaining properties to know:
+
+- The environment is the authorization. Whoever can set the panel's
+  environment can raise the limits; there is no second factor and no
+  panel user in the history, only the panel instance.
+- A refused raise is in the log, not in the history table.
+- Tests reach the raise without `from` through a struct field
+  (`RaiseDailyLimits` with a nil `RaiseFrom`); the environment cannot.
+
+Tests: `TestPhase20CDailyLimitRaiseNeedsItsAcknowledgement` (format, 14
+refused spellings), `TestPhase20CDailyLimitRaiseIsBoundToTheStoredLimits`
+(stale raise refused; one raise recorded; variable left in place does
+nothing; lowering not undone; high configuration without raise changes
+nothing), `TestPlanDailyCeilingBindsPanelsWithConflictingLimits`
+(concurrent raises, history read-back).
+
+### Runs
+
+Guarded regression, tree `e33e9fb6` + these changes, 2026-12-12
+22:48–23:51, logs in `~/artex-pilot-19c/investigation/regress-20c-crash`.
+The full agent and server suites ran under the race detector for the first
+time.
+
+| Step | Result |
+|---|---|
+| `go vet` (7 packages) | pass |
+| chatgptplan, race | ok |
+| agent, full | ok |
+| **agent, full, race** | ok, no race |
+| intercept + guard, race | ok |
+| db, full; db race selection | ok; ok, no race |
+| sandbox, Podman | 106 pass, 0 fail, 2 Kubernetes skips |
+| server, full, Podman | 947 pass, 1 fail, 44 skip |
+| **server, full, Podman, race** | 947 pass, 1 fail, 44 skip, **no race** |
+| Frontend tests, `tsc --noEmit`, `build:static` | pass |
+| Containers before and after | unchanged |
+
+The one failure in both server runs is `TestTaskArchiveSandboxDocker`
+(needs a real Docker daemon), as in every earlier run. Not run: Kubernetes;
+a browser check of the usage block.
+
+### State of 20C
+
+Everything asked of 20C is implemented and validated on mock transport,
+including the review corrections and the crash cases. Open, by design or
+by scope:
+
+- Nothing in 20C has run live. The pilot database is at migration 0044,
+  so 0045 and 0046 run at the next panel start
+  there (0045 verified on a copy: 18 live requests on UTC 2026-12-12, 1 on
+  2026-12-11; 0046 adds empty tables, and the first live panel then stores
+  its limits, 10/20 by default).
+- Not tested: PostgreSQL unavailable mid-task, runner or container killed
+  under the production provider, host reboot, two kills in a row, disk
+  full.
+- A task whose workflow needs its whole budget cannot complete after a
+  crash that cost a request; it stays held.
+
+### Recommendation for the supervised synthetic live validation of 20C
+
+**GO**, when the owner authorizes it, on these terms:
+
+- One synthetic pilot task, the existing fixture target, budget 5, default
+  limits (10 per account per day, 20 system-wide), no raise.
+- Not before the UTC day changes after 2026-12-12 (02:00 local): the
+  account's 18 requests of that day are above the default limit, and the
+  limit should be left to do its job rather than raised.
+- Back up the pilot database first; the panel start migrates it to 0046.
+- A planned SIGKILL (not SIGTERM) while the GET approval is pending, then
+  restart, resume with the phrase, the owner's approval in the panel.
+- Expected: held after the kill; same approval request; one GET; `done`,
+  `workflow_complete`, 5 of 5; 5 ledger rows; response shapes recorded for
+  the first time; clean panel exit at the end.
+- Stop on any deviation; no retry, no second task.
+
+NO-GO for anything wider (more tools, real targets, the ordinary task
+selector, live retries, raised limits) until that run is reviewed.
