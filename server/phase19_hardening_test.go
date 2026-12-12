@@ -439,10 +439,10 @@ func TestPhase19PilotManyApprovedCallsMakeOneGETPodman(t *testing.T) {
 	})
 	// Four model requests are allowed here so that the worker's second request,
 	// carrying the four results, is sent and can be inspected; the pilot route
-	// itself never allows more than three.
-	w := f.do("POST", "/api/chatgpt-plan/pilot/tasks", fmt.Sprintf(`{"consent":true,"profile_id":%d,"target_url":%q,"max_model_requests":4}`, f.profile.ID, targetURL), f.token)
+	// itself never allows more than five.
+	w := f.do("POST", "/api/chatgpt-plan/pilot/tasks", fmt.Sprintf(`{"consent":true,"profile_id":%d,"target_url":%q,"max_model_requests":6}`, f.profile.ID, targetURL), f.token)
 	if w.Code != 400 {
-		t.Fatalf("a budget of four was accepted: %d %s", w.Code, w.Body.String())
+		t.Fatalf("a budget of six was accepted: %d %s", w.Code, w.Body.String())
 	}
 	p := f.create(targetURL)
 	assetID.Store(p.AssetID)

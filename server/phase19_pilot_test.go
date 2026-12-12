@@ -480,7 +480,7 @@ func TestPhase19PilotPreparationSendsNothingAndChecksTheAccount(t *testing.T) {
 		{"https target", body(f.profile.ID, "https://192.0.2.10/", ""), f.token, 400},
 		{"named target", body(f.profile.ID, "http://example.com/", ""), f.token, 400},
 		{"openai as target", body(f.profile.ID, "https://api.openai.com/v1/responses", ""), f.token, 400},
-		{"budget above three", body(f.profile.ID, target, `,"max_model_requests":4`), f.token, 400},
+		{"budget above five", body(f.profile.ID, target, `,"max_model_requests":6`), f.token, 400},
 		{"negative budget", body(f.profile.ID, target, `,"max_model_requests":-1`), f.token, 400},
 		{"endpoint override", body(f.profile.ID, target, `,"endpoint":"http://127.0.0.1:1/v1/responses"`), f.token, 400},
 		{"model override", body(f.profile.ID, target, `,"model":"other"`), f.token, 400},

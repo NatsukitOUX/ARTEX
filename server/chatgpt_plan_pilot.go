@@ -40,7 +40,7 @@ import (
 //     API-key path and no other provider behind it.
 //   - One task per process. It is created unstarted for the authenticated
 //     owner of a connected account, against one synthetic (non-public) target
-//     address, with a model request budget of at most three that cannot be
+//     address, with a model request budget of at most five (three unless more is asked for) that cannot be
 //     extended, and with two tools: add_intent for the planner and one HTTP
 //     GET inside the sandbox for the worker, which a human approves each time.
 //     (Both agents also keep the loop's in-memory TodoWrite scratch list.)
@@ -56,9 +56,14 @@ const (
 	// PlanLivePilotAck is the value ARTEX_PLAN_LIVE_PILOT must have.
 	PlanLivePilotAck = "one-supervised-synthetic-task"
 
-	// planPilotMaxModelRequests is the pilot's model request budget. It is a
-	// ceiling: a pilot can ask for less, never for more, and never extend it.
-	planPilotMaxModelRequests = 3
+	// planPilotMaxModelRequests is the ceiling of the pilot's model request
+	// budget: a pilot can ask for less, never for more, and never extend it.
+	// Three requests end at the worker's tool call (planner two, worker one),
+	// as the second live run showed; five leave room for the worker to read
+	// the tool result.
+	planPilotMaxModelRequests = 5
+	// planPilotDefaultModelRequests is the budget when none is asked for.
+	planPilotDefaultModelRequests = 3
 
 	planPilotHTTPTool = "fixture_http_get"
 )
@@ -319,7 +324,8 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 		Consent   bool   `json:"consent"`
 		ProfileID int64  `json:"profile_id"`
 		TargetURL string `json:"target_url"`
-		// MaxModelRequests may lower the budget; 0 means the pilot maximum.
+		// MaxModelRequests sets the budget, up to the pilot maximum; 0 means
+		// the default.
 		MaxModelRequests int `json:"max_model_requests"`
 	}
 	if !decodePlanDecision(w, r, &body) {
@@ -335,7 +341,7 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.MaxModelRequests == 0 {
-		body.MaxModelRequests = planPilotMaxModelRequests
+		body.MaxModelRequests = planPilotDefaultModelRequests
 	}
 	parsed, _ := url.Parse(target)
 	ip, _ := netip.ParseAddr(parsed.Hostname())
@@ -478,7 +484,7 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 	}
 	st.started = true
 	s.engine.Run(s.ctx, task)
-	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, at most %d", taskID, actor, planPilotMaxModelRequests)
+	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, within the task's budget (ceiling %d)", taskID, actor, planPilotMaxModelRequests)
 	writeJSON(w, 200, map[string]any{"task_id": taskID, "started": true})
 }
 
