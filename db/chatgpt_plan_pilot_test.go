@@ -133,3 +133,41 @@ func TestPlanPilotTaskAdmitsExactlyOneClaimedExecution(t *testing.T) {
 		t.Fatalf("a claim on a task that is not a pilot: %v", err)
 	}
 }
+
+// A pilot's GET counts as delivered only from host records: a claim, a tool
+// call that was dispatched and completed, and a finished intent. Each missing
+// part answers no.
+func TestPlanPilotGETDeliveredNeedsEveryRecord(t *testing.T) {
+	d, task, intent, _, _ := planActionFixture(t)
+	ctx := t.Context()
+	const session = "exp-worker"
+	no := func(when string) {
+		t.Helper()
+		if ok, err := d.ChatGPTPlanPilotGETDelivered(ctx, task.ID); err != nil || ok {
+			t.Fatalf("%s: delivered=%v err=%v", when, ok, err)
+		}
+	}
+	no("not a pilot task")
+	if err := d.CreateChatGPTPlanPilotTask(ctx, task.ID, "http://192.0.2.10:8080/proof", netip.MustParseAddr("192.0.2.10"), "ARTEX"); err != nil {
+		t.Fatal(err)
+	}
+	no("no claim")
+	planStoreCall(t, d, task.ID, session, "call_get", "fixture_http_get", `{"url":"http://192.0.2.10:8080/proof"}`)
+	if _, err := d.BeginChatGPTPlanToolCall(ctx, task.ID, session, "call_get", "fixture_http_get", []byte(`{"url":"http://192.0.2.10:8080/proof"}`), intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ClaimChatGPTPlanPilotGET(ctx, task.ID, intent, "call_get", strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	no("claimed, call still executing")
+	if err := d.CompleteChatGPTPlanToolCall(ctx, task.ID, session, "call_get", []byte(`{"content":"body"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	// Completed without ever having been dispatched to the sandbox, and the
+	// intent is not done either.
+	no("completed but never dispatched")
+	if _, err := d.Exec(`UPDATE exploration_nodes SET state='done' WHERE id=$1`, intent); err != nil {
+		t.Fatal(err)
+	}
+	no("intent done, call never dispatched")
+}
