@@ -170,3 +170,181 @@ a test-only name prefix is listed under 20H.
   is.
 - The first live `workflow_complete` will be stored by the next supervised
   run, which needs the owner's authorization as before.
+
+---
+
+## 20B. Durable live execution
+
+Started on the owner's "go ahead with Phase 20B". Mock transport only: no
+live model request, no new pilot task, no real target, selector off. The
+supervised live run with a planned restart is **not** done and needs the
+owner's separate authorization.
+
+### The problem
+
+Through Phase 19 a live task belonged to one panel process. Its production
+provider existed only in that process's memory, the operator routes refused
+every decision in pilot mode, and a process prepared exactly one task. A
+restart at any point ended the task as held with nothing an operator could
+do about it. Tasks 1, 4 and 5 are in that state today.
+
+### What changed
+
+| Area | Change |
+|---|---|
+| Rebinding | The owner's resume decision (`POST /api/chatgpt-plan/tasks/{id}/recovery/resume`) rebinds the production provider in pilot mode, with `bindPlanPilot`: the same checks as at the start (owner, login session, password version, unrevoked and unexpired consent, account, scopes, credential policy), the provider wrapped in the task's continuation journal and request budget. Nothing is bound at startup, by a timer, or for a task another live process owns. |
+| Confirmation | A live resume needs the task's phrase (`send live model requests for task <id>`) in `confirm`, besides the decision and its justification. Without it: 400, nothing bound. The recovery view carries the phrase (`live_resume_confirmation`); the recovery page makes the operator type it and never fills it in. |
+| What stays refused | Retry and budget extension of a live task (409). The single GET claim is never released, and a live budget is never extended. A task whose budget is used up is not resumable (the view says why). A finished task is not resumable or startable. |
+| Tasks per process | The in-memory "one task per process" state is gone. The rule is now read from the database: one live task per account **in flight** (started, not finished, not held); a second task cannot be prepared while one is prepared-and-startable or in flight. A process can run a second task after the first ends. |
+| Start after a restart | A task that was prepared and never started (no claim, no model request) can still be started once after a restart. The start then goes through the same reconciliation as a resume and releases the startup hold. |
+| Two live panels | The process that prepares a task holds a per-task preparation mark (a PostgreSQL session advisory lock, released at the start, at shutdown, or when the process dies). Another panel process refuses to start the task while the mark is held (409). The first full regression found this: without the mark a second running panel started a task the first had prepared. |
+| Pending approval | An approval request of a suspended guarded call now stays **pending** across an orderly panel shutdown. Before, the shutdown denied it as "work cancelled" (a kill left it pending). The decision remains a person's; the restart decides nothing. Only a guarded Plan call interrupted by a process shutdown is treated this way; any other cancelled wait is denied as before. |
+| Transcript | An orderly shutdown also made the agent loop write an answer for the suspended call into the worker's transcript ("approval not granted", "tool execution interrupted"). Restored as written, the model was told its call was refused and the suspended call never continued. `reconcileTranscript` now drops such an answer before the conversation is restored when the journal does not back it: the call was entered and has no recorded result, or it was never entered and its approval request is undecided or was allowed by a person. A refusal by a person or a rule keeps its answer. Dropped records are appended to `<session>.suspended.jsonl` beside the transcript. |
+| Budget across a restart | The engine wakes the planner once when a task resumes. For the pilot that round had nothing to decide and cost one of five requests, so a restarted task could not finish. `Planner.SetRoundWithheld` lets the host withhold a round; the pilot withholds it while its intent is waiting or being worked. A restart with a pending approval now costs no model request. |
+
+No schema migration. No change to the endpoint, the tool set, the GET claim,
+the budget ceiling (5) or the selector.
+
+The shutdown and transcript changes are not pilot-specific: they apply to
+every guarded Plan task (validation mode as well). They are the part of this
+step most worth a second look.
+
+### What a restart does now
+
+| State at the restart | After the restart | Operator action | Result |
+|---|---|---|---|
+| Prepared, never started | Held, nothing sent | Start with the phrase | Runs as a first start |
+| GET waiting for approval | Held; approval still pending; nothing sent or run | Resume with the phrase, then approve (either order) | GET runs once; task completes `workflow_complete` in 5 requests |
+| GET done, result stored, model request in flight | Held; the lost request counts against the budget | Resume with the phrase | Worker reports the stored result; GET not repeated; no second approval; ends held on budget (5 of 5) |
+| Held on a model error | Held; nothing retried | Resume with the phrase (renew consent first if it expired) | Continues; the failed request counts, so the task ends held on budget after the GET |
+| Held on budget | Held | None: resume, retry and extension are refused | Stays held |
+| Done | Done, not held | None: start and resume are refused | Not run again; a replayed completion is a no-op; one completion note |
+
+A failed or lost model request still means a budget-5 task cannot finish:
+the fifth request is spent before the planner's last round. That is the
+truthful outcome under the current ceiling, not a defect of the resume.
+
+### Files
+
+- `server/chatgpt_plan_pilot.go`: account rule (`planPilotAccountBusy`),
+  start after restart, `planPilotResumeBlocked`, `planPilotRoundWithheld`.
+- `server/chatgpt_plan_operator.go`: live resume with phrase and rebind;
+  recovery view (`live_resume_confirmation`, pilot reasons).
+- `db/chatgpt_plan_pilot.go`: `ChatGPTPlanPilotAccount`,
+  `ChatGPTPlanPilotTasksInFlight`, `ChatGPTPlanPilotTasksPrepared`.
+- `db/chatgpt_plan_continuation.go`: `ChatGPTPlanCallApprovalUnrefused`.
+- `intercept/intercept.go`: `settleCancelled`; `agent/cancelcause.go`:
+  `ProcessShutdown`.
+- `agent/continuation_transcript.go` (new), `agent/worker.go`.
+- `agent/planner.go`, `agent/planner_progress.go`: `SetRoundWithheld`.
+- `web/src/lib/plan-recovery.ts`, the reconciliation page.
+- Tests: `server/phase20b_durable_test.go` (new),
+  `agent/continuation_transcript_test.go` (new),
+  `intercept/shutdown_pending_test.go` (new), additions to
+  `agent/planner_outcome_test.go`, `web/src/lib/plan-recovery.test.mjs`;
+  `server/phase19_pilot_test.go` gained `boot`/`restart`; two Phase 19
+  assertions that said "a pilot never offers resume" were updated.
+
+### Tests
+
+The restart harness stops the panel the way `cmd/artex` does (cancel with
+`AbortShutdown`, drain), closes the manager, and starts a new manager, engine
+and server on the same database and data directory, with the production
+provider on the mock transport. Runner, sandbox and mock endpoints keep
+running.
+
+| Test | Proves |
+|---|---|
+| `TestPhase20BRestartWhileApprovalIsPendingPodman` | Restart decides and runs nothing; approval stays pending; resume without or with a wrong phrase is 400; confirmed resume rebinds; the original approval request is reused; GET once; `done` + `workflow_complete` in exactly 5 requests; then: second start 409, resume 409, replayed completion no-op, second restart leaves it done and unheld with one completion note |
+| `TestPhase20BApprovalDecidedBeforeResumePodman` | An approval given while the task is held runs nothing; after the resume the GET runs once on that decision with no second request |
+| `TestPhase20BRestartAfterTheGETPodman` | Stored result is reported, GET and approval not repeated, ≤5 requests, then held on budget; resume and extension refused |
+| `TestPhase20BHeldOnModelErrorResumesOnlyByDecisionPodman` | No retry by the hold or the restart; expired consent blocks the resume (409); renewal then resume works; GET once; ends held on budget |
+| `TestPhase20BPreparedTaskStartsAfterRestartAndAccountRulePodman` | Second prepare refused while one is prepared or in flight; start after restart; a second task of the same account runs in the same process afterwards |
+| `TestReconcileTranscriptDropsOnlyUnbackedAnswers` | The four cases of the transcript rule; dropped records kept; file mode kept |
+| `TestCancelledAskStaysPendingOnlyForASuspendedPlanCall` | Cancel denies; shutdown of an ordinary call denies; shutdown of a suspended Plan call stays pending and decidable |
+| `TestPlanRoundWithheldAsksNoModel` | A withheld round asks no model and concludes nothing |
+| `plan-recovery.test.mjs` | The phrase must be typed exactly |
+
+Each of the three engine fixes was seen failing first: with the request
+denied at shutdown the resumed task never asked for approval again; with the
+transcript restored as written the model was told "approval not granted" and
+the GET never ran; with the planner round not withheld the task ended held
+at 5 of 5.
+
+### Not covered
+
+- **Kill, not orderly stop.** The harness stops the panel in order. A kill
+  at each checkpoint of a tool call is covered by the Phase 17E
+  child-process harness, which runs the loopback provider, not the
+  production provider. The two paths now converge on the same state (pending
+  approval, conversation ending at the model's call), but a kill of a live
+  pilot panel is not tested end to end.
+- **Two panel processes.** A task has one owner (the task claim) and one
+  preparer (the preparation mark). The per-account rule, however, is
+  serialized in one process and read from the database: two panels on one
+  database could each start a different task of the same account at the same
+  moment. The mark is also lost if its database connection drops while the
+  panel keeps running.
+- **Token refresh across a restart**, and consent bound to a login session
+  that changed (password change): covered by earlier unit tests of the token
+  source, not by the restart tests.
+- **Live.** Nothing here was run against OpenAI.
+
+### Runs
+
+Final tree, 2026-12-12, guarded script
+`~/artex-pilot-19c/investigation/regress-20b/run.sh` (aborts if a container
+sits in the `artex-worker-<n>` range; fresh database per suite, dropped
+afterwards).
+
+| Suite | Result |
+|---|---|
+| `go vet` chatgptplan, server, agent, db, sandbox, intercept, guard | pass |
+| chatgptplan, race | pass |
+| agent, full | pass |
+| agent, race (outcome, continuation, transcript, withheld round) | pass |
+| intercept + guard, race | pass |
+| db, full | pass |
+| db, race (plan, pilot, status) | pass |
+| sandbox, Podman | 106 top-level pass (153 with subtests), 0 fail, 2 Kubernetes skips |
+| server, race: Phase 19, 20A, 20B and pilot selection | 27 top-level pass (29 with subtests), 0 fail, no race reported |
+| server, full, Podman | 934 top-level pass, 1 fail, 43 skip. The failure is `TestTaskArchiveSandboxDocker`, as in 20A: it needs a real Docker daemon and fails the same way on `9086d1d2` |
+| Containers before and after | identical |
+| Frontend: all 22 `test:*` scripts, `tsc --noEmit`, `build:static` | pass |
+
+The first full run of this step failed two Phase 19 tests. One was an
+assertion that a pilot is never resumable. The other was the two-panel gap
+described above, fixed with the preparation mark before the final run.
+
+Not run: the full server and agent suites under the race detector,
+Kubernetes, a browser check of the recovery page. Biome reports formatting
+differences in the three touched frontend files; the same four reports exist
+without this change.
+
+### Readiness for the supervised live restart run
+
+**GO to ask the owner for it; it is not started.** On the mock transport the
+whole path works with the production provider: restart with the approval
+pending, confirmed resume, human approval, one GET, `done` with
+`end_reason=workflow_complete`, five requests.
+
+What the live run would add, and what it needs:
+
+- It would be the first live `workflow_complete` and the first live rebind.
+- Budget 5 has no slack. Any failed or lost request ends the task held on
+  budget, by design. The restart should therefore be made while the GET
+  waits for approval, which costs no request.
+- The panel must be stopped with SIGTERM, not killed: the kill path of a
+  live panel is not tested end to end.
+- New binaries must be built from this commit; the ones in
+  `~/artex-pilot-19c/bin` are from `719b8e3b`.
+- Tasks 1, 4, 5 and 6 are not touched by it. Tasks 1, 4 and 5 are held; 4
+  and 5 have used their budgets and stay unresumable, task 1 has budget
+  left, so a panel built from this commit may offer a resume for it (not
+  checked against the pilot database). Resuming it would be a new live
+  decision and is not part of this.
+- Owner actions: authorize the run; type the start phrase; type the resume
+  phrase after the restart; approve the GET.
+
+After that run: 20C (failure conformance and limits) per
+`PHASE19_CLOSEOUT.md`.
