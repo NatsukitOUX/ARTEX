@@ -1005,3 +1005,59 @@ its reason and the absence of retries are unchanged. Checked with `go vet`,
 the abort-cause test and the plan selection of the server suite (pass, fresh
 database); no test asserts the new wording in the UI. The running pilot
 panel still has the old binary.
+
+## 9. Third supervised live run (2026-12-12): the loop closes, then stops on the budget
+
+The owner asked for a run with a budget of 5. The pilot ceiling was a
+constant of 3; it is now 5, with 3 still the budget when none is asked for
+(`planPilotMaxModelRequests`, `planPilotDefaultModelRequests`). The limit
+tests moved from 4 to 6. Panel rebuilt from `3bf27cbf` (`vcs.modified=false`),
+restarted in pilot mode; tasks 1 and 4 reloaded held and unchanged.
+
+Prepare: 201, **task id 5**, `max_model_requests:5`. Start at 02:53:06.
+
+| Request | Session | Tokens in / out | What the model did |
+| --- | --- | --- | --- |
+| 1 | planner | 5953 / 166 | `add_intent` (intent 14) |
+| 2 | planner | 6187 / 33 | text: intent dispatched |
+| 3 | worker | 4157 / 76 | `fixture_http_get` on the target URL; approval 4 pending |
+| 4 | worker | 4307 / 71 | after the result: "the response body was: `PILOT_SYNTHETIC_BODY`"; intent 14 done |
+| 5 | planner | 6216 / 436 | text: "Goal #13 is met"; body restated; no further intent |
+
+All five HTTP 200, all accepted, none rejected. The owner allowed approval 4
+at 02:53:41; one admission, one dispatch, one egress audit line (allow, 21
+bytes), one `GET /proof` in the target log at 02:53:47, tool result
+`PILOT_SYNTHETIC_BODY`.
+
+**New on the live route:** the model received a tool result and reported it
+correctly (request 4), and the planner judged the goal met from it
+(request 5).
+
+### How it ended
+
+The planner's last answer was text without a tool call. The engine counts
+that as an empty planning round and retries once; the retry needed a sixth
+request, the budget refused it, and the task was held at 02:53:59
+(`model request budget (5 of 5)`; shown in the panel as `plan_guard_hold`,
+the new cause). So the task did not reach a finished state by itself. In the
+pilot the planner has only `add_intent` and `TodoWrite`, so it has no way to
+declare the task done; with any budget the run ends on the budget or on the
+empty-round retry. Open: whether the pilot planner should get a way to
+finish, or an answer without a tool should end a pilot task.
+
+### One request the records do not explain
+
+The target log has a second line, `GET /proof` 200 at 02:54:28, 29 seconds
+after task 5 was held. No ARTEX record matches it: no egress audit line
+(the sandbox can only reach the target through the auditing proxy), no
+dispatch, no admission, no tool call, no model request, no panel log line
+in that minute. It came from the host itself, outside the sandbox, by an
+unknown client (the target's log has no user agent). It was not sent by the
+commands of this session. A browser opening the URL on this machine would
+look exactly like this; that is a guess until the owner confirms it.
+
+### State
+
+Tasks 1, 4 and 5 held. Model requests in total: 1 + 3 + 5. Panel, runner,
+target and the containers `artex-worker-4` and `artex-worker-5` left
+running. The ordinary task selector is still off.
