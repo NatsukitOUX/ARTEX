@@ -917,3 +917,63 @@ GO for a live request.
 
 Open before a live start, and not decided here: the owner's authorization
 for the new task id, and the use decision of section 5.
+
+## 8. Second supervised live run (2026-12-12): requests accepted, GET awaiting the owner
+
+The owner asked for a live test on 2026-12-12. The preparation of section 7
+was carried out, then one task was started. Nothing was approved on the
+owner's behalf.
+
+### Preparation, as run
+
+| Step | Result |
+| --- | --- |
+| Evidence kept | `logs/run1/` holds the first run's logs; old binaries kept as `bin/artex-5851f5f3` and `bin/artex-runner-5851f5f3`. |
+| Rebuild | Panel (`-tags embedui`) and runner built from `43fb179d`, `vcs.modified=false`. |
+| Runner | Restarted (it and the target had been stopped for low memory). Health `{"ok":true,"docker":true}`; 401 without the token. |
+| Sandbox probe | Target through the proxy answers (404 on a probe path); lxcbr0, LAN and public addresses 403; direct connection refused. Probe lines moved to `logs/target-access.preflight2.log`. |
+| Account | The stored session was still valid (the note in section 7 that it had expired was wrong), so no new login was needed. Account 3 listed, owned, both scopes, `plan_enabled`. Model list refreshed the token: revision 7 to 8, expiry in the future, `gpt-5.6-luna` listed. |
+| Pilot start | `PLAN LIVE PILOT MODE IS ON`; validation route 404; no migration. |
+| Task 1 before | Held, 1 request, GET claim unused. Its `updated_at` in `tasks` moves when a panel reloads it at start; status, hold and claim are unchanged. |
+| Prepare | 201, **task id 4** (not 2: the id sequence had advanced), budget 3, `started:false`; a second prepare 409. Directories `data/tasks/4` and `data/egress-audit/4`, mode 770 with an ACL for uid 110000. |
+| Preflight | No response, tool call, admission or dispatch row; approval rule on `fixture_http_get` is ask; target log empty. |
+
+### The run
+
+Start at 02:42:36 local time with the phrase for task 4.
+
+| Request | Session | State | Tokens in / out |
+| --- | --- | --- | --- |
+| 1 | planner | completed | 5917 / 158 |
+| 2 | planner | completed | 6140 / 28 |
+| 3 | worker, intent 11 | completed | 4101 / 84 |
+
+All three answered HTTP 200 and were accepted as streams ending in
+`response.completed`; no `model response rejected` line was logged. The
+planner called `add_intent` (completed); the worker called
+`fixture_http_get` with `{"url":"http://192.168.122.1:18080/proof"}`, which
+is recorded as `received`, not dispatched, and waits as pending approval 2
+under the ask rule. There is no runner admission, no sandbox dispatch, and
+the target log is empty: nothing has been executed.
+
+### What this shows, and what it does not
+
+- The live route works end to end up to the approval gate with the code of
+  `43fb179d`: OAuth token, request shape, stream parsing, tool-call
+  admission into the ask rule.
+- The first run's refusal did not recur. The only relevant change between
+  the two runs is the first-event sniff limit (4096 bytes raised to 2 MiB,
+  section 6), and a first request of about 5900 input tokens makes a first
+  event longer than 4096 bytes likely. That is consistent with the sniff
+  having been the cause; it is not proof, because the first response's bytes
+  were never kept.
+- The budget of 3 is now used up (planner 2, worker 1). After an approval
+  the GET can run, but the worker cannot send a fourth request to read its
+  result; the task is expected to stop on the budget. A run that closes the
+  loop needs a budget of at least 4, which is the owner's decision.
+
+### State left running
+
+Panel in pilot mode on 127.0.0.1:8787, runner, synthetic target. Pending
+approval 2 has no timeout. Task 1 unchanged. The ordinary task selector is
+still off.
