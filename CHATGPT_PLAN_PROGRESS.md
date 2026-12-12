@@ -14,10 +14,12 @@ finding, proof, restart recovery, operator retry, consent renewal, model
 request budget) with ARTEX's own core planner and worker tools **against a
 mock model**. Since Phase 19 a production provider for the real endpoint exists, behind
 a start-time switch that allows one supervised task with three model requests
-against a synthetic target. **One supervised live request was sent on
-2026-12-11 and failed before the response was read** (`PHASE19_VALIDATION.md`,
-section 6); everything else is validated against a local mock only, and a
-second live run needs the owner's separate go-ahead. Guarded tasks
+against a synthetic target. **Four supervised live runs followed
+(2026-12-11 and 12): the first was refused before the response was read, the
+fourth completed the whole bounded cycle (planner, worker, human approval,
+sandboxed GET, result, completion) in five model requests.** See
+`PHASE19_CLOSEOUT.md` for what that verifies, what is still mock-only, and
+the Phase 20 plan. Guarded tasks
 can still be created only for synthetic targets. The provider is hidden from
 the task selector and should stay hidden.
 
@@ -56,6 +58,7 @@ the task selector and should stay hidden.
 | 19C second run | `4e827eb1` | Second supervised live run, task 4: three of three model requests accepted (HTTP 200, valid streams), `add_intent` completed, `fixture_http_get` to the synthetic target waiting for the owner's approval; nothing executed, target not contacted. Budget used up, so closing the loop needs a budget of 4 or more. `PHASE19_VALIDATION.md` section 8. |
 | 19C third run | `3bf27cbf` | Pilot budget ceiling raised to 5 (default 3); guarded holds get their own pause cause (`15dc73aa`). Third live run, task 5: five of five requests accepted, GET approved by the owner and run once, the worker reported the body from the tool result, the planner judged the goal met; the task then stopped on the budget because a planner answer without a tool is retried. One later GET in the target log is not explained by any ARTEX record. `PHASE19_VALIDATION.md` section 9. |
 | 19C fourth run | `719b8e3b` | A pilot whose approved GET is delivered, whose intent is done and whose planner adds no work now finishes (`5acfdc89`), with a recorded reason that no goal was proven (`2ef8cc9e`). Full server suite with Podman 924 pass / 0 fail; sandbox Podman suite 106 pass. Fourth live run, task 6, budget 5: five requests accepted, one approved GET, body reported, task **done** without a hold; host records support it. The stray GET of the third run was the owner's browser. `PHASE19_VALIDATION.md` sections 10 and 11. |
+| 19 closeout | (this commit) | Task 6 evidence captured, pilot processes stopped, four-run history verified. `PHASE19_CLOSEOUT.md`: live-verified against mock-only against untested, the "goal met" wording against the open goal with a recommended correction, blockers, Phase 20 plan. |
 
 ## Fully implemented and validated (within the stated boundary)
 

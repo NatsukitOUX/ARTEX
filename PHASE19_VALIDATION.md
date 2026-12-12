@@ -1204,3 +1204,11 @@ and the goal state are the record.
 Tasks 1, 4, 5 held; task 6 done. 14 live model requests in total (1, 3, 5,
 5). Panel in pilot mode, runner, target and `artex-worker-6` left running.
 The ordinary task selector is off.
+
+## 12. Closeout
+
+Summary, closing state and the Phase 20 plan: `PHASE19_CLOSEOUT.md`. After
+the fourth run the evidence of task 6 was captured to
+`~/artex-pilot-19c/evidence/task6/` (39 files, checksum manifest, database
+dump without credential rows) and the pilot panel, runner, target and
+`artex-worker-6` were stopped. No further model request was sent.
