@@ -635,3 +635,193 @@ above into live ones and to collect the first real response shapes.
 
 NO-GO, for now, for anything wider: more tools, real targets, the ordinary
 task selector, or live retries. Those should wait for that live run.
+
+## 20C review corrections
+
+The owner's review of 20C asked five questions before another live pilot.
+Mock transport and isolated databases only; no live request, pilot or
+resume; historical evidence, the pilot database and its usage records were
+not changed.
+
+### 1. The 401 refresh-and-resend was not counted (corrected)
+
+**Finding confirmed.** `chatgptplan/compat_provider.go` answers a 401 by
+refreshing the token and sending the same request once more. In `2e4bf463`
+both HTTP requests ran under one reservation: one ledger row, one unit of
+the task budget and of the daily limits for two requests to the route. A
+task could send up to twice its budget, and an account twice its daily
+limit, if every request was first answered 401.
+
+**Correction.** Before the second request the provider asks its caller
+(`ProductionConfig.Resend`). The pilot binding answers with
+`agent.CountResend`: the first request is closed in the ledger as
+`unauthorized_before_refresh`, and the second is reserved like any other,
+against the task budget and the daily limits, with its own ledger row
+(attempt 2). If the reservation is refused the second request is not sent
+and the task is held with the limit's reason. The production provider does
+not resend at all without that hook. The hold reason of a second 401 now
+reads "sent a second time after a token refresh; both requests were
+counted", not "automatic retries".
+
+With this, each request to the model route is sent under a reservation of
+its own: the planner's and the worker's requests, the opt-in 503 retries
+(tests only), and the 401 resend. The token refresh itself goes to the
+OAuth endpoint, is not a model request and is not counted.
+
+Tests (`TestPhase20CUnauthorizedResendIsCountedPodman`, mock transport):
+one 401 then an answer gives two ledger rows and two budget units, and the
+task reaches its budget of 5 after 5 HTTP requests; with an account limit
+of 1, or a task budget of 1, the second request is not sent (1 HTTP
+request); a second 401 ends the request after two counted requests.
+`TestProductionRefreshOnceAfterUnauthorized` covers the provider: asked
+once; refused or no hook means one HTTP request.
+
+### 2. Migration 0045 on a copy of the pilot database (verified)
+
+A copy of `artex_pilot19c` was made inside the test PostgreSQL server
+(`CREATE DATABASE … TEMPLATE`), migrated there, inspected and dropped. The
+pilot database itself is still at migration 0044 and has no ledger table.
+
+| Task | Account | Route | UTC day | Requests | Failed |
+|---|---|---|---|---|---|
+| 1 | 3 | live | 2026-12-11 | 1 | 1 |
+| 4 | 3 | live | 2026-12-12 | 3 | 0 |
+| 5 | 3 | live | 2026-12-12 | 5 | 0 |
+| 6 | 3 | live | 2026-12-12 | 5 | 0 |
+| 7 | 3 | live | 2026-12-12 | 5 | 0 |
+
+All 19 requests are in the ledger, as live, for the one account. **18 of
+them are on today's UTC day, not 19:** task 1's request was sent on
+2026-12-11 at 14:33 UTC. On the copy, a reservation with the default limits
+was refused ("this ChatGPT account has used its daily live model request
+limit (18 of 10, UTC day)") and wrote nothing. So after the pilot database
+is migrated, no live request can be sent for account 3 before 00:00 UTC
+(02:00 local) unless the limits are deliberately raised.
+
+Noted: the backfilled failed row of task 1 has an empty failure label (the
+old table did not store one); the reason is in the task's hold record.
+
+### 3. Conflicting limits across panel processes (corrected)
+
+**Finding confirmed.** In `2e4bf463` each panel enforced the limits it was
+started with. The count was shared, the limit was not: of two panels on one
+database, the one with the higher number decided what the installation
+could send.
+
+**Correction (migration 0046).** The daily limits are a record of the
+database, `chatgpt_plan_usage_ceiling`. A panel in live mode declares its
+limits at start. The first declaration sets the ceiling; a lower number
+lowers it; a higher number changes nothing and the panel logs that the
+stored limits apply. Every live reservation is held to the lower of the
+reserving panel's own number and the ceiling, inside the same lock as the
+count. A panel that cannot record its limits does not enter live mode.
+
+Raising the ceiling is deliberate: `ARTEX_PLAN_DAILY_LIMITS_RAISE=`
+`raise-the-stored-daily-limits` at panel start sets it to exactly that
+panel's limits. The database refuses a raise or a delete of the row that
+does not come that way, and every change is in an append-only history. The
+usage route reports the limits in force and what the panel was configured
+with.
+
+Tests: `TestPlanDailyCeilingBindsPanelsWithConflictingLimits` (30
+concurrent reservations over two handles, one configured with 500 and one
+with nothing, ceiling 4: 4 granted, 26 refused; raise only deliberately;
+history) and `TestPhase20CConflictingPanelLimitsPodman` (a second panel
+with 5000 reports and enforces 2; a full pilot run through a panel
+configured with 5000 is held at "2 of 2"; resume refused; the raise lifts
+it).
+
+Consequence to know: a ceiling lowered once (for a test, say) stays low
+until it is raised deliberately. The limits configured so far are
+unchanged: defaults 5 / 10 / 20.
+
+### 5. Crash-recovery coverage and its gaps
+
+What is tested, by provider:
+
+| Case | Mock provider (Phase 17/18) | Production provider, mock transport |
+|---|---|---|
+| Kill before the approval request exists | 17E case 1 | not tested |
+| Kill while approval is pending | 17E case 2, twice in a row | 20C harness; 20B (orderly stop) |
+| Kill after admission, before execution | 17E case 3 | 20C harness |
+| Kill after the action ran, before its result was stored | 17E case 4 | 20C harness |
+| Kill after the result was stored | 17E cases 5, 6 | 20C harness; 20B (orderly stop) |
+| Denied / consent revoked across a restart | 17E | 20B (approval decided before resume); expired and revoked consent refused at start (20C, no restart) |
+| Second panel competing for the task | 17E | 20B and 20C admission tests (prepare/start), not a kill |
+| Runner killed with the panel | 17E | not tested |
+| Model request interrupted after a restart | 17E | 20B: held on a model error, resumed by decision |
+| Operator retry after an uncertain action | 17F | not applicable to the pilot's one GET (never retried) |
+
+Gaps that remain, none of them closed by expanding the pilot:
+
+1. **Kill while a model response is streaming** (production provider).
+   Expected from the design: the ledger row stays `sent` and counts
+   against budget and daily limits; the stored response is absent, so the
+   resume asks again and that is a new counted request. Not tested with
+   the production provider.
+2. **Kill between the reservation and the HTTP request.** Same expected
+   outcome (a counted request that was never sent: the safe direction).
+   Not tested.
+3. **Kill during the resume itself**, including during transcript
+   reconciliation. The reconciliation is tested for repetition at the file
+   level (`TestReconcileTranscriptIsIdempotentAcrossACrash`), not by
+   killing a panel inside it.
+4. **Kill during the 401 resend**, between closing the first ledger row
+   and reserving the second. Expected: one closed row, nothing sent twice.
+   Not tested.
+5. **Kill before the approval request exists**, production provider.
+6. **Runner or sandbox container killed** under the production provider;
+   **PostgreSQL unavailable or restarted** mid-task; **host reboot**
+   (everything at once). The first has mock-provider tests only; the other
+   two have none.
+7. **Two kills in a row** and **a kill of the second panel during a
+   resume**, production provider.
+8. **Disk full or a failed fsync** during reconciliation or evidence
+   writes: no test.
+9. All of the above live. The only live restart so far is task 7's
+   orderly SIGTERM while the approval was pending.
+
+Gaps 1–5 and 7 fit the existing child-process harness with one new
+checkpoint each and no change to the pilot; they are the recommended next
+tests. Gap 6 needs harness work (stopping the database under a test).
+
+### 4. Runs on the corrected tree
+
+Guarded regression, tree `5dbf47c1` + the corrections, 2026-12-12
+21:24–22:09, logs in `~/artex-pilot-19c/investigation/regress-20c-review`.
+
+| Step | Result |
+|---|---|
+| `go vet` (7 packages) | pass |
+| chatgptplan, race | ok |
+| agent, full; agent race selection | ok; ok, no race |
+| intercept + guard, race | ok |
+| db, full; db race selection | ok; ok, no race |
+| sandbox, Podman | 106 pass, 0 fail, 2 Kubernetes skips |
+| server race selection, first run | 37 pass, **1 fail**: `TestPhase19PilotRefreshesOnceThenHoldsOnABrokenStream` required that a 401, a refresh and a second request count as one model request, which is the behaviour finding 1 corrects. The assertion now requires two |
+| server, full, Podman, first run | 944 pass, 2 fail (the same test, and `TestTaskArchiveSandboxDocker`) |
+| Frontend tests, `tsc --noEmit`, `build:static` | pass |
+| server race selection, rerun on the final tree (22:12) | **38 top-level pass, 0 fail, no race** (Phase 19, 20A, 20B, 20C incl. the kill harness, the shutdown test with the nil check, the resend and ceiling tests); 1 skip (the harness child) |
+| server, full, Podman, rerun on the final tree | 945 pass, 1 fail, 44 skip; the failure is `TestTaskArchiveSandboxDocker` (needs a real Docker daemon), as in every earlier run |
+| Containers before and after, both runs | unchanged |
+
+The rerun followed a change to one test assertion only; the other packages
+were not run again after it.
+
+### State of 20C after the review
+
+Corrected and validated on mock transport: every model HTTP request is
+reserved, limited and recorded (finding 1); the daily limits hold across
+panels with different settings (finding 3). Verified: the historical
+accounting (finding 2) and the race selection on the final tree (finding
+4). Documented, not closed: the crash-recovery gaps above (finding 5).
+
+Still open before 20C can be called fully validated:
+
+- Nothing in 20C has run live. The pilot database is at migration 0044;
+  0045 and 0046 run on it at the next panel start (verified for 0045 on a
+  copy; 0046 only adds empty tables).
+- Crash gaps 1–4 (kill mid-stream, before the send, during a resume,
+  during the 401 resend) have expected outcomes from the design and no
+  test.
+- The full server and agent suites were not run under the race detector.
