@@ -1121,3 +1121,52 @@ database records are intact. The containers of the finished tasks 6, 7 and
 suites' cleanup by name, and not from the runner's cleanup of an
 unfinished task: capture first, as was done, and do not count on the
 container.
+
+## 20C closed (2026-12-13)
+
+The final 20C commits were reviewed independently and the remote branch
+head was verified as `42136528`, the local head. Phase 20C is closed
+**within its validated synthetic pilot boundary**:
+
+- Validated: per-task, per-account and system daily limits, the usage
+  ledger, failure conformance on mock transport, the eight SIGKILL cases on
+  mock transport, and live on the synthetic fixture one SIGKILL while an
+  approval was pending (task 8) and one clean `workflow_complete` (task 9).
+- The boundary: one account, one synthetic non-public plain-HTTP target,
+  two tools (`add_intent`, `fixture_http_get`), a budget of at most 5, no
+  automatic retries, the task selector off. Nothing outside it is claimed.
+- Not validated live, unchanged from the sections above: a failed request,
+  the 401 resend, a kill at any other point, expired consent.
+
+### Residual operational findings (recorded, not remediated)
+
+**R1. A limit change is authorized by matching values, not by a record of
+its own.** `ARTEX_PLAN_DAILY_LIMITS_RAISE=from=A/S,to=A'/S'` is applied
+whenever the stored limits equal `from` (`DeclareChatGPTPlanLimitsFrom`,
+`db/chatgpt_plan_budget.go`). That prevents a repeat while the limits stay
+raised, and it does not prevent one after they return to the same values:
+the stored limits went 10/20 → 23/23 → 10/20 → 28/28 → 10/20 on
+2026-12-12, so a launcher still carrying `from=10/20,to=23/23` would have
+raised them a second time. Today the only protection is deleting the
+launcher after the run, which is procedure. Remediation, for a later step:
+a limit change consumes a unique, single-use authorization record (an
+identifier created for one change, with its from and to values, who
+created it and an expiry; consumed in the raising transaction; refused and
+recorded when reused, expired or mismatched), so that the history names
+the authorization and not only the panel instance. Until then: a raise
+needs the owner's explicit choice each time, and no file containing the
+variable stays on disk.
+
+**R2. Keeping a historical container has to survive two different
+cleanups.** The test suites remove worker containers by name
+(`artex-worker-<id>`) on the shared rootless socket; a rename protects
+against that. The runner removes the sandbox of an unfinished task by
+label (`artex.task=<id>`, `sandbox/docker.go`), which a rename does not
+change; that is how `pilot19c-task8-worker` was lost when the stack was
+started for task 9. Remediation, for a later step (it belongs with 20H):
+preservation that holds against both, for example an export or commit of
+the container to an image or archive under the evidence directory before
+any start, or a runner-side "preserved" marker that label cleanup honours,
+and test suites confined to their own label or socket. Until then:
+`podman inspect` and logs are captured before every stack start and every
+regression, and a kept container is not counted on.
