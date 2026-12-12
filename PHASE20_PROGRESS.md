@@ -980,3 +980,92 @@ by scope:
 
 NO-GO for anything wider (more tools, real targets, the ordinary task
 selector, live retries, raised limits) until that run is reviewed.
+
+## 20C supervised live validation (task 8, 2026-12-12 UTC)
+
+Authorized by the owner ("go ahead with the Phase 20C live validation",
+then "run it now" and, asked how to deal with the daily limit, "Raise for
+this run only"). Binaries built from `e1097650`. Pilot database
+`artex_pilot19c`, backed up first
+(`backup/artex_pilot19c-before-task8-20261212-2353.sql.gz`). Synthetic
+target `http://192.168.122.1:18080/proof`, budget 5, selector off, no
+retries. Times are local (UTC+2).
+
+| Time | Step | Result |
+|---|---|---|
+| 23:54:06 | Panel started in pilot mode with the defaults | Database migrated 0044 → 0046. Stored limits `declared` 10/20. Ledger backfilled: 19 live requests for account 3, 18 on UTC 2026-12-12, 1 on 2026-12-11, as on the copy. Usage route: 0 left for the account, 2 for the system. Tasks 1–7 unchanged |
+| 23:56:43 | Panel restarted with `ARTEX_PLAN_DAILY_LIMITS_RAISE=from=10/20,to=23/23` and limits 23/23 | Stored limits `raised` 10/20 → 23/23, in the history with the previous values. 5 left for account and system |
+| 23:56:56 | Task 8 prepared | 201, nothing sent. Second prepare 409 |
+| 23:57:06 | Start with the phrase | 200. **The expired access token was refreshed by the start** (task 7 needed a manual refresh) |
+| 23:57:08–16 | Requests 1–3 (planner 2, worker 1) | HTTP 200, accepted. 3 ledger rows `completed`; 3 response shapes recorded (77, 20 and 27 events); approval #11 for the GET pending; target not contacted |
+| 23:57:33 | **Panel killed with SIGKILL** | Approval #11 still pending; 3 requests counted; target not contacted |
+| 23:57:36 | Panel started (raise variable still in place) | Task held, shown as `held`; call classified `never_started`, `safe_resume`; resume offered with the phrase; stored limits still 23/23 and **no new history row** |
+| 23:57 | Resume without the phrase | 400 |
+| 23:57:49 | Resume with the phrase | 200, "1 suspended tool call(s) reconciled"; the worker waits on the **same** approval #11; still 3 requests; target not contacted |
+| 23:59:24 | Owner allowed approval #11 in the panel | Decided by `human` |
+| 23:59:29 | GET | One line in the target log, 200 |
+| 23:59:30 | Request 4 (worker) | Accepted. The worker reported the body, `PILOT_SYNTHETIC_BODY`; intent 23 done |
+| 23:59:33 | Request 5 (planner) | Accepted. **The planner opened a second intent (24)** to repeat the GET, "to replace the prior synthetic result with a real tool-verified response" |
+| 23:59:39 | A sixth request was refused before sending | Task **held**: "the task has used its model request budget (5 of 5); the model was not asked again" |
+| 00:00:23 | Panel stopped with SIGTERM | Exit in 0.3 s, no shutdown error |
+| 00:00:25 | Panel started with the defaults | Stored limits `lowered` 23/23 → 10/20. Usage route: 23 used on the UTC day, 0 left. Task 8: resume not offered ("a live task's budget is not extended") |
+| 00:00:56 | Panel, runner and target stopped | Ports closed |
+
+Final records of task 8: 5 model requests of 5, none failed, 5 ledger rows,
+5 response shapes; one admission, one dispatch, one completed
+`fixture_http_get`; one GET at the target; approval #11 answered once, by a
+person; goal 22 open; no findings; intent 23 done, intent 24 open and never
+worked on; claims `start` and `resume` (`resumed`). Tasks 1, 4, 5, 6 and 7
+unchanged. 24 live model requests in total across all runs, 23 of them on
+UTC 2026-12-12.
+
+Evidence: `~/artex-pilot-19c/evidence/task8` (26 files, `MANIFEST.sha256`;
+database dump without credential or secret rows; no token-like string
+found). The worker container is kept, stopped, as `pilot19c-task8-worker`.
+The one-run launcher with the raise variable was deleted after the run.
+
+### What the run validated live
+
+- Migrations 0045 and 0046 on the real pilot database, and the backfilled
+  accounting.
+- The stored daily limits: they blocked the run until raised; the raise
+  was explicit, recorded and one-shot (the variable left in place over the
+  restart did nothing); a panel with the defaults lowered them again.
+- Every request reserved, counted and recorded; the sixth refused before
+  it was sent.
+- The token refresh at start.
+- SIGKILL while an approval is pending: held, nothing automatic, the same
+  approval request, one GET.
+- Response shapes: the first five real event sequences, no content.
+- Clean HTTP shutdown.
+
+### The deviation
+
+Expected: `done`, `workflow_complete`, in 5 requests. Observed: held at the
+budget, because the planner spent the fifth request on a new intent
+instead of ending the work.
+
+Cause: the fixture's body is the literal text `PILOT_SYNTHETIC_BODY`. The
+worker reported exactly that. The planner read "synthetic" as "not a real
+tool result" and asked for the GET again. This is a judgment of the model
+about the fixture's wording, not an effect of the kill: the stored tool
+result is the real response, delivered once, and tasks 5, 6 and 7 ended on
+the same body. Nothing was repeated: the second intent was never worked
+on, and the pilot's single-GET claim would have refused a second GET.
+
+Per the terms of the run it was stopped there: no retry, no budget
+extension, no second task.
+
+What it shows about the design:
+
+- The durability and accounting machinery did what it should under a real
+  kill. That part of 20C is validated live.
+- A fixed budget equal to the shortest possible workflow leaves no room
+  for one extra model round, whatever its cause (a crash in the mock
+  tests, a model judgment here). The outcome is safe and visible, and it
+  is not completion.
+- The fixture's wording invites the misreading. A neutral body would
+  remove it (a change to the fixture file, not to ARTEX).
+
+Not validated live: a failed request, the 401 resend, a kill at any other
+point, expired consent, a `workflow_complete` ending on 20C binaries.
