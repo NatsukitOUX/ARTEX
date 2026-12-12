@@ -62,6 +62,10 @@ const (
 	// as the second live run showed; five leave room for the worker to read
 	// the tool result.
 	planPilotMaxModelRequests = 5
+	// planPilotFinishedReason is recorded when the host ends a pilot task. The
+	// status becomes done because the bounded workflow ran to its end; it says
+	// nothing about a security objective, and the goal stays open.
+	planPilotFinishedReason = "Pilot workflow finished (host records): the approved GET ran once, its intent is done and the planner added no work. No goal was proven and no finding was made; the goal stays open."
 	// planPilotDefaultModelRequests is the budget when none is asked for.
 	planPilotDefaultModelRequests = 3
 
@@ -560,6 +564,8 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 // and completed without error, the intent that made it is done, and nothing
 // is ready or running. What the model wrote is not consulted. On any doubt
 // the answer is no, and the ordinary recovery (and the budget) applies.
+// Done here means the bounded workflow ended, not that anything was proven:
+// the goal node is left open and the reason says so.
 func (s *Server) planPilotFinished(ctx context.Context, taskID int64) (bool, string) {
 	delivered, err := s.m.pg.ChatGPTPlanPilotGETDelivered(ctx, taskID)
 	if err != nil || !delivered {
@@ -573,7 +579,7 @@ func (s *Server) planPilotFinished(ctx context.Context, taskID int64) (bool, str
 	if err != nil || snap.Ready > 0 || snap.Running > 0 {
 		return false, ""
 	}
-	return true, "pilot finished: the approved GET ran once, its intent is done and the planner added no work"
+	return true, planPilotFinishedReason
 }
 
 // planModelErrorReason describes a failed model request for the hold record

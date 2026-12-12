@@ -151,6 +151,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		if p.emptyRoundFinal != nil {
 			if done, why := p.emptyRoundFinal(ctx, taskID); done {
+				// The host ended the task; no goal was proven by this.
+				if emit != nil {
+					emit(db.Activity{Worker: "planner", Kind: "text", Summary: why})
+				}
 				return true, why, nil
 			}
 		}

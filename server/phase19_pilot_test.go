@@ -932,4 +932,17 @@ func TestPhase19PilotFinishesAfterTheResultPodman(t *testing.T) {
 	if done, err := f.m.pg.ChatGPTPlanPilotGETDelivered(t.Context(), p.ID); err != nil || !done {
 		t.Fatalf("the GET is not recorded as delivered: %v %v", done, err)
 	}
+	// Done is the end of the workflow, not a proof: the goal stays open, no
+	// finding exists, and the recorded reason says so.
+	snap, err := task.Store.PlanningSnapshot(t.Context())
+	if err != nil || snap.OpenGoals != 1 || snap.Ready != 0 || snap.Running != 0 || snap.Done != 1 {
+		t.Fatalf("after the finish: %+v %v", snap, err)
+	}
+	var findings, said int
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM findings WHERE task_id=$1`, p.ID).Scan(&findings); err != nil || findings != 0 {
+		t.Fatalf("findings after the finish: %d %v", findings, err)
+	}
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM activity WHERE exploration_id=$1 AND worker='planner' AND summary=$2`, task.Store.ID(), planPilotFinishedReason).Scan(&said); err != nil || said != 1 {
+		t.Fatalf("the finish reason was recorded %d times: %v", said, err)
+	}
 }
