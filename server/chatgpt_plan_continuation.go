@@ -169,7 +169,7 @@ func (s *Server) blockGuardedPlanTask(taskID, intentID int64, toolUseID, executi
 	}
 	id := strconv.FormatInt(taskID, 10)
 	log.Printf("[plan] task %s held (%s): %s", id, classification, reason)
-	s.engine.Pause(id, agent.AbortPausedOnReload)
+	s.engine.Pause(id, agent.AbortPlanGuardHold)
 	if err := s.m.SetTaskPaused(id, true); err != nil {
 		log.Printf("[plan] task %s: pause not persisted: %v", id, err)
 	}

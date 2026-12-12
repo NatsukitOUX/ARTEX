@@ -977,3 +977,31 @@ the target log is empty: nothing has been executed.
 Panel in pilot mode on 127.0.0.1:8787, runner, synthetic target. Pending
 approval 2 has no timeout. Task 1 unchanged. The ordinary task selector is
 still off.
+
+### After the owner's approval (02:48)
+
+The owner allowed approval 2 in the panel at 02:48:13.
+
+| Check | Result |
+| --- | --- |
+| Admission and dispatch | One runner admission and one sandbox dispatch for task 4, intent 11; the pilot row's GET claim is set (02:48:13) with the tool call id and input digest. |
+| Target | Exactly one line in `logs/target-access.log`: `GET /proof` 200 at 02:48:18. |
+| Egress audit | One line in `data/egress-audit/4/egress.jsonl`: host 192.168.122.1, port 18080, allow, 21 bytes. |
+| Tool result | `fixture_http_get` completed, dispatched once, not an error; result `PILOT_SYNTHETIC_BODY`. |
+| End | 02:48:19: task 4 held, `the task has used its model request budget (3 of 3); the model was not asked again`. No fourth request. |
+| Task 1 | Unchanged. |
+
+So the whole chain ran once on the live route: model request, tool call,
+human approval, sandboxed GET through the scoped proxy, result recorded.
+What has not been shown live is the model reading a tool result, because the
+budget ended first.
+
+One defect seen in the panel: the held run was described as
+`paused_on_reload` ("Restored the paused state on startup"), although the
+panel had not restarted. `blockGuardedPlanTask` paused the engine with that
+cause for every guarded hold. It now uses its own cause, `plan_guard_hold`,
+which the engine treats as a pause like the others. Display only; the hold,
+its reason and the absence of retries are unchanged. Checked with `go vet`,
+the abort-cause test and the plan selection of the server suite (pass, fresh
+database); no test asserts the new wording in the UI. The running pilot
+panel still has the old binary.
