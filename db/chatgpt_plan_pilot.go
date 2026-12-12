@@ -82,3 +82,16 @@ func (d *DB) ClaimChatGPTPlanPilotGET(ctx context.Context, taskID, intentID int6
 	}
 	return nil
 }
+
+// ChatGPTPlanPilotGETDelivered reports whether the pilot task's single GET
+// was claimed, dispatched and completed without error, and the intent that
+// made it has finished. It reads host records only, never model text.
+func (d *DB) ChatGPTPlanPilotGETDelivered(ctx context.Context, taskID int64) (bool, error) {
+	var ok bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chatgpt_plan_pilot_tasks p
+ JOIN chatgpt_plan_tool_calls c ON c.task_id=p.task_id AND c.tool_use_id=p.get_tool_use_id AND c.intent_id=p.get_intent_id
+ JOIN exploration_nodes n ON n.id=p.get_intent_id AND n.kind='intent'
+ WHERE p.task_id=$1 AND p.get_claimed_at IS NOT NULL AND c.state='completed' AND c.dispatched
+   AND c.result_is_error IS NOT TRUE AND n.state='done')`, taskID).Scan(&ok)
+	return ok, err
+}

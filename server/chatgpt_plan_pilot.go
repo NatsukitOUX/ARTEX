@@ -542,6 +542,7 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	worker := agent.NewWorker(provider, a.Model, s.m.dir, tx, 100000, 6, s.m.HostTools()...)
 	planner.SetFindingRecorder(s.taskAgentEvidenceStore(task.ID))
 	worker.SetFindingRecorder(s.taskAgentEvidenceStore(task.ID))
+	planner.SetEmptyRoundFinal(s.planPilotFinished)
 	vs := &s.planValidationRT
 	vs.mu.Lock()
 	if vs.agents == nil {
@@ -550,6 +551,29 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	vs.agents[id] = &planValidationAgents{pl: planner, wk: worker}
 	vs.mu.Unlock()
 	return nil
+}
+
+// planPilotFinished decides whether a pilot task is over when its planner
+// answered without dispatching anything. The pilot planner has no tool that
+// declares a goal met, so without this every pilot ends on its budget. The
+// answer comes from host records only: the single GET was claimed, dispatched
+// and completed without error, the intent that made it is done, and nothing
+// is ready or running. What the model wrote is not consulted. On any doubt
+// the answer is no, and the ordinary recovery (and the budget) applies.
+func (s *Server) planPilotFinished(ctx context.Context, taskID int64) (bool, string) {
+	delivered, err := s.m.pg.ChatGPTPlanPilotGETDelivered(ctx, taskID)
+	if err != nil || !delivered {
+		return false, ""
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t.Store == nil {
+		return false, ""
+	}
+	snap, err := t.Store.PlanningSnapshot(ctx)
+	if err != nil || snap.Ready > 0 || snap.Running > 0 {
+		return false, ""
+	}
+	return true, "pilot finished: the approved GET ran once, its intent is done and the planner added no work"
 }
 
 // planModelErrorReason describes a failed model request for the hold record

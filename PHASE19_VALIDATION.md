@@ -1061,3 +1061,39 @@ look exactly like this; that is a guess until the owner confirms it.
 Tasks 1, 4 and 5 held. Model requests in total: 1 + 3 + 5. Panel, runner,
 target and the containers `artex-worker-4` and `artex-worker-5` left
 running. The ordinary task selector is still off.
+
+## 10. A pilot that delivered its GET now finishes
+
+Decided by the owner after section 9: a pilot planner answer without new
+work ends the task instead of being retried.
+
+The planner asks the host before its one empty-round retry
+(`Planner.SetEmptyRoundFinal`; unset for every other planner, so nothing
+changes outside the pilot). The pilot's answer, `planPilotFinished`, uses
+host records only and never the model's text:
+
+- the single GET was claimed, dispatched and completed without error
+  (`ChatGPTPlanPilotGETDelivered`), and the intent that made it is done;
+- nothing is ready or running.
+
+If so the task is set to done with the reason `pilot finished: the approved
+GET ran once, its intent is done and the planner added no work`. In every
+other case (GET never made, GET failed, worker not finished, database error)
+the answer is no and the old path applies: one retry, then the budget. The
+goal node itself is not marked proven; only the task status changes.
+
+Against the records of the live runs the check answers: task 1 no, task 4
+no (its worker never read the result), task 5 yes.
+
+| Run (2026-12-12, fresh databases) | Result |
+| --- | --- |
+| `go vet ./agent ./server ./db` | pass |
+| `TestPhase19PilotFinishesAfterTheResultPodman` (new; mock route, real engine, runner and Podman sandbox, budget 5) | pass: five requests, one GET, status done, not held |
+| `TestPhase19PilotEndToEndPodman` (budget 3) | pass: still held at 3 of 3 |
+| `go test ./agent` | ok |
+| `go test ./db -run 'Plan|Pilot'` | ok |
+| `./server` pilot and planner selection with the Podman variables | 34 pass, 1 skip, 0 fail |
+
+Not run: the full server suite, the race detector, and the new test without
+the change (to see it fail). **Not yet tried on the live route**; the running
+pilot panel was built before this change.

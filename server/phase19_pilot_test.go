@@ -847,3 +847,89 @@ func TestPhase19PilotEndToEndPodman(t *testing.T) {
 	}
 	t.Logf("pilot task=%d run=%s execution=%s approval=%d model_requests=%d (planner %d, worker %d) target_operations=%d", p.ID, p.RunID, executionID, approvalID, len(reqs), planner, worker, operations.Load())
 }
+
+// With a budget that lets the worker read the tool result, the pilot ends by
+// itself: the planner has no tool that declares a goal met, so when it answers
+// without new work and the host's records show the approved GET delivered and
+// its intent done, the task is finished instead of the model being asked again.
+func TestPhase19PilotFinishesAfterTheResultPodman(t *testing.T) {
+	podmanPilot(t)
+	ip := os.Getenv("ARTEX_SANDBOX_TEST_TARGET_IP")
+	if parsed := net.ParseIP(ip); parsed == nil || parsed.IsLoopback() {
+		t.Fatal("isolated non-loopback target IP required")
+	}
+	var operations atomic.Int32
+	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		operations.Add(1)
+		_, _ = io.WriteString(w, "PHASE19_SYNTHETIC_BODY")
+	}))
+	target.Listener = listener
+	target.Start()
+	defer target.Close()
+	targetURL := target.URL + "/proof"
+
+	var assetID atomic.Int64
+	var intents, unexpected atomic.Int32
+	f := newPilotFixture(t, true, func(seq int, req pilotRequest, w http.ResponseWriter) {
+		switch {
+		case req.offers("add_intent") && len(req.outputs()) == 0 && intents.CompareAndSwap(0, 1):
+			pilotSSE(w, pilotCall(fmt.Sprintf("call_intent_%d", seq), "add_intent", fmt.Sprintf(`{"summary":"Make one GET request to %s and state the body","asset_ids":[%d]}`, targetURL, assetID.Load()))...)
+		case req.offers("add_intent"):
+			// After the intent exists the planner only ever answers in text:
+			// first while the worker runs, then to say the goal is met.
+			pilotSSE(w, `{"type":"response.output_text.delta","delta":"The goal is met. No further intents."}`, pilotCompleted)
+		case req.offers("fixture_http_get") && len(req.outputs()) == 0:
+			pilotSSE(w, pilotCall(fmt.Sprintf("call_get_%d", seq), "fixture_http_get", fmt.Sprintf(`{"url":%q}`, targetURL))...)
+		case req.offers("fixture_http_get"):
+			pilotSSE(w, `{"type":"response.output_text.delta","delta":"The body is PHASE19_SYNTHETIC_BODY."}`, pilotCompleted)
+		default:
+			unexpected.Add(1)
+			http.Error(w, "unexpected", 500)
+		}
+	})
+	w := f.do("POST", "/api/chatgpt-plan/pilot/tasks", fmt.Sprintf(`{"consent":true,"profile_id":%d,"target_url":%q,"max_model_requests":5}`, f.profile.ID, targetURL), f.token)
+	var p pilotTask
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.ID == 0 || p.Budget != 5 {
+		t.Fatalf("pilot create with a budget of five: %d %s", w.Code, w.Body.String())
+	}
+	assetID.Store(p.AssetID)
+	taskID := strconv.FormatInt(p.ID, 10)
+	f.dirs(p)
+	f.start(p)
+	approvalID := phase10PendingApproval(t, f.m.pg, taskID, "fixture_http_get")
+	if done, err := f.m.pg.ChatGPTPlanPilotGETDelivered(t.Context(), p.ID); err != nil || done {
+		t.Fatalf("the GET counts as delivered before approval: %v %v", done, err)
+	}
+	task, _ := f.m.Task(taskID)
+	if err := task.interceptor.Decide(approvalID, true, "ARTEX", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for f.m.TaskStatus(taskID) != "done" {
+		if held, _ := f.m.pg.ChatGPTPlanTaskHeld(t.Context(), p.ID); held {
+			t.Fatalf("the pilot was held instead of finishing after %d model requests", f.mock.count())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the pilot did not finish: status=%s model requests=%d", f.m.TaskStatus(taskID), f.mock.count())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Planner two, worker two, planner one; the answer without work ended it.
+	f.settle(5)
+	if held, err := f.m.pg.ChatGPTPlanTaskHeld(t.Context(), p.ID); err != nil || held {
+		t.Fatalf("a finished pilot is held: %v %v", held, err)
+	}
+	if unexpected.Load() != 0 {
+		t.Fatal("the mock saw a request it could not classify")
+	}
+	if operations.Load() != 1 {
+		t.Fatalf("target operations=%d, want one", operations.Load())
+	}
+	if done, err := f.m.pg.ChatGPTPlanPilotGETDelivered(t.Context(), p.ID); err != nil || !done {
+		t.Fatalf("the GET is not recorded as delivered: %v %v", done, err)
+	}
+}

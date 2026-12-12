@@ -149,6 +149,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		if !errors.As(err, &empty) || !empty.Retryable || attempt == 1 {
 			break
 		}
+		if p.emptyRoundFinal != nil {
+			if done, why := p.emptyRoundFinal(ctx, taskID); done {
+				return true, why, nil
+			}
+		}
 		if emit != nil {
 			emit(db.Activity{Worker: "planner", Kind: "text", IsError: true, Summary: "Empty planning round detected; retrying once with the observed queue and tool failures", Detail: err.Error()})
 		}
