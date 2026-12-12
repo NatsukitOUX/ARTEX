@@ -1383,6 +1383,15 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 	return exists, err
 }
 
+// GoalCounts returns how many goals the exploration has, how many are open
+// and how many are met. A goal can also end without being met; "none open" is
+// therefore not "all met", and a task with no goal has proven nothing.
+func (s *ExplorationStore) GoalCounts() (total, open, met int, err error) {
+	err = s.db.QueryRow(`SELECT count(*), count(*) FILTER (WHERE state='open'), count(*) FILTER (WHERE state='met')
+FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal'`, s.expID).Scan(&total, &open, &met)
+	return total, open, met, err
+}
+
 // OpenGoalFingerprint returns a stable fingerprint of the open-goal set: the
 // sorted goal ids joined by commas, "" when none. Planner quiet-mode (#79) uses
 // it to tell "the goal set changed since the last planning round" apart from

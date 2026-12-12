@@ -168,7 +168,8 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := s.browser.Subscribe()
 	defer unsub()
-	ctx := r.Context()
+	ctx, done := s.streamContext(r)
+	defer done()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {

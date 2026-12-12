@@ -55,6 +55,26 @@ type Continuation struct {
 	// return model output, target content or a credential.
 	HoldOnModelError bool
 	ModelErrorReason func(error) string
+	// Route is db.ChatGPTPlanRouteLive when the provider is the live plan
+	// route. A live request is counted against Limits as well as the task's
+	// budget, and is entered in the usage ledger as live.
+	Route  string
+	Limits db.ChatGPTPlanRequestLimits
+	// FailureKind turns a failed request's error into a fixed label for the
+	// usage ledger. Nil records "unclassified".
+	FailureKind func(error) string
+	// TemporaryRetries is how many times a request that failed with a
+	// temporary upstream condition is sent again, after RetryDelay. Zero, the
+	// default, sends nothing again: the task is held and the owner decides.
+	// Every retry is a request of its own: it is reserved, counted against
+	// every limit and entered in the ledger before it is sent.
+	TemporaryRetries int
+	// Retryable reports whether an error is a temporary upstream condition
+	// that arrived before any of the response. Nil means nothing is.
+	Retryable func(error) bool
+	// RetryDelay is the wait before retry n (1-based). Nil waits one second
+	// doubled per retry, at most thirty.
+	RetryDelay func(n int) time.Duration
 }
 
 // ErrContinuationBlocked is returned to the agent loop for a call that cannot
@@ -391,35 +411,68 @@ func (p *continuationProvider) next(ctx context.Context, req llm.CompletionReque
 // guarded task has used its model request budget.
 var ErrContinuationBudget = errors.New("guarded Plan task is held: its model request budget is used")
 
-// metered counts one model request against the task's budget before it is
-// sent, and records how it ended. A request that cannot be counted is not
-// sent. When the budget is used the task is held and the model is not asked.
+// metered counts one model request against the task's budget, and a live one
+// against the daily limits, before it is sent, and records how it ended. A
+// request that cannot be counted is not sent. When a limit is used the task
+// is held and the model is not asked.
 func (p *continuationProvider) metered(ctx context.Context, session string, ask func() (llm.Message, string, llm.Usage, error)) (llm.Message, string, llm.Usage, error) {
 	c := p.c
-	id, used, err := c.DB.ReserveChatGPTPlanModelRequest(ctx, c.TaskID, session, c.Instance)
-	if errors.Is(err, db.ErrChatGPTPlanBudgetExhausted) {
-		c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable",
-			fmt.Sprintf("the task has used its model request budget (%d of %d); the model was not asked again", used.Requests, used.Limit))
-		return llm.Message{}, "", llm.Usage{}, ErrContinuationBudget
-	}
-	if err != nil {
-		return llm.Message{}, "", llm.Usage{}, fmt.Errorf("model request could not be counted and was not sent: %w", err)
-	}
-	msg, stop, usage, askErr := ask()
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if err := c.DB.FinishChatGPTPlanModelRequest(saveCtx, id, askErr != nil, int64(usage.InputTokens), int64(usage.OutputTokens)); err != nil {
-		// The request stays counted as sent, which is the safe reading.
-		slog.Warn("[plan] model request outcome not recorded", "task", c.TaskID, "request", id, "err", err)
-	}
-	if askErr != nil && c.HoldOnModelError && ctx.Err() == nil {
-		why := "the model request failed"
-		if c.ModelErrorReason != nil {
-			why = c.ModelErrorReason(askErr)
+	for attempt := 1; ; attempt++ {
+		id, used, err := c.DB.ReserveChatGPTPlanModelRequestWith(ctx, db.ChatGPTPlanReservation{
+			TaskID: c.TaskID, Session: session, Instance: c.Instance, Route: c.Route, Attempt: attempt, Limits: c.Limits})
+		var limit *db.ChatGPTPlanLimitError
+		switch {
+		case errors.Is(err, db.ErrChatGPTPlanBudgetExhausted):
+			c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable",
+				fmt.Sprintf("the task has used its model request budget (%d of %d); the model was not asked again", used.Requests, used.Limit))
+			return llm.Message{}, "", llm.Usage{}, ErrContinuationBudget
+		case errors.As(err, &limit):
+			c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", limit.Error()+"; the model was not asked")
+			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %s", ErrContinuationBudget, limit.Error())
+		case err != nil:
+			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("model request could not be counted and was not sent: %w", err)
 		}
-		c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", why+"; the model was not asked again")
+		msg, stop, usage, askErr := ask()
+		kind := ""
+		if askErr != nil {
+			kind = "unclassified"
+			if c.FailureKind != nil {
+				kind = c.FailureKind(askErr)
+			}
+		}
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if err := c.DB.FinishChatGPTPlanModelRequestAs(saveCtx, id, kind, int64(usage.InputTokens), int64(usage.OutputTokens)); err != nil {
+			// The request stays counted as sent, which is the safe reading.
+			slog.Warn("[plan] model request outcome not recorded", "task", c.TaskID, "request", id, "err", err)
+		}
+		cancel()
+		if askErr != nil && ctx.Err() == nil && attempt <= c.TemporaryRetries && c.Retryable != nil && c.Retryable(askErr) {
+			wait := time.Duration(1<<min(attempt-1, 5)) * time.Second
+			if c.RetryDelay != nil {
+				wait = c.RetryDelay(attempt)
+			}
+			slog.Info("[plan] temporary model failure; the request will be sent again", "task", c.TaskID, "retry", attempt, "of", c.TemporaryRetries, "wait", wait.String())
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return msg, stop, usage, askErr
+			case <-timer.C:
+			}
+			continue
+		}
+		if askErr != nil && c.HoldOnModelError && ctx.Err() == nil {
+			why := "the model request failed"
+			if c.ModelErrorReason != nil {
+				why = c.ModelErrorReason(askErr)
+			}
+			if attempt > 1 {
+				why += fmt.Sprintf(" (after %d automatic retries)", attempt-1)
+			}
+			c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", why+"; the model was not asked again")
+		}
+		return msg, stop, usage, askErr
 	}
-	return msg, stop, usage, askErr
 }
 
 func (p *continuationProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {

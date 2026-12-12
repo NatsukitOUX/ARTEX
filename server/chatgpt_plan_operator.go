@@ -161,7 +161,11 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		taskBlocked = append(taskBlocked, "another panel process owns the task")
 	}
 	if consentErr != nil {
-		taskBlocked = append(taskBlocked, "consent for this task is revoked, expired, or belongs to another login session")
+		why, werr := pg.ChatGPTPlanRunRefusal(ctx, runID, taskID, actor, s.pwdVersion.Load())
+		if werr != nil {
+			why = ""
+		}
+		taskBlocked = append(taskBlocked, planRunRefusalText(why))
 	}
 
 	verdicts := map[string]PlanActionVerdict{}
@@ -554,18 +558,22 @@ func (s *Server) chatgptPlanOperatorResume(w http.ResponseWriter, r *http.Reques
 	if s.planPilot != nil {
 		s.planPilotRT.mu.Lock()
 		defer s.planPilotRT.mu.Unlock()
+		// From the check to the task claim is one step for every panel
+		// process on the database.
+		if account, aerr := s.m.pg.ChatGPTPlanPilotAccount(r.Context(), d.taskID); aerr == nil && account != 0 {
+			release, lerr := s.m.pg.AcquireChatGPTPlanAccountAdmission(r.Context(), account)
+			if lerr != nil {
+				d.finish(w, 503, "blocked", "the account's admission lock could not be taken", map[string]any{"report": PlanReconciliation{TaskID: d.taskID}})
+				return
+			}
+			defer release()
+		}
 		if reason := s.planPilotResumeBlocked(r.Context(), d.taskID); reason != "" {
 			d.finish(w, 409, "blocked", reason, map[string]any{"report": PlanReconciliation{TaskID: d.taskID}})
 			return
 		}
 		if err := s.bindPlanPilot(r, runID, d.taskID); err != nil {
-			detail := "the live provider could not be bound: " + planModelErrorReason(err)
-			switch {
-			case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
-				detail = "consent for this task is revoked, expired, or belongs to another login session"
-			case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
-				detail = "another panel process owns the task: " + err.Error()
-			}
+			detail := s.planBindRefusal(r, runID, d.taskID, err)
 			d.finish(w, 409, "blocked", detail, map[string]any{"report": PlanReconciliation{TaskID: d.taskID}})
 			return
 		}
@@ -593,7 +601,7 @@ func (s *Server) chatgptPlanOperatorResume(w http.ResponseWriter, r *http.Reques
 	case err == nil:
 		d.finish(w, 200, "accepted", fmt.Sprintf("%d suspended tool call(s) reconciled; task resumed", len(report.Verdicts)), out)
 	case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
-		d.finish(w, 409, "blocked", "consent for this task is revoked, expired, or belongs to another login session", out)
+		d.finish(w, 409, "blocked", s.planBindRefusal(r, runID, d.taskID, err), out)
 	case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
 		d.finish(w, 409, "blocked", "another panel process owns the task", out)
 	case errors.Is(err, db.ErrChatGPTPlanActionReconciliation):
@@ -766,7 +774,7 @@ func (s *Server) chatgptPlanOperatorRetry(w http.ResponseWriter, r *http.Request
 		case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
 			d.finish(w, 409, "blocked", "another panel process owns the task", nil)
 		case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
-			d.finish(w, 409, "blocked", "consent for this task is revoked, expired, or belongs to another login session", nil)
+			d.finish(w, 409, "blocked", s.planBindRefusal(r, runID, d.taskID, err), nil)
 		default:
 			d.finish(w, 409, "blocked", "task ownership could not be established: "+err.Error(), nil)
 		}

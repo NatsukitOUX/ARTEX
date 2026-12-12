@@ -198,3 +198,70 @@ func (d *DB) ChatGPTPlanOperatorTasks(ctx context.Context, actor string, session
 	}
 	return out, rows.Err()
 }
+
+// Why a guarded task's run is not authorized. One code, the first that
+// applies, in the order an operator would have to fix them.
+const (
+	PlanRefusalNone                = "none"
+	PlanRefusalNotOwner            = "not_owner"
+	PlanRefusalConsentRevoked      = "consent_revoked"
+	PlanRefusalSessionChanged      = "session_changed"
+	PlanRefusalConsentExpired      = "consent_expired"
+	PlanRefusalAccountGone         = "account_gone"
+	PlanRefusalAccountDisconnected = "account_disconnected"
+	PlanRefusalAccountScopes       = "account_scopes"
+	PlanRefusalProfileChanged      = "profile_changed"
+	PlanRefusalAccessTokenExpired  = "access_token_expired"
+)
+
+// ChatGPTPlanRunRefusal reports why a task's run is refused for an actor, as
+// one of the PlanRefusal codes. ErrChatGPTPlanRunUnauthorized says only that
+// something is wrong; consent that expired, a password that changed, a
+// disconnected account and an access token that merely ran out have different
+// remedies, and the operator is told which. It returns a code and no data of
+// the task: an actor who does not own the task learns only that.
+func (d *DB) ChatGPTPlanRunRefusal(ctx context.Context, runID uuid.UUID, taskID int64, actor string, sessionVersion int64) (string, error) {
+	var (
+		revoked, expired                             sql.NullBool
+		version                                      sql.NullInt64
+		accountExists, tokens, scopes, bearer, owned sql.NullBool
+		accessExpired, profileOK                     sql.NullBool
+	)
+	err := d.QueryRowContext(ctx, `SELECT a.revoked_at IS NOT NULL, a.expires_at<=now(), a.session_version,
+ c.id IS NOT NULL, c.access_token<>'' AND c.refresh_token<>'', c.token_type='Bearer', c.owner_subject=a.actor_subject,
+ 'chatgpt.tokens.use.direct'=ANY(string_to_array(c.scopes,' ')) AND 'resource.invoke'=ANY(string_to_array(c.scopes,' ')),
+ c.expires_at<=now(),
+ p.id IS NOT NULL AND p.account_id=a.account_id AND p.model=a.model AND p.credential_type='chatgpt_plan_oauth'
+   AND i.account_id=a.account_id AND i.profile_id=a.profile_id AND i.model=a.model
+ FROM chatgpt_plan_task_identity i
+ JOIN chatgpt_plan_run_authorizations a ON a.task_id=i.task_id AND a.run_id=i.run_id AND a.actor_subject=i.actor_subject
+ LEFT JOIN chatgpt_plan_credentials c ON c.id=a.account_id
+ LEFT JOIN chatgpt_plan_model_profiles p ON p.id=a.profile_id
+ WHERE i.task_id=$1 AND i.run_id=$2 AND i.actor_subject=$3`, taskID, runID, actor).
+		Scan(&revoked, &expired, &version, &accountExists, &tokens, &bearer, &owned, &scopes, &accessExpired, &profileOK)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlanRefusalNotOwner, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case revoked.Bool:
+		return PlanRefusalConsentRevoked, nil
+	case version.Int64 != sessionVersion:
+		return PlanRefusalSessionChanged, nil
+	case expired.Bool:
+		return PlanRefusalConsentExpired, nil
+	case !accountExists.Bool || !owned.Bool:
+		return PlanRefusalAccountGone, nil
+	case !tokens.Bool || !bearer.Bool:
+		return PlanRefusalAccountDisconnected, nil
+	case !scopes.Bool:
+		return PlanRefusalAccountScopes, nil
+	case !profileOK.Bool:
+		return PlanRefusalProfileChanged, nil
+	case accessExpired.Bool:
+		return PlanRefusalAccessTokenExpired, nil
+	}
+	return PlanRefusalNone, nil
+}

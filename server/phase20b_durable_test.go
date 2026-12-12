@@ -34,6 +34,8 @@ type pilot20b struct {
 	// fail, when it returns true, makes the mock answer request seq with a
 	// server error instead of a stream.
 	fail func(seq int) bool
+	// failWith, when it returns true, has answered request seq itself.
+	failWith func(seq int, w http.ResponseWriter) bool
 }
 
 func newPilot20b(t *testing.T) *pilot20b {
@@ -59,6 +61,9 @@ func newPilot20b(t *testing.T) *pilot20b {
 	sc.f = newPilotFixture(t, true, func(seq int, req pilotRequest, w http.ResponseWriter) {
 		if sc.gate != nil {
 			sc.gate(seq, req)
+		}
+		if sc.failWith != nil && sc.failWith(seq, w) {
+			return
 		}
 		if sc.fail != nil && sc.fail(seq) {
 			http.Error(w, `{"error":{"message":"mock outage","type":"server_error"}}`, 500)

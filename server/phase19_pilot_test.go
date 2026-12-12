@@ -177,6 +177,15 @@ type pilotFixture struct {
 	root, runnerURL, planRouteURL, oauthURL string
 	cancel                                  context.CancelFunc
 	shutdown                                context.CancelCauseFunc
+	// config is the pilot configuration of the next boot. Nil: the test
+	// limits, far above what a test suite sends in a day.
+	config *PlanLivePilotConfig
+}
+
+// pilotTestLimits keeps the daily limits out of the way of tests that are
+// not about them: every test in a suite shares one database and one UTC day.
+func pilotTestLimits() *PlanLivePilotConfig {
+	return &PlanLivePilotConfig{AccountDailyRequests: 10000, SystemDailyRequests: maxPlanDailyRequests}
 }
 
 // boot starts a panel (manager already set) in live pilot mode on the
@@ -187,7 +196,11 @@ func (f *pilotFixture) boot() {
 	ctx, shutdown := context.WithCancelCause(context.Background())
 	f.shutdown = shutdown
 	f.cancel = func() { shutdown(context.Canceled) }
-	f.s = New(ctx, f.m, t.TempDir(), f.root, t.TempDir(), WithSandbox(sandbox.NewClient(f.runnerURL, "phase19-runner-token"), sandbox.ModeRequired), WithPlanLivePilot(&PlanLivePilotConfig{}))
+	cfg := f.config
+	if cfg == nil {
+		cfg = pilotTestLimits()
+	}
+	f.s = New(ctx, f.m, t.TempDir(), f.root, t.TempDir(), WithSandbox(sandbox.NewClient(f.runnerURL, "phase19-runner-token"), sandbox.ModeRequired), WithPlanLivePilot(cfg))
 	if f.s.planPilot == nil {
 		t.Fatal("pilot mode did not come on")
 	}
@@ -210,6 +223,13 @@ func (f *pilotFixture) boot() {
 // Phase 17E child-process harness, on the loopback provider.
 func (f *pilotFixture) restart() {
 	f.t.Helper()
+	f.stop()
+	f.start2()
+}
+
+// stop is the first half of restart: the panel's orderly shutdown.
+func (f *pilotFixture) stop() {
+	f.t.Helper()
 	f.shutdown(agent.AbortShutdown)
 	drain, done := context.WithTimeout(context.Background(), 30*time.Second)
 	if err := f.s.Wait(drain); err != nil {
@@ -219,6 +239,12 @@ func (f *pilotFixture) restart() {
 	f.s.archiveWG.Wait()
 	<-f.s.side.done
 	f.m.Close()
+}
+
+// start2 is the second half of restart: a new panel on the same database and
+// data directory.
+func (f *pilotFixture) start2() {
+	f.t.Helper()
 	m, err := NewManager(f.root, "127.0.0.1:0")
 	if err != nil {
 		f.t.Fatal(err)

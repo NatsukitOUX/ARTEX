@@ -60,6 +60,8 @@ type ProductionConfig struct {
 	ClientID string
 	// AdmitTool is the caller's admission table. Required.
 	AdmitTool func(name string) bool
+	// Shape, when set, receives the content-free shape of every response.
+	Shape func(ResponseShape)
 }
 
 // NewProductionProvider checks the grant the same way the loopback provider
@@ -96,6 +98,7 @@ func NewProductionProvider(c ProductionConfig) (*ProductionProvider, error) {
 		observe: func(event string, status int, requestID string) {
 			slog.Info("[plan-live] model request "+event, "endpoint", OfficialEndpoints().Responses, "model", g.Model, "account", g.AccountID, "status", status, "request_id", requestID)
 		},
+		shape: c.Shape,
 		// A 200 that is not an event stream: labels only, never header or body bytes.
 		reject: func(rejected *APIError) {
 			slog.Warn("[plan-live] model response rejected: "+rejected.BodyShape, "endpoint", OfficialEndpoints().Responses, "model", g.Model, "account", g.AccountID,

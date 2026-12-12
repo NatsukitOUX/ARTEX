@@ -1,0 +1,270 @@
+{
+ "note": "Derived from the transcripts of supervised live pilot tasks 4, 5, 6 and 7 (2026-12-12). Block types, ARTEX tool names, byte sizes and token counts only. Stream event sequences were not recorded in those runs; chatgpt_plan_response_shapes records them from Phase 20C on.",
+ "model": "gpt-5.6-luna",
+ "accepted": [
+  {
+   "task": 4,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3934
+    },
+    {
+     "type": "tool_use",
+     "name": "add_intent",
+     "argument_bytes": 208
+    }
+   ],
+   "input_tokens": 5917,
+   "output_tokens": 158
+  },
+  {
+   "task": 4,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 122
+    }
+   ],
+   "input_tokens": 6140,
+   "output_tokens": 28
+  },
+  {
+   "task": 4,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3442
+    },
+    {
+     "type": "tool_use",
+     "name": "fixture_http_get",
+     "argument_bytes": 42
+    }
+   ],
+   "input_tokens": 4101,
+   "output_tokens": 84
+  },
+  {
+   "task": 5,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3614
+    },
+    {
+     "type": "tool_use",
+     "name": "add_intent",
+     "argument_bytes": 328
+    }
+   ],
+   "input_tokens": 5953,
+   "output_tokens": 166
+  },
+  {
+   "task": 5,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 135
+    }
+   ],
+   "input_tokens": 6187,
+   "output_tokens": 33
+  },
+  {
+   "task": 5,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 125
+    }
+   ],
+   "input_tokens": 6216,
+   "output_tokens": 436
+  },
+  {
+   "task": 5,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3378
+    },
+    {
+     "type": "tool_use",
+     "name": "fixture_http_get",
+     "argument_bytes": 42
+    }
+   ],
+   "input_tokens": 4157,
+   "output_tokens": 76
+  },
+  {
+   "task": 5,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 104
+    }
+   ],
+   "input_tokens": 4307,
+   "output_tokens": 71
+  },
+  {
+   "task": 6,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3462
+    },
+    {
+     "type": "tool_use",
+     "name": "add_intent",
+     "argument_bytes": 359
+    }
+   ],
+   "input_tokens": 5980,
+   "output_tokens": 154
+  },
+  {
+   "task": 6,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 119
+    }
+   ],
+   "input_tokens": 6200,
+   "output_tokens": 29
+  },
+  {
+   "task": 6,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 54
+    }
+   ],
+   "input_tokens": 6270,
+   "output_tokens": 196
+  },
+  {
+   "task": 6,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3014
+    },
+    {
+     "type": "tool_use",
+     "name": "fixture_http_get",
+     "argument_bytes": 42
+    }
+   ],
+   "input_tokens": 4127,
+   "output_tokens": 50
+  },
+  {
+   "task": 6,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 37
+    }
+   ],
+   "input_tokens": 4247,
+   "output_tokens": 86
+  },
+  {
+   "task": 7,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 4018
+    },
+    {
+     "type": "tool_use",
+     "name": "add_intent",
+     "argument_bytes": 206
+    }
+   ],
+   "input_tokens": 5935,
+   "output_tokens": 157
+  },
+  {
+   "task": 7,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 118
+    }
+   ],
+   "input_tokens": 6157,
+   "output_tokens": 29
+  },
+  {
+   "task": 7,
+   "conversation": "planner",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 37
+    }
+   ],
+   "input_tokens": 6230,
+   "output_tokens": 176
+  },
+  {
+   "task": 7,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "reasoning",
+     "bytes": 3486
+    },
+    {
+     "type": "tool_use",
+     "name": "fixture_http_get",
+     "argument_bytes": 42
+    }
+   ],
+   "input_tokens": 4132,
+   "output_tokens": 86
+  },
+  {
+   "task": 7,
+   "conversation": "worker",
+   "blocks": [
+    {
+     "type": "text",
+     "bytes": 37
+    }
+   ],
+   "input_tokens": 4349,
+   "output_tokens": 63
+  }
+ ],
+ "rejected": [
+  {
+   "task": 1,
+   "http_status": 200,
+   "label": "unexpected_content_type",
+   "note": "Run 1, 2026-12-11. Only the label was recorded; media type and body format were not logged yet."
+  }
+ ]
+}

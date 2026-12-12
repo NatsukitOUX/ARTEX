@@ -340,6 +340,16 @@ type responsesWire struct {
 	// reject, when set, is told about a 200 response that was not read as an
 	// event stream. The error carries fixed labels only.
 	reject func(rejected *APIError)
+	// shape, when set, is told what each response looked like: status, how
+	// it ended and the runs of stream event types with their sizes. It
+	// receives no header, no body text and no identifier.
+	shape func(ResponseShape)
+}
+
+func (p *responsesWire) noteShape(s ResponseShape) {
+	if p.shape != nil {
+		p.shape(s)
+	}
 }
 
 func (p *responsesWire) note(event string, status int, requestID string) {
@@ -386,6 +396,7 @@ func streamResponses(ctx context.Context, req llm.CompletionRequest, p *response
 			resp, err := p.http.Do(httpReq)
 			if err != nil {
 				p.note("no_response", 0, "")
+				p.noteShape(ResponseShape{Outcome: ShapeFailed, Label: "no_response"})
 				yield(llm.StreamEvent{}, transportError(ctx, err))
 				return
 			}
@@ -393,12 +404,15 @@ func streamResponses(ctx context.Context, req llm.CompletionRequest, p *response
 			p.note("response", resp.StatusCode, id)
 			if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 				resp.Body.Close()
+				p.noteShape(ResponseShape{HTTPStatus: resp.StatusCode, Outcome: ShapeFailed, Label: "unauthorized_before_refresh"})
 				continue
 			}
 			if resp.StatusCode != http.StatusOK {
 				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 				resp.Body.Close()
-				yield(llm.StreamEvent{}, problemFromBody(resp.StatusCode, raw, id))
+				problem := problemFromBody(resp.StatusCode, raw, id)
+				p.noteShape(ResponseShape{HTTPStatus: resp.StatusCode, Outcome: ShapeFailed, Label: string(problem.Kind), TotalBytes: int64(len(raw))})
+				yield(llm.StreamEvent{}, problem)
 				return
 			}
 			reader, rejected := openResponseStream(resp, id)
@@ -407,8 +421,14 @@ func streamResponses(ctx context.Context, req llm.CompletionRequest, p *response
 				if p.reject != nil {
 					p.reject(rejected)
 				}
+				p.noteShape(ResponseShape{HTTPStatus: resp.StatusCode, Outcome: ShapeRejected, Label: rejected.BodyShape})
 				yield(llm.StreamEvent{}, rejected)
 				return
+			}
+			var tap *shapeTap
+			if p.shape != nil {
+				tap = &shapeTap{src: reader}
+				reader = tap
 			}
 			localBudget := req.MaxTokens
 			if localBudget == 0 {
@@ -416,6 +436,20 @@ func streamResponses(ctx context.Context, req llm.CompletionRequest, p *response
 			}
 			err = consumeResponsesStream(ctx, io.LimitReader(reader, 8<<20), allowed, localBudget, p.opts.namespace, p.opts.reasoning, yield)
 			resp.Body.Close()
+			if tap != nil {
+				s := tap.shape()
+				s.HTTPStatus, s.Outcome = resp.StatusCode, ShapeCompleted
+				var apiErr *APIError
+				if errors.As(err, &apiErr) {
+					s.Outcome, s.Label = ShapeFailed, apiErr.BodyShape
+					if s.Label == "" {
+						s.Label = string(apiErr.Kind)
+					}
+				} else if err != nil {
+					s.Outcome, s.Label = ShapeFailed, "interrupted"
+				}
+				p.noteShape(s)
+			}
 			if err != nil {
 				var apiErr *APIError
 				if errors.As(err, &apiErr) && apiErr.RequestID == "" {

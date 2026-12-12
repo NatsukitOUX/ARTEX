@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -63,35 +64,134 @@ func (d *DB) ChatGPTPlanModelUsageOf(ctx context.Context, taskID int64) (ChatGPT
 	return planModelUsage(ctx, d, taskID)
 }
 
-// ReserveChatGPTPlanModelRequest counts one model request of a guarded task
-// before it is sent. It returns ErrChatGPTPlanBudgetExhausted, and records
-// nothing, when the budget is used. Reservations of one task are serialized,
-// so concurrent conversations cannot pass the limit together.
+// ChatGPTPlanRequestLimits are ceilings on live model requests beyond a
+// task's own budget. They are ARTEX's limits, set by its operator, and say
+// nothing about what the plan itself allows. Zero means no limit of that kind.
+type ChatGPTPlanRequestLimits struct {
+	// AccountPerDay is the most live requests one ChatGPT account may be
+	// asked for in one UTC day, over all its tasks.
+	AccountPerDay int `json:"account_per_day"`
+	// SystemPerDay is the most live requests this database may record in one
+	// UTC day, over all accounts.
+	SystemPerDay int `json:"system_per_day"`
+}
+
+// ChatGPTPlanLimitError says which daily limit refused a request. Nothing was
+// recorded and nothing was sent.
+type ChatGPTPlanLimitError struct {
+	// Scope is "account_day" or "system_day".
+	Scope string
+	Used  int
+	Limit int
+}
+
+func (e *ChatGPTPlanLimitError) Error() string {
+	what := "this ChatGPT account"
+	if e.Scope == "system_day" {
+		what = "this ARTEX installation"
+	}
+	return fmt.Sprintf("%s has used its daily live model request limit (%d of %d, UTC day)", what, e.Used, e.Limit)
+}
+
+// Routes of a guarded model request.
+const (
+	ChatGPTPlanRouteLive = "live"
+	ChatGPTPlanRouteMock = "mock"
+)
+
+// ChatGPTPlanReservation describes one model request to be counted.
+type ChatGPTPlanReservation struct {
+	TaskID   int64
+	Session  string
+	Instance uuid.UUID
+	// Route is ChatGPTPlanRouteLive for a request to the plan endpoint; the
+	// daily limits apply to it. Empty means mock.
+	Route string
+	// Attempt is 1, or more for an automatic retry of the same request.
+	Attempt int
+	Limits  ChatGPTPlanRequestLimits
+}
+
+// planUsageDayLock serializes every live reservation of a database, so the
+// daily counts are read and written by one transaction at a time, whichever
+// panel process it belongs to.
+const planUsageDayLock = `SELECT pg_advisory_xact_lock(hashtextextended('chatgpt_plan_usage_day', 0))`
+
+// ReserveChatGPTPlanModelRequest counts one mock-route model request of a
+// guarded task. See ReserveChatGPTPlanModelRequestWith.
 func (d *DB) ReserveChatGPTPlanModelRequest(ctx context.Context, taskID int64, session string, instance uuid.UUID) (int64, ChatGPTPlanModelUsage, error) {
+	return d.ReserveChatGPTPlanModelRequestWith(ctx, ChatGPTPlanReservation{TaskID: taskID, Session: session, Instance: instance})
+}
+
+// ReserveChatGPTPlanModelRequestWith counts one model request of a guarded
+// task before it is sent: against the task's budget, and for a live request
+// against the daily limits of its account and of the installation. It returns
+// ErrChatGPTPlanBudgetExhausted or a *ChatGPTPlanLimitError, and records
+// nothing, when a limit is used. The request row and its usage ledger row are
+// written together. Reservations are serialized (per task, and all live ones
+// together), so concurrent conversations, tasks or panel processes cannot
+// pass a limit together.
+func (d *DB) ReserveChatGPTPlanModelRequestWith(ctx context.Context, r ChatGPTPlanReservation) (int64, ChatGPTPlanModelUsage, error) {
 	var usage ChatGPTPlanModelUsage
+	route := r.Route
+	if route == "" {
+		route = ChatGPTPlanRouteMock
+	}
+	attempt := r.Attempt
+	if attempt < 1 {
+		attempt = 1
+	}
+	if (route != ChatGPTPlanRouteLive && route != ChatGPTPlanRouteMock) || attempt > 16 || r.Limits.AccountPerDay < 0 || r.Limits.SystemPerDay < 0 {
+		return 0, usage, errors.New("invalid model request reservation")
+	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, usage, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	var guarded bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chatgpt_plan_task_identity WHERE task_id=$1)`, taskID).Scan(&guarded); err != nil {
-		return 0, usage, err
-	}
-	if !guarded {
+	var accountID int64
+	var actor, model string
+	err = tx.QueryRowContext(ctx, `SELECT account_id, actor_subject, model FROM chatgpt_plan_task_identity WHERE task_id=$1`, r.TaskID).Scan(&accountID, &actor, &model)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, usage, errors.New("not a guarded ChatGPT Plan task")
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('chatgpt_plan_model_budget:'||($1::bigint)::text, 0))`, taskID); err != nil {
+	if err != nil {
 		return 0, usage, err
 	}
-	if usage, err = planModelUsage(ctx, tx, taskID); err != nil {
+	// Lock order: the day lock, then the task lock.
+	if route == ChatGPTPlanRouteLive {
+		if _, err := tx.ExecContext(ctx, planUsageDayLock); err != nil {
+			return 0, usage, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('chatgpt_plan_model_budget:'||($1::bigint)::text, 0))`, r.TaskID); err != nil {
+		return 0, usage, err
+	}
+	if usage, err = planModelUsage(ctx, tx, r.TaskID); err != nil {
 		return 0, usage, err
 	}
 	if usage.Exhausted {
 		return 0, usage, ErrChatGPTPlanBudgetExhausted
 	}
+	if route == ChatGPTPlanRouteLive && (r.Limits.AccountPerDay > 0 || r.Limits.SystemPerDay > 0) {
+		var account, system int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE account_id=$1), count(*) FROM chatgpt_plan_usage_ledger
+ WHERE route='live' AND usage_day=(now() AT TIME ZONE 'UTC')::date`, accountID).Scan(&account, &system); err != nil {
+			return 0, usage, err
+		}
+		if r.Limits.AccountPerDay > 0 && account >= r.Limits.AccountPerDay {
+			return 0, usage, &ChatGPTPlanLimitError{Scope: "account_day", Used: account, Limit: r.Limits.AccountPerDay}
+		}
+		if r.Limits.SystemPerDay > 0 && system >= r.Limits.SystemPerDay {
+			return 0, usage, &ChatGPTPlanLimitError{Scope: "system_day", Used: system, Limit: r.Limits.SystemPerDay}
+		}
+	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO chatgpt_plan_model_requests(task_id,session_id,instance) VALUES($1,$2,$3) RETURNING id`, taskID, session, instance).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO chatgpt_plan_model_requests(task_id,session_id,instance) VALUES($1,$2,$3) RETURNING id`, r.TaskID, r.Session, r.Instance).Scan(&id); err != nil {
+		return 0, usage, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chatgpt_plan_usage_ledger(request_id,task_id,account_id,actor_subject,model,route,session_id,attempt,usage_day)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,(now() AT TIME ZONE 'UTC')::date)`, id, r.TaskID, accountID, actor, model, route, r.Session, attempt); err != nil {
 		return 0, usage, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -106,9 +206,26 @@ func (d *DB) ReserveChatGPTPlanModelRequest(ctx context.Context, taskID int64, s
 // FinishChatGPTPlanModelRequest records how a reserved request ended and the
 // usage the provider reported for it.
 func (d *DB) FinishChatGPTPlanModelRequest(ctx context.Context, id int64, failed bool, inputTokens, outputTokens int64) error {
-	state := "completed"
+	kind := ""
 	if failed {
+		kind = "unclassified"
+	}
+	return d.FinishChatGPTPlanModelRequestAs(ctx, id, kind, inputTokens, outputTokens)
+}
+
+var planFailureKind = regexp.MustCompile(`^[a-z_]{1,48}$`)
+
+// FinishChatGPTPlanModelRequestAs is FinishChatGPTPlanModelRequest with the
+// classification of the failure ("" for a completed request). The kind is a
+// fixed label; anything else is stored as "unclassified". The request row and
+// its ledger row are finished together.
+func (d *DB) FinishChatGPTPlanModelRequestAs(ctx context.Context, id int64, failureKind string, inputTokens, outputTokens int64) error {
+	state := "completed"
+	if failureKind != "" {
 		state = "failed"
+		if !planFailureKind.MatchString(failureKind) {
+			failureKind = "unclassified"
+		}
 	}
 	if inputTokens < 0 {
 		inputTokens = 0
@@ -116,14 +233,23 @@ func (d *DB) FinishChatGPTPlanModelRequest(ctx context.Context, id int64, failed
 	if outputTokens < 0 {
 		outputTokens = 0
 	}
-	res, err := d.ExecContext(ctx, `UPDATE chatgpt_plan_model_requests SET state=$2,input_tokens=$3,output_tokens=$4,finished_at=now() WHERE id=$1 AND state='sent'`, id, state, inputTokens, outputTokens)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	res, err := tx.ExecContext(ctx, `UPDATE chatgpt_plan_model_requests SET state=$2,input_tokens=$3,output_tokens=$4,finished_at=now() WHERE id=$1 AND state='sent'`, id, state, inputTokens, outputTokens)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return fmt.Errorf("model request %d was not open", id)
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `UPDATE chatgpt_plan_usage_ledger SET state=$2,failure_kind=$3,input_tokens=$4,output_tokens=$5,finished_at=now() WHERE request_id=$1 AND state='sent'`,
+		id, state, failureKind, inputTokens, outputTokens); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ExtendChatGPTPlanModelBudget records the owner's decision to allow a held

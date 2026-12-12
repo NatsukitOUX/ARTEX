@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/chatgptplan"
@@ -73,7 +75,59 @@ const (
 )
 
 // PlanLivePilotConfig is the validated start-up configuration of the mode.
-type PlanLivePilotConfig struct{}
+type PlanLivePilotConfig struct {
+	// TaskRequests is the most model requests one live task may be given
+	// (1 to planPilotMaxModelRequests). Zero means planPilotMaxModelRequests.
+	TaskRequests int
+	// AccountDailyRequests is the most live requests one ChatGPT account may
+	// be asked for in a UTC day. Zero means DefaultPlanAccountDailyRequests.
+	AccountDailyRequests int
+	// SystemDailyRequests is the most live requests this installation records
+	// in a UTC day. Zero means DefaultPlanSystemDailyRequests.
+	SystemDailyRequests int
+}
+
+// ARTEX's own development limits on live model requests. They are not, and
+// do not assume anything about, the limits of a ChatGPT subscription.
+const (
+	DefaultPlanAccountDailyRequests = 10
+	DefaultPlanSystemDailyRequests  = 20
+	maxPlanDailyRequests            = 100000
+)
+
+func (c *PlanLivePilotConfig) taskRequests() int {
+	if c == nil || c.TaskRequests <= 0 || c.TaskRequests > planPilotMaxModelRequests {
+		return planPilotMaxModelRequests
+	}
+	return c.TaskRequests
+}
+
+// requestLimits are the daily limits every live request is counted against.
+func (c *PlanLivePilotConfig) requestLimits() db.ChatGPTPlanRequestLimits {
+	l := db.ChatGPTPlanRequestLimits{AccountPerDay: DefaultPlanAccountDailyRequests, SystemPerDay: DefaultPlanSystemDailyRequests}
+	if c != nil && c.AccountDailyRequests > 0 {
+		l.AccountPerDay = c.AccountDailyRequests
+	}
+	if c != nil && c.SystemDailyRequests > 0 {
+		l.SystemPerDay = c.SystemDailyRequests
+	}
+	return l
+}
+
+// planLimitFromEnv reads one limit: unset means the default (0 here), and
+// anything but a whole number from 1 to max is an error. A limit cannot be
+// switched off from the environment.
+func planLimitFromEnv(getenv func(string) string, name string, max int) (int, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > max {
+		return 0, fmt.Errorf("%s must be a whole number from 1 to %d, or unset", name, max)
+	}
+	return n, nil
+}
 
 // PlanLivePilotFromEnv reads the mode from the process environment. It returns
 // nil when the mode is off and an error for any value but the acknowledgement,
@@ -93,7 +147,18 @@ func PlanLivePilotFromEnv(getenv func(string) string, sandboxMode string) (*Plan
 	if sandboxMode != sandbox.ModeRequired {
 		return nil, errors.New("plan live pilot mode requires ARTEX_SANDBOX=required")
 	}
-	return &PlanLivePilotConfig{}, nil
+	cfg := &PlanLivePilotConfig{}
+	var err error
+	if cfg.TaskRequests, err = planLimitFromEnv(getenv, "ARTEX_PLAN_TASK_REQUESTS", planPilotMaxModelRequests); err != nil {
+		return nil, err
+	}
+	if cfg.AccountDailyRequests, err = planLimitFromEnv(getenv, "ARTEX_PLAN_ACCOUNT_DAILY_REQUESTS", maxPlanDailyRequests); err != nil {
+		return nil, err
+	}
+	if cfg.SystemDailyRequests, err = planLimitFromEnv(getenv, "ARTEX_PLAN_SYSTEM_DAILY_REQUESTS", maxPlanDailyRequests); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // WithPlanLivePilot switches plan live pilot mode on for this process.
@@ -297,7 +362,9 @@ func (s *Server) initPlanLivePilot() {
 		return
 	}
 	slog.Warn("[plan-pilot] PLAN LIVE PILOT MODE IS ON: one supervised guarded task can send model requests to the ChatGPT plan endpoint with the connected account's OAuth token. Nothing is sent until the owner creates the task and confirms its start.",
-		"endpoint", chatgptplan.OfficialEndpoints().Responses, "max_model_requests", planPilotMaxModelRequests)
+		"endpoint", chatgptplan.OfficialEndpoints().Responses, "max_model_requests_per_task", s.planPilot.taskRequests(),
+		"account_daily_requests", s.planPilot.requestLimits().AccountPerDay, "system_daily_requests", s.planPilot.requestLimits().SystemPerDay,
+		"automatic_retries", 0)
 	s.planReplaySafeExtra = map[string]bool{planPilotHTTPTool: true}
 	agent.SetWebFetchWithheld(func(ctx context.Context) bool {
 		return s.planValidationTask(agent.RunInfoFrom(ctx).TaskID)
@@ -370,12 +437,12 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "explicit consent, a ChatGPT plan model profile and one plain http target URL on a synthetic IP address (private, link-local, loopback or documentation range) are required")
 		return
 	}
-	if body.MaxModelRequests < 0 || body.MaxModelRequests > planPilotMaxModelRequests {
-		writeErr(w, 400, fmt.Sprintf("max_model_requests must be between 1 and %d, or omitted", planPilotMaxModelRequests))
+	if body.MaxModelRequests < 0 || body.MaxModelRequests > s.planPilot.taskRequests() {
+		writeErr(w, 400, fmt.Sprintf("max_model_requests must be between 1 and %d, or omitted", s.planPilot.taskRequests()))
 		return
 	}
 	if body.MaxModelRequests == 0 {
-		body.MaxModelRequests = planPilotDefaultModelRequests
+		body.MaxModelRequests = min(planPilotDefaultModelRequests, s.planPilot.taskRequests())
 	}
 	parsed, _ := url.Parse(target)
 	ip, _ := netip.ParseAddr(parsed.Hostname())
@@ -405,6 +472,13 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 	st := &s.planPilotRT
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	// The check and the creation are one step for every panel process.
+	release, err := pg.AcquireChatGPTPlanAccountAdmission(ctx, cred.ID)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	defer release()
 	if busy, err := s.planPilotAccountBusy(ctx, cred.ID, 0, true); err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
@@ -558,6 +632,17 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
+	// From the check to the task claim is one step for every panel process.
+	release, err := pg.AcquireChatGPTPlanAccountAdmission(r.Context(), account)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	defer release()
+	if limit := s.planPilotDailyLimitReached(r.Context(), account); limit != "" {
+		writeErr(w, 409, limit)
+		return
+	}
 	if busy, err := s.planPilotAccountBusy(r.Context(), account, taskID, false); err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
@@ -567,7 +652,7 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.bindPlanPilot(r, runID, taskID); err != nil {
 		log.Printf("[plan-pilot] task %d: provider not bound: %v", taskID, err)
-		writeErr(w, 409, "the live provider could not be bound: "+planModelErrorReason(err))
+		writeErr(w, 409, "the task was not started: "+s.planBindRefusal(r, runID, taskID, err))
 		return
 	}
 	if held {
@@ -583,7 +668,7 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 	}
 	st.prepared[taskID].Release()
 	delete(st.prepared, taskID)
-	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, within the task's budget (ceiling %d)", taskID, actor, planPilotMaxModelRequests)
+	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, within the task's budget (ceiling %d)", taskID, actor, s.planPilot.taskRequests())
 	writeJSON(w, 200, map[string]any{"task_id": taskID, "started": true})
 }
 
@@ -614,6 +699,15 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	if err := s.planPilotCredential(cred); err != nil {
 		return err
 	}
+	// An access token lives about an hour; a refresh token much longer. An
+	// expired access token is the ordinary state of an account that was not
+	// used for a while, not a withdrawn consent, and the task claim below
+	// requires a current one. It is refreshed here, through the account's own
+	// OAuth client, as the provider would on its first request. A refresh
+	// that fails is reported as what it is.
+	if err := s.refreshPlanCredential(r.Context(), s.m.pg, cred, false); err != nil {
+		return &planAccountTokenError{cause: err}
+	}
 	// The grant carries the scopes the account was actually granted, as stored
 	// from its last token response, not an assumed set.
 	base, err := chatgptplan.NewProductionProvider(chatgptplan.ProductionConfig{
@@ -622,6 +716,21 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 		Token:     token,
 		ClientID:  cred.ClientID,
 		AdmitTool: planPilotToolAdmitted,
+		// What each response looked like, without content, for the
+		// conformance tests. A shape that cannot be stored is not an error of
+		// the request.
+		Shape: func(shape chatgptplan.ResponseShape) {
+			events := make([]db.ChatGPTPlanShapeEvent, len(shape.Events))
+			for n, e := range shape.Events {
+				events[n] = db.ChatGPTPlanShapeEvent{Type: e.Type, Count: e.Count, Bytes: e.Bytes}
+			}
+			saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.m.pg.RecordChatGPTPlanResponseShape(saveCtx, db.ChatGPTPlanResponseShape{TaskID: taskID, AccountID: a.AccountID, Model: a.Model,
+				HTTPStatus: shape.HTTPStatus, Outcome: shape.Outcome, Label: shape.Label, EventCount: shape.EventCount, TotalBytes: shape.TotalBytes, Events: events}); err != nil {
+				slog.Warn("[plan-live] response shape not recorded", "task", taskID, "err", err)
+			}
+		},
 	})
 	if err != nil {
 		return err
@@ -634,6 +743,17 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	own.provider = true
 	own.cont.HoldOnModelError = true
 	own.cont.ModelErrorReason = planModelErrorReason
+	// Every request of this task goes to the live route: it is counted
+	// against the daily limits and entered in the usage ledger as live.
+	own.cont.Route = db.ChatGPTPlanRouteLive
+	own.cont.Limits = s.planPilot.requestLimits()
+	own.cont.FailureKind = chatgptplan.FailureLabel
+	// Automatic retries are off for live requests: planPilotRetries is zero
+	// unless a test sets it, and nothing in the environment, a setting or a
+	// request can set it.
+	own.cont.TemporaryRetries = s.planPilotRetries
+	own.cont.Retryable = chatgptplan.RetryableTemporary
+	own.cont.RetryDelay = s.planPilotRetryDelay
 	s.planOwned.mu.Unlock()
 	provider := own.cont.Provider(base)
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
@@ -651,6 +771,82 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	vs.agents[id] = &planValidationAgents{pl: planner, wk: worker}
 	vs.mu.Unlock()
 	return nil
+}
+
+// planAccountTokenError is a failed refresh of the account's access token
+// before a start or a resume.
+type planAccountTokenError struct{ cause error }
+
+func (e *planAccountTokenError) Error() string {
+	return "the account's access token has expired and could not be refreshed: " + planModelErrorReason(e.cause)
+}
+func (e *planAccountTokenError) Unwrap() error { return e.cause }
+
+// planBindRefusal says, for the operator, why a start or a resume was not
+// given its provider. "Not authorized" has several causes with different
+// remedies; the database is asked which one applies instead of naming all of
+// them. Nothing here returns a credential, upstream text or another owner's
+// data.
+func (s *Server) planBindRefusal(r *http.Request, runID uuid.UUID, taskID int64, err error) string {
+	var token *planAccountTokenError
+	switch {
+	case errors.As(err, &token):
+		return token.Error() + ". Reconnect the ChatGPT account if this persists; the task's consent is not affected."
+	case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
+		return "another panel process owns the task"
+	case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
+		why, derr := s.m.pg.ChatGPTPlanRunRefusal(r.Context(), runID, taskID, s.approver(r), s.pwdVersion.Load())
+		if derr != nil {
+			return "the task's authorization could not be read"
+		}
+		return planRunRefusalText(why)
+	}
+	return "the live provider could not be bound: " + planModelErrorReason(err)
+}
+
+// planRunRefusalText is the operator's sentence for a refusal code.
+func planRunRefusalText(code string) string {
+	switch code {
+	case db.PlanRefusalNotOwner:
+		return "this task belongs to another user"
+	case db.PlanRefusalConsentRevoked:
+		return "consent for this task was revoked; a revoked consent cannot be renewed"
+	case db.PlanRefusalConsentExpired:
+		return "consent for this task has expired; renew it and try again"
+	case db.PlanRefusalSessionChanged:
+		return "consent for this task was given under an earlier password; renew it and try again"
+	case db.PlanRefusalAccountGone:
+		return "the task's ChatGPT account is no longer connected"
+	case db.PlanRefusalAccountDisconnected:
+		return "the task's ChatGPT account has no usable tokens; reconnect it"
+	case db.PlanRefusalAccountScopes:
+		return "the task's ChatGPT account no longer has the plan usage scopes; reconnect it and grant plan usage"
+	case db.PlanRefusalAccessTokenExpired:
+		return "the account's access token has expired; refresh or reconnect the ChatGPT account. The task's consent is not affected"
+	case db.PlanRefusalProfileChanged:
+		return "the task's model profile no longer matches its account and model"
+	case db.PlanRefusalNone:
+		return "the task's authorization is current, but the request was refused; try again"
+	}
+	return "the task's authorization could not be established"
+}
+
+// planPilotDailyLimitReached says which daily limit has no request left for
+// an account, or "". A request is still checked when it is sent; this keeps a
+// start or a resume from being accepted when it could not ask anything.
+func (s *Server) planPilotDailyLimitReached(ctx context.Context, accountID int64) string {
+	limits := s.planPilot.requestLimits()
+	account, system, err := s.m.pg.ChatGPTPlanLiveUsageToday(ctx, accountID)
+	if err != nil {
+		return "today's usage could not be read"
+	}
+	if limits.AccountPerDay > 0 && account >= limits.AccountPerDay {
+		return (&db.ChatGPTPlanLimitError{Scope: "account_day", Used: account, Limit: limits.AccountPerDay}).Error()
+	}
+	if limits.SystemPerDay > 0 && system >= limits.SystemPerDay {
+		return (&db.ChatGPTPlanLimitError{Scope: "system_day", Used: system, Limit: limits.SystemPerDay}).Error()
+	}
+	return ""
 }
 
 // planPilotResumeBlocked says why a live task cannot be resumed, from the
@@ -691,6 +887,9 @@ func (s *Server) planPilotResumeBlocked(ctx context.Context, taskID int64) strin
 	account, err := pg.ChatGPTPlanPilotAccount(ctx, taskID)
 	if err != nil || account == 0 {
 		return "the task's account could not be read"
+	}
+	if limit := s.planPilotDailyLimitReached(ctx, account); limit != "" {
+		return limit
 	}
 	busy, err := s.planPilotAccountBusy(ctx, account, taskID, false)
 	if err != nil {

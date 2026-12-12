@@ -700,7 +700,8 @@ func (d *DB) ChatGPTPlanCallApproval(ctx context.Context, taskID int64, sessionI
  JOIN chatgpt_plan_model_responses r ON r.id=c.response_id AND r.state='open'
  WHERE p.task_id=($1::bigint)::text AND p.tool_name=$4 AND p.audit->>'tool_use_id'=$3
  AND p.audit->>'correlation'='exact' AND p.audit->>'input_digest'=$5 AND p.created_at>=r.created_at
- AND c.state IN ('received','executing')
+ AND (c.state IN ('received','executing')
+      OR (c.state='completed' AND p.status='allowed' AND COALESCE(p.decided_by,'') NOT IN ('system','rule','model')))
  AND (p.status='pending' OR COALESCE(p.decided_by,'') NOT IN ('system','rule','model'))
  ORDER BY p.id LIMIT 2`, taskID, sessionID, toolUseID, toolName, inputDigest)
 	if err != nil {

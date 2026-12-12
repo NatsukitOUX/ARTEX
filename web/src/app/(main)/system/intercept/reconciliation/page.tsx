@@ -231,6 +231,48 @@ function TaskList({ tasks, error, busy, open, refresh }: { tasks: OperatorTask[]
   </section>;
 }
 
+type UsageDay = { day: string; account_id: number; route: string; requests: number; completed: number; failed: number; unfinished: number; retries: number; tasks: number; input_tokens: number; output_tokens: number };
+type Usage = {
+  live_mode: boolean; automatic_live_retries: number;
+  ledger: { days: UsageDay[] | null; today: { day: string; accounts: Record<string, number> | null; system: number } };
+  limits?: { task_requests: number; account_daily_requests: number; system_daily_requests: number; active_tasks_per_account: number };
+  remaining_today?: { accounts: Record<string, number> | null; system: number };
+};
+
+// PlanUsage shows the request ledger and ARTEX's own limits. It reads only;
+// nothing here sends a model request or changes a limit.
+function PlanUsage() {
+  const [usage, setUsage] = React.useState<Usage | null>(null);
+  const [error, setError] = React.useState("");
+  const load = React.useCallback(async () => {
+    setError("");
+    try { setUsage(await request<Usage>("/chatgpt-plan/usage?days=7")); }
+    catch (e) { setUsage(null); setError(e instanceof Error ? e.message : "Unable to read the usage ledger"); }
+  }, []);
+  React.useEffect(() => { void load(); }, [load]);
+  const days = usage?.ledger.days ?? [];
+  return <details className="rounded border p-4">
+    <summary className="cursor-pointer font-semibold">ChatGPT Plan model request usage</summary>
+    <div className="mt-3 space-y-2">
+      {error && <p role="alert">{error}</p>}
+      {usage && <>
+        {usage.limits
+          ? <p>ARTEX limits (its own, not those of a ChatGPT subscription): {usage.limits.task_requests} requests per task, {usage.limits.account_daily_requests} per account per UTC day, {usage.limits.system_daily_requests} system-wide per UTC day, {usage.limits.active_tasks_per_account} active task per account. Automatic live retries: {usage.automatic_live_retries}.</p>
+          : <p>Live mode is off: no request is sent to the plan route, and the daily limits apply to live requests only.</p>}
+        <p>Today ({usage.ledger.today.day}, UTC): {usage.ledger.today.system} live request(s) system-wide{usage.remaining_today ? `, ${usage.remaining_today.system} remaining` : ""}.
+          {Object.entries(usage.ledger.today.accounts ?? {}).map(([account, used]) => ` Account ${account}: ${used} used${usage.remaining_today?.accounts?.[account] !== undefined ? `, ${usage.remaining_today.accounts[account]} remaining` : ""}.`)}</p>
+        {days.length === 0 ? <p>No model request is recorded for the last 7 days.</p> : <table className="w-full text-left text-sm">
+          <thead><tr><th>Day</th><th>Account</th><th>Route</th><th>Requests</th><th>Failed</th><th>Retries</th><th>Tasks</th><th>Tokens in / out</th></tr></thead>
+          <tbody>{days.map((d) => <tr key={`${d.day}:${d.account_id}:${d.route}`}>
+            <td>{d.day}</td><td>{d.account_id}</td><td>{d.route}</td><td>{d.requests}</td><td>{d.failed}</td><td>{d.retries}</td><td>{d.tasks}</td><td>{d.input_tokens} / {d.output_tokens}</td>
+          </tr>)}</tbody>
+        </table>}
+      </>}
+      <Button variant="outline" onClick={() => void load()}>Refresh usage</Button>
+    </div>
+  </details>;
+}
+
 export default function ReconciliationPage() {
   const [task, setTask] = React.useState("");
   const [review, setReview] = React.useState<Review | null>(null);
@@ -268,6 +310,7 @@ export default function ReconciliationPage() {
       <Button disabled={busy || !/^[1-9]\d*$/.test(task)}>Load task</Button>
     </form>
     <TaskList tasks={tasks} error={listError} busy={busy} open={(id) => { setTask(String(id)); void load(String(id)); }} refresh={() => void loadList()} />
+    <PlanUsage />
     {error && <p role="alert">{error}</p>}
     {review && <>
       <h2 className="font-semibold">Task {review.task_id}</h2>

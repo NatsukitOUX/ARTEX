@@ -55,12 +55,26 @@ func verifiedOutcome(ctx context.Context, ts *db.ExplorationStore, met bool, rea
 		return PlanContinue, reason, err
 	}
 	if ts != nil {
-		if open, herr := ts.HasOpenGoal(); herr != nil || open {
-			return PlanContinue, reason, errors.Join(err, fmt.Errorf("planning reported the goals met but the goal records do not agree (open=%v, read error=%v)", open, herr))
+		total, open, proven, herr := ts.GoalCounts()
+		if herr != nil || open > 0 {
+			return PlanContinue, reason, errors.Join(err, fmt.Errorf("planning reported the goals met but the goal records do not agree (open=%d, read error=%v)", open, herr))
+		}
+		// "No goal is open" is not "the goals are met". A task without a
+		// goal, or whose goals all ended some other way, has verified
+		// nothing: it is over, as a workflow, and is recorded as that.
+		if total == 0 {
+			return PlanWorkflowComplete, NoGoalCompletionReason, err
+		}
+		if proven != total {
+			return PlanWorkflowComplete, fmt.Sprintf("Host records: no goal is open, and %d of %d goals were met. The others were not proven.", proven, total), err
 		}
 	}
 	return PlanGoalsVerified, reason, err
 }
+
+// NoGoalCompletionReason is recorded for a task that ended without ever
+// having a goal: there was nothing to verify, so nothing was.
+const NoGoalCompletionReason = "Host records: the task has no goal. The work ended; nothing was verified."
 
 type PlanningNoProgressError struct {
 	Detail    string

@@ -74,9 +74,13 @@ type Server struct {
 	// planPilot is non-nil only in plan live pilot mode (start-up environment);
 	// planPilotRT is its runtime state. planPilotHTTP is set by tests only: it
 	// lets the production provider reach a mock through a transport.
-	planPilot     *PlanLivePilotConfig
-	planPilotRT   planPilotState
-	planPilotHTTP *http.Client
+	planPilot   *PlanLivePilotConfig
+	planPilotRT planPilotState
+	// planPilotRetries and planPilotRetryDelay are set by tests only. Zero:
+	// a live request that fails is never sent again automatically.
+	planPilotRetries    int
+	planPilotRetryDelay func(n int) time.Duration
+	planPilotHTTP       *http.Client
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -3709,6 +3713,20 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
 }
 
+// streamContext is the context of a long-lived event stream: it ends when
+// the client goes away and also when the panel shuts down. http.Server's
+// Shutdown waits for open requests and does not cancel them, so a stream that
+// watched only its request stayed open until Shutdown gave up (ten seconds,
+// then a failed-shutdown exit) whenever a browser had a page open.
+func (s *Server) streamContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	if s.ctx == nil { // a Server assembled without New has no panel context
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(s.ctx, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
 // streamLogs is the live SSE tail of the backend log: replays history after
 // ?since=<seq>, then pushes each new line.
 func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
@@ -3747,7 +3765,8 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	ctx := r.Context()
+	ctx, done := s.streamContext(r)
+	defer done()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -3853,7 +3872,8 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	ctx := r.Context()
+	ctx, done := s.streamContext(r)
+	defer done()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {

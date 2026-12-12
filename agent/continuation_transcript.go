@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -35,8 +36,10 @@ import (
 // waits on its original approval request or is classified from its receipt.
 // A call a human refused, or a rule refused, keeps its answer.
 //
-// The dropped records are appended to <session>.suspended.jsonl beside the
-// transcript, so nothing the task wrote is lost.
+// The dropped records are kept in <session>.suspended.jsonl beside the
+// transcript, so nothing the task wrote is lost. The change is durable
+// (files and directory synced) and idempotent, including across a crash at
+// any point of it.
 func (c *Continuation) reconcileTranscript(ctx context.Context, store *transcript.Store, sessionID string) error {
 	if c == nil || store == nil || sessionID == "" {
 		return nil
@@ -89,14 +92,26 @@ func (c *Continuation) reconcileTranscript(ctx context.Context, store *transcrip
 	if cut < 0 {
 		return nil
 	}
-	if err := store.Append(filepath.Join(filepath.Dir(path), sessionID+".suspended.jsonl"), recs[cut:]...); err != nil {
+	// Order matters for a crash in the middle. The dropped records are made
+	// durable first, then the transcript is replaced in one rename. A crash
+	// between the two leaves the transcript as it was: the next run finds the
+	// same answer, finds its records already kept (by UUID) and only does the
+	// rename. A crash after the rename leaves nothing to do. Running this any
+	// number of times gives the same two files.
+	dir := filepath.Dir(path)
+	if stale, _ := filepath.Glob(path + ".reconcile-*"); len(stale) > 0 {
+		for _, f := range stale {
+			_ = os.Remove(f)
+		}
+	}
+	if err := keepSuspended(store, filepath.Join(dir, sessionID+".suspended.jsonl"), recs[cut:]); err != nil {
 		return fmt.Errorf("keep the dropped transcript records: %w", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".reconcile-*")
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".reconcile-*")
 	if err != nil {
 		return err
 	}
@@ -120,5 +135,60 @@ func (c *Continuation) reconcileTranscript(ctx context.Context, store *transcrip
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// keepSuspended appends to the side file the records it does not hold yet,
+// and makes them durable. A side file that cannot be read (a line cut short
+// by an earlier crash) is set aside under another name, never deleted, and a
+// new one is started: an unreadable side file must not keep a task from
+// being resumed.
+func keepSuspended(store *transcript.Store, side string, recs []transcript.Record) error {
+	have := map[string]bool{}
+	kept, err := store.Load(side)
+	if err != nil {
+		aside := fmt.Sprintf("%s.unreadable-%d", side, time.Now().UnixNano())
+		if rerr := os.Rename(side, aside); rerr != nil {
+			return fmt.Errorf("side file is unreadable (%v) and could not be set aside: %w", err, rerr)
+		}
+	}
+	for _, r := range kept {
+		have[r.UUID] = true
+	}
+	f, err := os.OpenFile(side, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(f)
+	enc.SetEscapeHTML(false)
+	for _, r := range recs {
+		if r.UUID != "" && have[r.UUID] {
+			continue
+		}
+		if err := enc.Encode(r); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(side))
+}
+
+// syncDir makes a rename or a new file in dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
