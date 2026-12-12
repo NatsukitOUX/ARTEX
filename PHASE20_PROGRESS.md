@@ -348,3 +348,52 @@ What the live run would add, and what it needs:
 
 After that run: 20C (failure conformance and limits) per
 `PHASE19_CLOSEOUT.md`.
+
+### The supervised live restart run (task 7, 2026-12-12)
+
+Authorized by the owner ("go ahead with the live restart run"). Binaries
+built from `3c5d68d9`. Pilot database `artex_pilot19c`, synthetic target
+`http://192.168.122.1:18080/proof`, budget 5, selector off.
+
+| Time | Step | Result |
+|---|---|---|
+| 19:26:23 | Task 7 prepared | 201; no request sent. A second prepare was refused (409, "prepared and not started") |
+| 19:26:37 | Start | 409: the stored access token had expired, and the task claim requires an unexpired one |
+| 19:29:04 | Account refreshed through the panel's `accounts/{id}/refresh` route | 200; no model request |
+| 19:29:16 | Start with the phrase | Requests 1–3 accepted (planner 2, worker 1); approval #8 for the GET pending; target log empty |
+| 19:29:36 | Panel stopped with SIGTERM | Exit in 1 s; "leaving the claim running"; approval #8 still pending; 3 requests; target log empty |
+| 19:29:43 | Panel started | Task held, shown as `held`; resume offered with the phrase; nothing sent |
+| 19:30 | Resume without the phrase | 400 |
+| 19:30:08 | Resume with the phrase | 200, "1 suspended tool call(s) reconciled"; provider bound again; the worker waits on the **same** approval #8; planner round withheld; still 3 requests; `exp7-worker-i20.suspended.jsonl` written |
+| 19:30:54 | Owner allowed approval #8 in the panel | GET claimed |
+| 19:31:00 | GET | One line in the target log, 200 |
+| 19:31:01–05 | Requests 4 (worker) and 5 (planner) | Accepted |
+| 19:31:09 | Completion | `done`, `end_reason=workflow_complete`, "workflow completed; security goal remains unverified" |
+
+Final records: 5 model requests of 5, none failed; one admission, one
+dispatch, one completed `fixture_http_get`; goal 19 open; no findings; one
+completion note; claims `start` (released) and `resume` (`resumed`); one
+operator decision (`resume`, `accepted`); the recovery view refuses a
+further resume ("a finished task is not run again"). Tasks 1, 4, 5 and 6
+are unchanged. 19 live model requests in total across all runs.
+
+This is the first live `workflow_complete` and the first live rebind after
+a restart. The start and the resume requests were sent by the assistant with
+the phrases, under the owner's authorization for the run; the GET approval
+was the owner's, in the panel.
+
+Evidence: `~/artex-pilot-19c/evidence/task7` (22 files, `MANIFEST.sha256`;
+database dump without credential or secret rows; no token-like string
+found). The worker container is kept, stopped, as `pilot19c-task7-worker`.
+Panel, runner and target are stopped.
+
+Found by the run:
+
+- **A start or resume needs an unexpired access token.** The task claim
+  checks `expires_at > now()` on the stored credential, although the
+  provider can refresh by itself. With one-hour tokens the operator has to
+  refresh the account first, and the error says "consent … revoked or
+  expired, or the login session changed", which is not the cause. For 20C:
+  either refresh inside the start/resume, or name the cause.
+- Not exercised live: a kill instead of SIGTERM, a failed request, expired
+  consent, a restart after the GET.
