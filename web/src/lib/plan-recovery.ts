@@ -20,6 +20,9 @@ export type RecoveryCall = {
 export type OperatorDecision = { id: number; actor: string; decision: string; justification: string; outcome: string; detail: string; tool_use_id?: string; attempt_id?: number; decided_at: string };
 export type RecoveryView = {
   task_id: number; paused: boolean; held: boolean; owner: string; resume_available: boolean; resume_blocked: string[] | null;
+  // Set for a live task: resuming allows further live model requests, so the
+  // decision must carry this phrase, typed by the operator.
+  live_resume_confirmation?: string;
   calls: RecoveryCall[] | null; retry_attempts: RetryAttempt[] | null;
   recovery_blocks: { classification: string; reason: string; recorded_at: string; tool_use_id?: string }[] | null;
   claims: { actor: string; kind: string; outcome: string; detail: string; claimed_at: string }[] | null;
@@ -62,10 +65,15 @@ export function retryRequest(call: RecoveryCall, form: RetryForm): object | null
   };
 }
 
-export function resumeRequest(view: Pick<RecoveryView, "resume_available">, justification: string): object | null {
+// A live task is resumed only with its confirmation phrase typed exactly; the
+// phrase is never filled in for the operator.
+export function resumeRequest(view: Pick<RecoveryView, "resume_available" | "live_resume_confirmation">, justification: string, typed = ""): object | null {
   const why = justification.trim();
   if (!view.resume_available || !why) return null;
-  return { decision: "resume", justification: why };
+  const phrase = view.live_resume_confirmation;
+  if (!phrase) return { decision: "resume", justification: why };
+  if (typed.trim() !== phrase) return null;
+  return { decision: "resume", justification: why, confirm: phrase };
 }
 
 export function receiptText(call: Pick<RecoveryCall, "runner_receipt" | "runner_receipt_error" | "execution_id">): string {

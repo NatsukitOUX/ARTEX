@@ -42,6 +42,17 @@ test("resume needs the panel's offer and a justification, and is not a retry", (
   assert.equal(resumeRequest({ resume_available: true }, ""), null);
 });
 
+test("a live task is resumed only with its phrase typed exactly", () => {
+  const live = { resume_available: true, live_resume_confirmation: "send live model requests for task 7" };
+  assert.equal(resumeRequest(live, "checked"), null);
+  assert.equal(resumeRequest(live, "checked", "send live model requests for task 8"), null);
+  assert.equal(resumeRequest(live, "checked", "SEND LIVE MODEL REQUESTS FOR TASK 7"), null);
+  assert.deepEqual(resumeRequest(live, "checked", " send live model requests for task 7 "),
+    { decision: "resume", justification: "checked", confirm: "send live model requests for task 7" });
+  assert.equal(resumeRequest({ ...live, resume_available: false }, "checked", live.live_resume_confirmation), null);
+  assert.equal(resumeRequest(live, " ", live.live_resume_confirmation), null);
+});
+
 test("consent renewal is built only when the panel allows it and the operator consents", () => {
   const form = { justification: " held overnight ", consent: true };
   const expired = { consent: { state: "expired", expires_at: "x" }, consent_renewable: true };

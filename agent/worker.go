@@ -805,6 +805,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// A corrupt or unreadable transcript stops the run before any model or tool
 		// call. No terminal reason: the engine marks the intent blocked without the
 		// model_error reruns, which would only fail the same way again.
+		// A guarded Plan task: drop answers an orderly shutdown wrote for
+		// calls that were in fact suspended (see reconcileTranscript).
+		if err := ContinuationFrom(ctx).reconcileTranscript(ctx, w.tx, opts.SessionID); err != nil {
+			return "", tsx.Writes(), fmt.Errorf("reconcile the stored conversation of %q: %w", opts.SessionID, err)
+		}
 		if err := resumeSession(s, opts.SessionID); err != nil {
 			return "", tsx.Writes(), err
 		}

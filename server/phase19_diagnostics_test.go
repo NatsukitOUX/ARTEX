@@ -80,7 +80,10 @@ func TestPhase19PilotUnexpectedContentTypeHoldsWithLabels(t *testing.T) {
 			}
 			f.settle(1)
 			view, raw := f.recovery(p.ID)
-			if view.ModelUsage.Requests != 1 || view.ModelUsage.Limit != 3 || view.ResumeAvailable {
+			// Since Phase 20B a held live task with budget left can be resumed
+			// by its owner, with the confirmation phrase; nothing resumes it
+			// by itself.
+			if view.ModelUsage.Requests != 1 || view.ModelUsage.Limit != 3 || !view.ResumeAvailable {
 				t.Fatalf("recovery view: %s", raw)
 			}
 			for _, q := range []string{

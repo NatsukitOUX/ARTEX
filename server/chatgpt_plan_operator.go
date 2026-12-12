@@ -106,6 +106,9 @@ type planRecoveryView struct {
 	ConsentRenewals  []db.ChatGPTPlanConsentRenewal `json:"consent_renewals"`
 	// ModelUsage is what the task has asked of the model against its budget.
 	ModelUsage db.ChatGPTPlanModelUsage `json:"model_usage"`
+	// LiveResumeConfirmation is set for a live task: the phrase a resume
+	// decision must carry, because resuming allows further live model requests.
+	LiveResumeConfirmation string `json:"live_resume_confirmation,omitempty"`
 }
 
 // planTaskStopped reports whether the task is paused in this process, so that
@@ -173,11 +176,19 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		view.ResumeBlocked = append(view.ResumeBlocked, report.Blocked...)
 	}
 	// In plan validation mode the resume decision itself binds the provider.
-	if own := s.planOwned.get(taskID); s.planValidation == nil && (own == nil || !s.planProviderBound(own)) {
+	// In plan validation mode and in live pilot mode the resume decision
+	// itself binds the provider.
+	if own := s.planOwned.get(taskID); s.planValidation == nil && s.planPilot == nil && (own == nil || !s.planProviderBound(own)) {
 		view.ResumeBlocked = append(view.ResumeBlocked, "this panel process has no guarded Plan provider for the task")
 	}
 	if s.planPilot != nil {
-		view.ResumeBlocked = append(view.ResumeBlocked, "a live pilot task is not resumed or retried")
+		// A live resume means further live model requests, so it needs the
+		// task's confirmation phrase with the decision. Shown here so that
+		// the operator knows before deciding; it does not block.
+		view.LiveResumeConfirmation = planPilotConfirmation(taskID)
+		if reason := s.planPilotResumeBlocked(ctx, taskID); reason != "" {
+			view.ResumeBlocked = append(view.ResumeBlocked, reason)
+		}
 	}
 	view.ResumeBlocked = append(view.ResumeBlocked, taskBlocked...)
 	view.ResumeAvailable = len(view.ResumeBlocked) == 0
@@ -489,10 +500,11 @@ func (s *Server) beginPlanOperatorDecision(w http.ResponseWriter, r *http.Reques
 		}
 		return nil, false
 	}
-	if s.planPilot != nil {
-		// Continuing a live task means further live model requests; the pilot
-		// is one confirmed start and nothing after it.
-		writeErr(w, 409, "a live pilot task is not resumed or retried; restart the panel to prepare a new pilot")
+	if s.planPilot != nil && want != "resume" {
+		// A live task can be resumed (with its confirmation phrase), nothing
+		// else: its single GET is claimed once and is never retried, and no
+		// other decision is offered for it.
+		writeErr(w, 409, "a live task can only be resumed; its single approved request is never retried")
 		return nil, false
 	}
 	why := strings.TrimSpace(justification)
@@ -512,6 +524,8 @@ func (s *Server) chatgptPlanOperatorResume(w http.ResponseWriter, r *http.Reques
 	var body struct {
 		Decision      string `json:"decision"`
 		Justification string `json:"justification"`
+		// Confirm is required for a live task: the task's confirmation phrase.
+		Confirm string `json:"confirm"`
 	}
 	if !decodePlanDecision(w, r, &body) {
 		return
@@ -520,12 +534,42 @@ func (s *Server) chatgptPlanOperatorResume(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	if s.planPilot != nil && body.Confirm != planPilotConfirmation(d.taskID) {
+		writeErr(w, 400, fmt.Sprintf("resuming a live task allows further live model requests to OpenAI on the connected ChatGPT plan; confirm with exactly %q", planPilotConfirmation(d.taskID)))
+		return
+	}
 	s.planOwned.decide.Lock()
 	defer s.planOwned.decide.Unlock()
 	runID, err := s.m.pg.ChatGPTPlanTaskOwner(r.Context(), d.taskID, d.actor)
 	if err != nil {
 		writeErr(w, 403, "Forbidden")
 		return
+	}
+	// A live task gets its production provider back from the owner's
+	// authenticated, confirmed request, exactly as at its start: consent,
+	// ownership, account and scopes are checked again, and the provider is
+	// handed over only inside the task's continuation journal. Nothing is
+	// bound for a task that is finished, is not a pilot, or whose account
+	// already has another live task in flight.
+	if s.planPilot != nil {
+		s.planPilotRT.mu.Lock()
+		defer s.planPilotRT.mu.Unlock()
+		if reason := s.planPilotResumeBlocked(r.Context(), d.taskID); reason != "" {
+			d.finish(w, 409, "blocked", reason, map[string]any{"report": PlanReconciliation{TaskID: d.taskID}})
+			return
+		}
+		if err := s.bindPlanPilot(r, runID, d.taskID); err != nil {
+			detail := "the live provider could not be bound: " + planModelErrorReason(err)
+			switch {
+			case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
+				detail = "consent for this task is revoked, expired, or belongs to another login session"
+			case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
+				detail = "another panel process owns the task: " + err.Error()
+			}
+			d.finish(w, 409, "blocked", detail, map[string]any{"report": PlanReconciliation{TaskID: d.taskID}})
+			return
+		}
+		log.Printf("[plan-pilot] task %d: live provider bound again for a resume decided by %s", d.taskID, d.actor)
 	}
 	// In plan validation mode the operator's authenticated request is what
 	// gives this process the task's guarded provider. Outside it there is none,

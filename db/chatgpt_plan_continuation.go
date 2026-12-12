@@ -820,3 +820,19 @@ const planIntentResumableSQL = `EXISTS (SELECT 1 FROM chatgpt_plan_sandbox_dispa
  AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.locktype='advisory' AND l.granted
    AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
    AND ((l.classid::bigint<<32) | l.objid::bigint)=((1345402693::bigint<<32) | j.task_id)))`
+
+// ChatGPTPlanCallApprovalUnrefused reports whether a stored tool call of a
+// guarded task has an approval request that is not a refusal: one that nobody
+// has decided yet, or one that a person allowed. Decisions made by the system
+// (a rule, a grant, a cancelled wait) are not counted, as in
+// ChatGPTPlanCallApproval.
+func (d *DB) ChatGPTPlanCallApprovalUnrefused(ctx context.Context, taskID int64, toolUseID string) (bool, error) {
+	if taskID <= 0 || toolUseID == "" {
+		return false, nil
+	}
+	var open bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM intercept_pending
+ WHERE task_id=($1::bigint)::text AND audit->>'tool_use_id'=$2 AND audit->>'correlation'='exact'
+ AND (status='pending' OR (status='allowed' AND COALESCE(decided_by,'') NOT IN ('system','rule','model'))))`, taskID, toolUseID).Scan(&open)
+	return open, err
+}

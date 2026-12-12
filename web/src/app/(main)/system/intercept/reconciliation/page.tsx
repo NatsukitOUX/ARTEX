@@ -172,13 +172,14 @@ function ModelBudget({ view, reload }: { view: RecoveryView; reload: () => Promi
 
 function Recovery({ view, pendingApprovals, reload }: { view: RecoveryView; pendingApprovals: number; reload: () => Promise<void> }) {
   const [justification, setJustification] = React.useState("");
+  const [phrase, setPhrase] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  const body = resumeRequest(view, justification);
+  const body = resumeRequest(view, justification, phrase);
   async function resume() {
     if (!body) return;
     setBusy(true); setError("");
-    try { await request(`/chatgpt-plan/tasks/${view.task_id}/recovery/resume`, body); setJustification(""); }
+    try { await request(`/chatgpt-plan/tasks/${view.task_id}/recovery/resume`, body); setJustification(""); setPhrase(""); }
     catch (e) { setError(e instanceof Error ? e.message : "Unable to resume"); }
     finally { setBusy(false); await reload(); }
   }
@@ -198,6 +199,9 @@ function Recovery({ view, pendingApprovals, reload }: { view: RecoveryView; pend
       <label className="block">Justification
         <textarea className="mt-1 block w-full rounded border p-2" maxLength={3000} value={justification} onChange={(e) => setJustification(e.target.value)} disabled={busy || !view.resume_available} />
       </label>
+      {view.live_resume_confirmation && <label className="block" data-live-resume>This is a live task: resuming it allows further model requests to OpenAI on the connected ChatGPT plan, within the task&apos;s remaining budget. To confirm, type: <code>{view.live_resume_confirmation}</code>
+        <input className="mt-1 block w-full rounded border p-2" autoComplete="off" value={phrase} onChange={(e) => setPhrase(e.target.value)} disabled={busy || !view.resume_available} />
+      </label>}
       <Button disabled={busy || !body} onClick={resume}>Resume guarded task</Button>
       {error && <p role="alert">{error}</p>}
     </div>

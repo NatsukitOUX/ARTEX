@@ -53,6 +53,11 @@ type Planner struct {
 	// again. nil = always retry. The host decides from its own records, never
 	// from model text, and the answer proves no goal.
 	emptyRoundFinal func(ctx context.Context, taskID int64) (bool, string)
+	// roundWithheld is asked before a planning round contacts the model. True
+	// ends the round as PlanContinue without a model request. nil = every
+	// round runs. A host with a fixed model request budget uses it when its
+	// own records show the planner has nothing to decide yet.
+	roundWithheld func(ctx context.Context, taskID int64) bool
 	// lessonsBlock is the raw RSI evidence block. Empty = off. Plan() frames it
 	// with a per-run data envelope (field=lessons) and appends it after the
 	// rendered system prompt. The server renders the text from outcome records.
@@ -74,6 +79,12 @@ func (p *Planner) SetRunTimeout(run time.Duration) { p.runTimeout = run }
 
 // SetEmptyRoundFinal lets the host end a task when a planning round finished
 // without new work and the host's own records show the objective delivered.
+// SetRoundWithheld lets the host skip a planning round, and its model request,
+// while its own records show there is nothing for the planner to decide.
+func (p *Planner) SetRoundWithheld(fn func(ctx context.Context, taskID int64) bool) {
+	p.roundWithheld = fn
+}
+
 func (p *Planner) SetEmptyRoundFinal(fn func(ctx context.Context, taskID int64) (bool, string)) {
 	p.emptyRoundFinal = fn
 }

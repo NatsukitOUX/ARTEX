@@ -101,10 +101,40 @@ func WithPlanLivePilot(cfg *PlanLivePilotConfig) Option {
 	return func(s *Server) { s.planPilot = cfg }
 }
 
+// planPilotState serializes the pilot's prepare, start and resume decisions
+// in this process. What is allowed is decided from the database, so it holds
+// across a restart: see planPilotAccountBusy.
 type planPilotState struct {
-	mu      sync.Mutex
-	taskID  int64
-	started bool
+	mu sync.Mutex
+	// prepared holds, per task this process prepared and has not started,
+	// the mark that tells other panel processes the preparer is still alive.
+	prepared map[int64]*db.ChatGPTPlanPilotPreparation
+}
+
+// planPilotAccountBusy reports why an account cannot take another live task
+// now, or "" when it can. One live task per account can be in flight: a
+// second one would share the account's requests and quota with the first.
+// With prepared set, a task that is prepared and still startable counts too,
+// so that tasks are not prepared in a pile. A held or finished task does not
+// count: it sends nothing until an operator decides.
+func (s *Server) planPilotAccountBusy(ctx context.Context, accountID, except int64, prepared bool) (string, error) {
+	inFlight, err := s.m.pg.ChatGPTPlanPilotTasksInFlight(ctx, accountID, except)
+	if err != nil {
+		return "", err
+	}
+	if len(inFlight) > 0 {
+		return fmt.Sprintf("live task %d of this ChatGPT account is still in flight; one live task per account runs at a time", inFlight[0]), nil
+	}
+	if prepared {
+		waiting, err := s.m.pg.ChatGPTPlanPilotTasksPrepared(ctx, accountID, except)
+		if err != nil {
+			return "", err
+		}
+		if len(waiting) > 0 {
+			return fmt.Sprintf("live task %d of this ChatGPT account is prepared and not started; start it or let its consent expire first", waiting[0]), nil
+		}
+	}
+	return "", nil
 }
 
 // planPilotToolAdmitted is the pilot's whole admission table. TodoWrite is the
@@ -375,8 +405,11 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 	st := &s.planPilotRT
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.taskID != 0 {
-		writeErr(w, 409, "this panel process has already prepared its one pilot task; restart the panel to prepare another")
+	if busy, err := s.planPilotAccountBusy(ctx, cred.ID, 0, true); err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	} else if busy != "" {
+		writeErr(w, 409, busy)
 		return
 	}
 	out, step, err := s.createGuardedSyntheticTask(r, actor, planSyntheticTask{
@@ -397,7 +430,25 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "pilot task not created: pilot record")
 		return
 	}
-	st.taskID = taskID
+	// While this process lives, no other panel process starts the task.
+	if mark, err := pg.HoldChatGPTPlanPilotPreparation(ctx, taskID); err != nil {
+		log.Printf("[plan-pilot] task %d: preparation mark not taken: %v", taskID, err)
+	} else {
+		if st.prepared == nil {
+			st.prepared = map[int64]*db.ChatGPTPlanPilotPreparation{}
+			// The marks end with the panel: released when it shuts down.
+			go func() {
+				<-s.ctx.Done()
+				st.mu.Lock()
+				defer st.mu.Unlock()
+				for id, m := range st.prepared {
+					m.Release()
+					delete(st.prepared, id)
+				}
+			}()
+		}
+		st.prepared[taskID] = mark
+	}
 	out["target_url"] = target
 	out["model"], out["max_model_requests"] = profile.Model, body.MaxModelRequests
 	out["endpoint"] = chatgptplan.OfficialEndpoints().Responses
@@ -446,14 +497,6 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 	st := &s.planPilotRT
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.taskID != taskID {
-		writeErr(w, 409, "this task is not the pilot task this panel process prepared")
-		return
-	}
-	if st.started {
-		writeErr(w, 409, "the pilot task was already started; a pilot task is started once")
-		return
-	}
 	s.planOwned.decide.Lock()
 	defer s.planOwned.decide.Unlock()
 	claimed, err := pg.ChatGPTPlanTaskHasClaims(r.Context(), taskID)
@@ -462,9 +505,38 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if claimed || held {
+	if claimed {
 		writeErr(w, 409, "the task has run before; a pilot task is started once")
 		return
+	}
+	// A task prepared by a panel process that is still running is started
+	// there. Only a task whose preparer is gone (a restart) is started here.
+	if st.prepared[taskID] == nil {
+		elsewhere, err := pg.ChatGPTPlanPilotPreparationHeld(r.Context(), taskID)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if elsewhere {
+			writeErr(w, 409, "this task was prepared by another panel process that is still running; start it there")
+			return
+		}
+	}
+	if held {
+		// Every guarded task is held when a panel starts. A task that was
+		// prepared by an earlier process and never started has sent nothing
+		// and run nothing: it can still be started, once, and the start then
+		// goes through the same reconciliation as a resume. A task held for
+		// any other reason has run before.
+		usage, err := pg.ChatGPTPlanModelUsageOf(r.Context(), taskID)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if usage.Requests != 0 {
+			writeErr(w, 409, "the task has run before; a pilot task is started once")
+			return
+		}
 	}
 	// The approved target, as recorded when the task was prepared, must still
 	// be this owner's, synthetic and unused.
@@ -481,13 +553,36 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "the recorded pilot target is not a synthetic http URL")
 		return
 	}
+	account, err := pg.ChatGPTPlanPilotAccount(r.Context(), taskID)
+	if err != nil || account == 0 {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if busy, err := s.planPilotAccountBusy(r.Context(), account, taskID, false); err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	} else if busy != "" {
+		writeErr(w, 409, busy)
+		return
+	}
 	if err := s.bindPlanPilot(r, runID, taskID); err != nil {
 		log.Printf("[plan-pilot] task %d: provider not bound: %v", taskID, err)
 		writeErr(w, 409, "the live provider could not be bound: "+planModelErrorReason(err))
 		return
 	}
-	st.started = true
-	s.engine.Run(s.ctx, task)
+	if held {
+		// Prepared before a restart: release the restart hold through the
+		// reconciliation (which finds nothing to reconcile) and let it run.
+		if _, err := s.resumeGuardedPlanTask(r, runID, taskID); err != nil {
+			log.Printf("[plan-pilot] task %d: not started after the restart: %v", taskID, err)
+			writeErr(w, 409, "the task prepared before the restart could not be started: "+planModelErrorReason(err))
+			return
+		}
+	} else {
+		s.engine.Run(s.ctx, task)
+	}
+	st.prepared[taskID].Release()
+	delete(st.prepared, taskID)
 	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, within the task's budget (ceiling %d)", taskID, actor, planPilotMaxModelRequests)
 	writeJSON(w, 200, map[string]any{"task_id": taskID, "started": true})
 }
@@ -547,6 +642,7 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	planner.SetFindingRecorder(s.taskAgentEvidenceStore(task.ID))
 	worker.SetFindingRecorder(s.taskAgentEvidenceStore(task.ID))
 	planner.SetEmptyRoundFinal(s.planPilotFinished)
+	planner.SetRoundWithheld(s.planPilotRoundWithheld)
 	vs := &s.planValidationRT
 	vs.mu.Lock()
 	if vs.agents == nil {
@@ -555,6 +651,52 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	vs.agents[id] = &planValidationAgents{pl: planner, wk: worker}
 	vs.mu.Unlock()
 	return nil
+}
+
+// planPilotResumeBlocked says why a live task cannot be resumed, from the
+// database, or "" when a resume may be attempted. It does not replace the
+// reconciliation of the resume itself.
+func (s *Server) planPilotResumeBlocked(ctx context.Context, taskID int64) string {
+	pg := s.m.pg
+	pilot, err := pg.ChatGPTPlanPilotTaskOf(ctx, taskID)
+	if err != nil {
+		return "the pilot record could not be read"
+	}
+	if pilot == nil {
+		return "this task is not a live pilot task; this panel runs only those"
+	}
+	stored, err := pg.GetTask(taskID)
+	if err != nil || stored == nil {
+		return "the task could not be read"
+	}
+	if db.IsTerminal(stored.Status) {
+		return "the task is finished (" + stored.Status + "); a finished task is not run again"
+	}
+	started, err := pg.ChatGPTPlanTaskHasClaims(ctx, taskID)
+	if err != nil {
+		return "the task's start record could not be read"
+	}
+	if !started {
+		return "the task was never started; start it with the pilot start request instead of resuming it"
+	}
+	// A live task's budget is never extended, so a task that has used it up
+	// would stop again before asking the model anything.
+	usage, err := pg.ChatGPTPlanModelUsageOf(ctx, taskID)
+	if err != nil {
+		return "the task's model request usage could not be read"
+	}
+	if usage.Exhausted {
+		return fmt.Sprintf("the task has used its model request budget (%d of %d); a live task's budget is not extended", usage.Requests, usage.Limit)
+	}
+	account, err := pg.ChatGPTPlanPilotAccount(ctx, taskID)
+	if err != nil || account == 0 {
+		return "the task's account could not be read"
+	}
+	busy, err := s.planPilotAccountBusy(ctx, account, taskID, false)
+	if err != nil {
+		return "the account's other live tasks could not be read"
+	}
+	return busy
 }
 
 // planPilotFinished decides whether a pilot task is over when its planner
@@ -580,6 +722,20 @@ func (s *Server) planPilotFinished(ctx context.Context, taskID int64) (bool, str
 		return false, ""
 	}
 	return true, planPilotFinishedReason
+}
+
+// planPilotRoundWithheld keeps the pilot's planner from asking the model while
+// the task's intent is waiting for a worker or being worked. The planner has
+// nothing to decide then, and the round would spend one of the task's few
+// model requests: after a restart the engine wakes the planner once, with the
+// intent still in flight. Decided from the exploration records only.
+func (s *Server) planPilotRoundWithheld(ctx context.Context, taskID int64) bool {
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t.Store == nil {
+		return false
+	}
+	snap, err := t.Store.PlanningSnapshot(ctx)
+	return err == nil && (snap.Ready > 0 || snap.Running > 0)
 }
 
 // planModelErrorReason describes a failed model request for the hold record

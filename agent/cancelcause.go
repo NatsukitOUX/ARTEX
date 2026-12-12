@@ -25,6 +25,11 @@ func Causef(code, short, format string, args ...any) *AbortCause {
 	return &AbortCause{Code: code, Short: short, Text: fmt.Sprintf(format, args...)}
 }
 
+// ProcessShutdown reports whether this cause means the panel process is
+// stopping, rather than the work being cancelled. A suspended guarded call
+// keeps its approval request across such a stop.
+func (c *AbortCause) ProcessShutdown() bool { return c != nil && c.Code == AbortShutdown.Code }
+
 var (
 	// Task-level execution context.
 	AbortPausedByUser = cause("paused_by_user", "The user paused the task",

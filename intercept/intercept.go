@@ -1293,8 +1293,7 @@ func (i *Interceptor) awaitDecision(ctx context.Context, pendingID int64, dec De
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled", "system")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+			i.settleCancelled(ctx, pendingID, audit)
 			return false
 		}
 	}
@@ -1324,10 +1323,30 @@ func (i *Interceptor) awaitDecision(ctx context.Context, pendingID int64, dec De
 		}
 		return allowed
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled", "system")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+		i.settleCancelled(ctx, pendingID, audit)
 		return false
 	}
+}
+
+// processShutdown is implemented by a cancel cause that means the panel
+// process is stopping (agent.AbortShutdown), as opposed to the work itself
+// being cancelled.
+type processShutdown interface{ ProcessShutdown() bool }
+
+// settleCancelled records what a cancelled wait means for its request. Work
+// that was cancelled gave up its call, so the request is denied. A guarded
+// Plan call interrupted by a panel shutdown is different: the call is
+// suspended, not abandoned, and continues after the restart on this same
+// request (see HandleAsk). Its request therefore stays pending, exactly as it
+// does when the process is killed: the decision remains a human's, and the
+// shutdown decides nothing. The call does not run now in either case.
+func (i *Interceptor) settleCancelled(ctx context.Context, pendingID int64, audit *db.InterceptAudit) {
+	var stop processShutdown
+	if approvalResume(ctx) && errors.As(context.Cause(ctx), &stop) && stop.ProcessShutdown() {
+		return
+	}
+	_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled", "system")
+	_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
 }
 
 var ErrAlreadyDecided = errors.New("approval already decided or does not exist; please refresh the list")

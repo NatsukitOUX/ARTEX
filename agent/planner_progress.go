@@ -136,6 +136,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if err := ctx.Err(); err != nil {
 		return PlanContinue, "", err
 	}
+	if p.roundWithheld != nil && p.roundWithheld(ctx, taskID) {
+		// The host has nothing for the planner to decide: no model request.
+		return PlanContinue, "", nil
+	}
 	budgetRound := budgetRoundFrom(ctx)
 	if budgetRound.Meter != nil {
 		defer budgetRound.Meter.Finish()

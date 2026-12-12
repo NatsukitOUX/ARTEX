@@ -172,6 +172,62 @@ type pilotFixture struct {
 	cred    *db.ChatGPTPlanCredential
 	profile *db.ChatGPTPlanModelProfile
 	backend sandbox.Backend
+	// What a second panel process on the same database, data directory,
+	// runner and mock endpoints needs (see restart).
+	root, runnerURL, planRouteURL, oauthURL string
+	cancel                                  context.CancelFunc
+	shutdown                                context.CancelCauseFunc
+}
+
+// boot starts a panel (manager already set) in live pilot mode on the
+// fixture's database, data directory, runner and mock endpoints.
+func (f *pilotFixture) boot() {
+	t := f.t
+	t.Helper()
+	ctx, shutdown := context.WithCancelCause(context.Background())
+	f.shutdown = shutdown
+	f.cancel = func() { shutdown(context.Canceled) }
+	f.s = New(ctx, f.m, t.TempDir(), f.root, t.TempDir(), WithSandbox(sandbox.NewClient(f.runnerURL, "phase19-runner-token"), sandbox.ModeRequired), WithPlanLivePilot(&PlanLivePilotConfig{}))
+	if f.s.planPilot == nil {
+		t.Fatal("pilot mode did not come on")
+	}
+	f.s.applyPasswordVersion(1)
+	f.s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Issuer: "https://auth.example", Token: f.oauthURL + "/token"}, HTTP: &http.Client{Timeout: 10 * time.Second}}
+	target, _ := url.Parse(f.planRouteURL)
+	f.s.planPilotHTTP = &http.Client{Transport: pilotTransport{m: f.mock, target: target}}
+	var err error
+	if f.token, err = signJWTVersion(f.s.jwtKey, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// restart stops the panel and starts a new one on the same database and data
+// directory: a new manager, engine, process identity and login session, with
+// no provider, agents or approvals in memory. The runner, the sandbox backend
+// and the mock endpoints keep running, as they would across a panel restart.
+// It is the panel's orderly shutdown (cmd/artex: cancel with AbortShutdown,
+// then drain), not a kill: the kill at each checkpoint of a tool call is the
+// Phase 17E child-process harness, on the loopback provider.
+func (f *pilotFixture) restart() {
+	f.t.Helper()
+	f.shutdown(agent.AbortShutdown)
+	drain, done := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := f.s.Wait(drain); err != nil {
+		f.t.Fatalf("the panel did not drain: %v", err)
+	}
+	done()
+	f.s.archiveWG.Wait()
+	<-f.s.side.done
+	f.m.Close()
+	m, err := NewManager(f.root, "127.0.0.1:0")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := m.SetWorkers(1); err != nil {
+		f.t.Fatal(err)
+	}
+	f.m = m
+	f.boot()
 }
 
 func (f *pilotFixture) do(method, path, body, bearer string) *httptest.ResponseRecorder {
@@ -221,12 +277,13 @@ func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotR
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
-	t.Cleanup(func() { m.pg.SetBool(settingAgentTrafficBinding, false) })
+	var f *pilotFixture
+	t.Cleanup(func() { f.m.Close() })
+	t.Cleanup(func() { f.m.pg.SetBool(settingAgentTrafficBinding, false) })
 	if err := m.SetWorkers(1); err != nil {
 		t.Fatal(err)
 	}
-	f := &pilotFixture{t: t, m: m, mock: &pilotMock{t: t, handler: handler}}
+	f = &pilotFixture{t: t, m: m, mock: &pilotMock{t: t, handler: handler}, root: root}
 	if podman {
 		f.backend = sandbox.NewDockerBackend(sandbox.DockerConfig{
 			SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkerImage: sandbox.DefaultWorkerImage,
@@ -287,7 +344,6 @@ func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotR
 	}))
 	t.Cleanup(oauth.Close)
 
-	ctx, cancel := context.WithCancel(context.Background())
 	oldSetupOut := setupTokenOut
 	setupTokenOut = io.Discard
 	t.Cleanup(func() { setupTokenOut = oldSetupOut })
@@ -298,26 +354,17 @@ func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotR
 		agent.SetToolResolve(previousResolve)
 		agent.SetWebFetchWithheld(nil)
 	})
-	f.s = New(ctx, m, t.TempDir(), root, t.TempDir(), WithSandbox(sandbox.NewClient(runnerHTTP.URL, "phase19-runner-token"), sandbox.ModeRequired), WithPlanLivePilot(&PlanLivePilotConfig{}))
+	f.runnerURL, f.planRouteURL, f.oauthURL = runnerHTTP.URL, planRoute.URL, oauth.URL
+	f.boot()
 	t.Cleanup(func() {
-		stopTestServer(t, f.s, cancel)
-		for _, task := range m.List() {
+		stopTestServer(t, f.s, f.cancel)
+		for _, task := range f.m.List() {
 			if f.backend != nil {
 				_ = f.backend.Delete(context.Background(), task.ID)
 			}
-			_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
+			_, _ = f.m.DeleteTask(task.ID, DeleteTaskOptions{})
 		}
 	})
-	if f.s.planPilot == nil {
-		t.Fatal("pilot mode did not come on")
-	}
-	f.s.applyPasswordVersion(1)
-	f.s.planClient = &chatgptplan.Client{Endpoints: chatgptplan.Endpoints{Issuer: "https://auth.example", Token: oauth.URL + "/token"}, HTTP: &http.Client{Timeout: 10 * time.Second}}
-	target, _ := url.Parse(planRoute.URL)
-	f.s.planPilotHTTP = &http.Client{Transport: pilotTransport{m: f.mock, target: target}}
-	if f.token, err = signJWTVersion(f.s.jwtKey, 1); err != nil {
-		t.Fatal(err)
-	}
 	f.cred, f.profile = f.credential("ARTEX", pilotScopes, "oauth-access-1")
 	return f
 }
@@ -550,7 +597,8 @@ func TestPhase19PilotPreparationSendsNothingAndChecksTheAccount(t *testing.T) {
 		t.Fatalf("the pilot model is a selectable profile: %d %v", selectable, err)
 	}
 	// Another panel process in pilot mode did not prepare this task and does
-	// not start it, even for its owner with the right phrase.
+	// not start it while the preparing process is running, even for its owner
+	// with the right phrase. (After the preparer is gone it can: Phase 20B.)
 	other := newPilotFixture(t, false, func(_ int, _ pilotRequest, w http.ResponseWriter) { pilotSSE(w, pilotCompleted) })
 	if w := other.do("POST", startPath, fmt.Sprintf(`{"confirm":%q}`, p.Confirm), other.token); w.Code != 409 {
 		t.Fatalf("start in a panel process that did not prepare the task: %d %s", w.Code, w.Body.String())
@@ -591,18 +639,25 @@ func TestPhase19PilotUsageLimitHoldsTheTask(t *testing.T) {
 		t.Fatalf("bearer %q", got)
 	}
 	view, raw := f.recovery(p.ID)
-	if view.ModelUsage.Requests != 1 || view.ModelUsage.Limit != 3 || view.ResumeAvailable {
+	if view.ModelUsage.Requests != 1 || view.ModelUsage.Limit != 3 || !view.ResumeAvailable {
 		t.Fatalf("recovery view: %s", raw)
 	}
-	for path, body := range map[string]string{
-		"resume": `{"decision":"resume","justification":"try again"}`,
-		"retry":  `{"decision":"retry","response_id":1,"tool_use_id":"x","justification":"try again","acknowledge_duplicate_effect":true,"consent":true,"review_digest":"x"}`,
-		"budget": `{"consent":true,"add_requests":10,"justification":"more"}`,
+	// Since Phase 20B the owner can resume a held live task, but only with
+	// the confirmation phrase; retry and a larger budget stay refused. The
+	// resume itself is exercised in the Phase 20B tests.
+	for path, c := range map[string]struct {
+		body string
+		code int
+	}{
+		"resume": {`{"decision":"resume","justification":"try again"}`, 400},
+		"retry":  {`{"decision":"retry","response_id":1,"tool_use_id":"x","justification":"try again","acknowledge_duplicate_effect":true,"consent":true,"review_digest":"x"}`, 409},
+		"budget": {`{"consent":true,"add_requests":10,"justification":"more"}`, 409},
 	} {
-		if w := f.do("POST", fmt.Sprintf("/api/chatgpt-plan/tasks/%d/recovery/%s", p.ID, path), body, f.token); w.Code != 409 {
-			t.Errorf("%s on a pilot task: %d %s", path, w.Code, w.Body.String())
+		if w := f.do("POST", fmt.Sprintf("/api/chatgpt-plan/tasks/%d/recovery/%s", p.ID, path), c.body, f.token); w.Code != c.code {
+			t.Errorf("%s on a pilot task: %d %s, want %d", path, w.Code, w.Body.String(), c.code)
 		}
 	}
+	f.settle(1)
 	if w := f.do("POST", fmt.Sprintf("/api/chatgpt-plan/pilot/tasks/%d/start", p.ID), fmt.Sprintf(`{"confirm":%q}`, p.Confirm), f.token); w.Code != 409 {
 		t.Fatalf("second start: %d %s", w.Code, w.Body.String())
 	}
@@ -832,13 +887,18 @@ func TestPhase19PilotEndToEndPodman(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("captured exchanges=%v err=%v", rows, err)
 	}
-	// Nothing continues the pilot.
-	for path, body := range map[string]string{
-		"resume": `{"decision":"resume","justification":"continue"}`,
-		"budget": `{"consent":true,"add_requests":3,"justification":"more"}`,
+	// Nothing continues a pilot whose budget is used up: a resume needs the
+	// phrase (400 without it) and is refused with it; the budget is not raised.
+	for path, c := range map[string]struct {
+		body string
+		code int
+	}{
+		"resume":                 {`{"decision":"resume","justification":"continue"}`, 400},
+		"resume with the phrase": {fmt.Sprintf(`{"decision":"resume","justification":"continue","confirm":%q}`, p.Confirm), 409},
+		"budget":                 {`{"consent":true,"add_requests":3,"justification":"more"}`, 409},
 	} {
-		if w := f.do("POST", fmt.Sprintf("/api/chatgpt-plan/tasks/%d/recovery/%s", p.ID, path), body, f.token); w.Code != 409 {
-			t.Errorf("%s on the pilot task: %d %s", path, w.Code, w.Body.String())
+		if w := f.do("POST", fmt.Sprintf("/api/chatgpt-plan/tasks/%d/recovery/%s", p.ID, strings.Fields(path)[0]), c.body, f.token); w.Code != c.code {
+			t.Errorf("%s on the pilot task: %d %s, want %d", path, w.Code, w.Body.String(), c.code)
 		}
 	}
 	f.settle(3)

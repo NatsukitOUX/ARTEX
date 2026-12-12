@@ -103,3 +103,26 @@ func TestPlanOutcomeNames(t *testing.T) {
 		t.Fatalf("the workflow cancel cause does not say what it does not prove: %q", AbortWorkflowComplete.Text)
 	}
 }
+
+// A host can withhold a planning round while its records show the planner has
+// nothing to decide: the model is not asked, and nothing is concluded.
+func TestPlanRoundWithheldAsksNoModel(t *testing.T) {
+	provider := &progressProbeProvider{response: func(int, llm.CompletionRequest) (llm.Message, string, error) {
+		return progressText("Nothing further to dispatch."), "end_turn", nil
+	}}
+	p, s, id := progressFixture(t, provider)
+	withheld := true
+	p.SetRoundWithheld(func(context.Context, int64) bool { return withheld })
+	outcome, reason, err := p.Plan(t.Context(), id, nil, s, "Produce the missing comparison", nil, nil, func(db.Activity) {})
+	if outcome != PlanContinue || err != nil || reason != "" || provider.calls != 0 {
+		t.Fatalf("withheld round: outcome=%q reason=%q err=%v model requests=%d", outcome, reason, err, provider.calls)
+	}
+	if open, herr := s.HasOpenGoal(); herr != nil || !open {
+		t.Fatalf("a withheld round closed a goal: open=%v err=%v", open, herr)
+	}
+	withheld = false
+	_, _, _ = p.Plan(t.Context(), id, nil, s, "Produce the missing comparison", nil, nil, func(db.Activity) {})
+	if provider.calls == 0 {
+		t.Fatal("the model was not asked once the round was no longer withheld")
+	}
+}
