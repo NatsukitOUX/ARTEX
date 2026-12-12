@@ -1069,3 +1069,55 @@ What it shows about the design:
 
 Not validated live: a failed request, the 401 resend, a kill at any other
 point, expired consent, a `workflow_complete` ending on 20C binaries.
+
+## 20C confirmation run (task 9, 2026-12-12 UTC)
+
+Authorized by the owner ("yes i want the last confirmation"; for the daily
+limit "Raise for this run only"; procedure "Straight through"). One change
+outside ARTEX: the fixture file's body is now `PILOT_FIXTURE_BODY_7F3A`
+(the earlier file is kept in `evidence/task8`). Binaries `e1097650`,
+budget 5, no kill. Database backed up first
+(`backup/artex_pilot19c-before-task9-20261213-0023.sql.gz`). Local times.
+
+| Time | Step | Result |
+|---|---|---|
+| 00:23 | Panel started with `from=10/20,to=28/28` | Stored limits `raised` 10/20 → 28/28; 5 left |
+| 00:23:35 | Task 9 prepared | 201, nothing sent |
+| 00:23:50 | Start with the phrase | 200 |
+| 00:23:52–58 | Requests 1–3 | Accepted; approval #14 pending; target not contacted |
+| 00:25:14 | Owner allowed approval #14 in the panel | Decided by `human` |
+| 00:25:19 | GET | One line in the target log, 200 |
+| 00:25:19–22 | Requests 4 (worker) and 5 (planner) | Accepted; the planner added no work |
+| 00:25:28 | Completion | **`done`, `end_reason=workflow_complete`**, "workflow completed; security goal remains unverified" |
+| 00:26:05 | Panel stopped with SIGTERM | Exit in 0.3 s, no shutdown error |
+| 00:26 | Panel started with the defaults | Stored limits `lowered` 28/28 → 10/20; 28 used on the UTC day, 0 left |
+| 00:27 | Panel, runner and target stopped | Ports closed |
+
+Final records: 5 requests of 5, none failed, 5 ledger rows, 5 response
+shapes; one admission, one dispatch, one completed `fixture_http_get`, one
+GET at the target; goal 26 open; intent 27 done, no further intent; no
+findings; not held; a resume is refused ("a finished task is not run
+again"). 29 live model requests in total, 28 on UTC 2026-12-12. The
+ceiling history holds five entries: declared 10/20, raised 23/23, lowered
+10/20, raised 28/28, lowered 10/20.
+
+Evidence: `~/artex-pilot-19c/evidence/task9` (24 files, manifest, no
+credential rows, no token-like string). Container kept as
+`pilot19c-task9-worker`. The launcher with the raise variable was deleted.
+
+This is the clean completion that task 8 did not reach, on the 20C
+binaries, and it supports the reading of task 8: with a neutral body the
+planner ended the work.
+
+### Lost: the stopped container of task 8
+
+`pilot19c-task8-worker` no longer exists. When the stack was started for
+task 9, task 8 was an unfinished, held task, and its sandbox was cleaned up
+by label (`artex.task=8`), which the rename does not change (runner log,
+00:23:30). Its `podman inspect` and logs had been captured in
+`evidence/task8` before; the workspace, audit files, transcripts and
+database records are intact. The containers of the finished tasks 6, 7 and
+9 are still there. Renaming protects a kept container from the test
+suites' cleanup by name, and not from the runner's cleanup of an
+unfinished task: capture first, as was done, and do not count on the
+container.
