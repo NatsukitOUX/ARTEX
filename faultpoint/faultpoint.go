@@ -27,6 +27,24 @@ const (
 	PlanToolCompleted = "plan.tool.completed"
 )
 
+// Checkpoints of a guarded model request and of the operator's resume. They
+// are for the test harness only: Known does not list them, so the panel's
+// plan validation mode cannot be told to stop at one.
+const (
+	// PlanModelReserved: a model request is counted (budget, daily limits,
+	// ledger) and has not been sent. detail is the task id.
+	PlanModelReserved = "plan.model.reserved"
+	// PlanModelResend: a request was answered 401 and closed in the ledger;
+	// the second request is not reserved yet. detail is the task id.
+	PlanModelResend = "plan.model.resend"
+	// PlanResumeClaimed: this process owns the task for a resume; nothing is
+	// reconciled yet. detail is the task id.
+	PlanResumeClaimed = "plan.resume.claimed"
+	// PlanResumeHoldReleased: the calls are reconciled and the restart hold
+	// is released; the task is not started yet. detail is the task id.
+	PlanResumeHoldReleased = "plan.resume.hold_released"
+)
+
 var handler atomic.Pointer[func(name, detail string)]
 
 // Set installs h for the rest of the process. Tests only.

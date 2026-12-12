@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -340,6 +341,22 @@ func (d *DB) ChatGPTPlanEffectiveLimits(ctx context.Context, configured ChatGPTP
 // is set, which is the operator's deliberate decision and replaces the
 // ceiling with exactly these limits. Every change is in the history.
 func (d *DB) DeclareChatGPTPlanLimits(ctx context.Context, limits ChatGPTPlanRequestLimits, instance uuid.UUID, raise bool) (ChatGPTPlanRequestLimits, error) {
+	return d.DeclareChatGPTPlanLimitsFrom(ctx, limits, instance, raise, nil)
+}
+
+// ErrChatGPTPlanCeilingRaiseStale: a raise named stored limits that are no
+// longer the stored ones. Nothing was raised.
+var ErrChatGPTPlanCeilingRaiseStale = errors.New("the stored daily limits are not the ones the raise was written for")
+
+// DeclareChatGPTPlanLimitsFrom is DeclareChatGPTPlanLimits with a raise that
+// is bound to the ceiling it was decided against. With from set, the raise
+// happens only if the stored ceiling is exactly *from. If the ceiling is
+// already the requested one there is nothing to do. Otherwise (another panel
+// changed it since, or the acknowledgement was left in place from an earlier
+// raise) the ceiling is not raised: the declaration counts as an ordinary
+// one, and ErrChatGPTPlanCeilingRaiseStale is returned with the ceiling in
+// force.
+func (d *DB) DeclareChatGPTPlanLimitsFrom(ctx context.Context, limits ChatGPTPlanRequestLimits, instance uuid.UUID, raise bool, from *ChatGPTPlanRequestLimits) (ChatGPTPlanRequestLimits, error) {
 	if limits.AccountPerDay < 1 || limits.AccountPerDay > 100000 || limits.SystemPerDay < 1 || limits.SystemPerDay > 100000 {
 		return ChatGPTPlanRequestLimits{}, errors.New("daily limits must be between 1 and 100000")
 	}
@@ -368,6 +385,10 @@ func (d *DB) DeclareChatGPTPlanLimits(ctx context.Context, limits ChatGPTPlanReq
 	case err != nil:
 		return ChatGPTPlanRequestLimits{}, err
 	}
+	stale := false
+	if raise && from != nil && old != *from && old != limits {
+		raise, stale = false, true
+	}
 	if raise {
 		action = "raised"
 		if _, err := tx.ExecContext(ctx, `SET LOCAL artex.plan_ceiling_raise = 'on'`); err != nil {
@@ -377,8 +398,17 @@ func (d *DB) DeclareChatGPTPlanLimits(ctx context.Context, limits ChatGPTPlanReq
 		action = "lowered"
 		next = ChatGPTPlanRequestLimits{AccountPerDay: min(old.AccountPerDay, limits.AccountPerDay), SystemPerDay: min(old.SystemPerDay, limits.SystemPerDay)}
 	}
+	done := func(l ChatGPTPlanRequestLimits) (ChatGPTPlanRequestLimits, error) {
+		if err := tx.Commit(); err != nil {
+			return ChatGPTPlanRequestLimits{}, err
+		}
+		if stale {
+			return l, ErrChatGPTPlanCeilingRaiseStale
+		}
+		return l, nil
+	}
 	if next == old {
-		return old, tx.Commit()
+		return done(old)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE chatgpt_plan_usage_ceiling SET account_per_day=$1, system_per_day=$2, updated_at=now()`, next.AccountPerDay, next.SystemPerDay); err != nil {
 		return ChatGPTPlanRequestLimits{}, err
@@ -387,5 +417,39 @@ func (d *DB) DeclareChatGPTPlanLimits(ctx context.Context, limits ChatGPTPlanReq
  VALUES($1,$2,$3,$4,$5,$6)`, action, next.AccountPerDay, next.SystemPerDay, old.AccountPerDay, old.SystemPerDay, instance); err != nil {
 		return ChatGPTPlanRequestLimits{}, err
 	}
-	return next, tx.Commit()
+	return done(next)
+}
+
+// ChatGPTPlanCeilingChange is one entry of the daily limits' history.
+type ChatGPTPlanCeilingChange struct {
+	Action          string    `json:"action"`
+	AccountPerDay   int       `json:"account_per_day"`
+	SystemPerDay    int       `json:"system_per_day"`
+	PreviousAccount *int      `json:"previous_account_per_day,omitempty"`
+	PreviousSystem  *int      `json:"previous_system_per_day,omitempty"`
+	Instance        uuid.UUID `json:"panel_instance"`
+	RecordedAt      time.Time `json:"recorded_at"`
+}
+
+// ChatGPTPlanCeilingHistory returns the most recent changes of the stored
+// daily limits, newest first.
+func (d *DB) ChatGPTPlanCeilingHistory(ctx context.Context, limit int) ([]ChatGPTPlanCeilingChange, error) {
+	if limit < 1 || limit > 200 {
+		limit = 20
+	}
+	rows, err := d.QueryContext(ctx, `SELECT action, account_per_day, system_per_day, previous_account_per_day, previous_system_per_day, instance, recorded_at
+ FROM chatgpt_plan_usage_ceiling_history ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ChatGPTPlanCeilingChange{}
+	for rows.Next() {
+		var c ChatGPTPlanCeilingChange
+		if err := rows.Scan(&c.Action, &c.AccountPerDay, &c.SystemPerDay, &c.PreviousAccount, &c.PreviousSystem, &c.Instance, &c.RecordedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }

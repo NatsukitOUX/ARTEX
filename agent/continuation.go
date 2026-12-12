@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -472,11 +473,13 @@ func CountResend(ctx context.Context, failedAs string) error {
 	}
 	cancel()
 	call.id = 0
+	faultpoint.Hit(faultpoint.PlanModelResend, strconv.FormatInt(c.TaskID, 10))
 	id, reason, err := c.reserve(ctx, call.session, call.attempt+1)
 	if err != nil {
 		return &ResendRefusedError{Reason: reason, Err: err}
 	}
 	call.id, call.attempt, call.resends = id, call.attempt+1, call.resends+1
+	faultpoint.Hit(faultpoint.PlanModelReserved, strconv.FormatInt(c.TaskID, 10))
 	return nil
 }
 
@@ -493,6 +496,7 @@ func (p *continuationProvider) metered(ctx context.Context, session string, ask 
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		call := &meteredCall{c: c, session: session, id: id, attempt: attempt}
+		faultpoint.Hit(faultpoint.PlanModelReserved, strconv.FormatInt(c.TaskID, 10))
 		msg, stop, usage, askErr := ask(context.WithValue(ctx, meteredCallKey{}, call))
 		// A resend inside the call was counted as a request of its own.
 		id, attempt = call.id, call.attempt

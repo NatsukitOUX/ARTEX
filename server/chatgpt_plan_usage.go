@@ -60,6 +60,11 @@ func (s *Server) chatgptPlanUsage(w http.ResponseWriter, r *http.Request) {
 			"day":                               "UTC",
 			"note":                              "ARTEX's own limits, not those of a ChatGPT subscription",
 		}
+		// Who changed the stored limits, and from what: the audit trail of
+		// every lowering and every deliberate raise.
+		if changes, err := pg.ChatGPTPlanCeilingHistory(r.Context(), 20); err == nil {
+			out["limit_changes"] = changes
+		}
 		out["remaining_today"] = map[string]any{"accounts": remaining, "system": max(limits.SystemPerDay-ledger.Today.System, 0)}
 	}
 	w.Header().Set("Cache-Control", "no-store")

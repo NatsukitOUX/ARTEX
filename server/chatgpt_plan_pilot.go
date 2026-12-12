@@ -90,10 +90,38 @@ type PlanLivePilotConfig struct {
 	// panel can only lower the ceiling. It is the operator's deliberate
 	// decision and is recorded.
 	RaiseDailyLimits bool
+	// RaiseFrom binds the raise to the stored limits it was decided
+	// against: it happens only while those are still the stored ones. The
+	// environment always sets it; only a test leaves it nil.
+	RaiseFrom *db.ChatGPTPlanRequestLimits
 }
 
-// PlanDailyLimitsRaiseAck is the value of ARTEX_PLAN_DAILY_LIMITS_RAISE.
-const PlanDailyLimitsRaiseAck = "raise-the-stored-daily-limits"
+// parsePlanLimitsRaise reads ARTEX_PLAN_DAILY_LIMITS_RAISE:
+//
+//	from=<account>/<system>,to=<account>/<system>
+//
+// "from" is the stored limits the operator is raising, "to" the limits this
+// panel is configured with. Naming both makes the raise a decision about one
+// known state: it cannot be repeated by a restart with the variable left in
+// place, and it does not undo a limit another panel lowered in the meantime.
+func parsePlanLimitsRaise(raw string, configured db.ChatGPTPlanRequestLimits) (*db.ChatGPTPlanRequestLimits, error) {
+	bad := errors.New(`ARTEX_PLAN_DAILY_LIMITS_RAISE must be "from=<account>/<system>,to=<account>/<system>" or unset: from is the stored daily limits, to is exactly the limits this panel is configured with`)
+	var from, to db.ChatGPTPlanRequestLimits
+	if n, err := fmt.Sscanf(raw, "from=%d/%d,to=%d/%d", &from.AccountPerDay, &from.SystemPerDay, &to.AccountPerDay, &to.SystemPerDay); err != nil || n != 4 ||
+		raw != fmt.Sprintf("from=%d/%d,to=%d/%d", from.AccountPerDay, from.SystemPerDay, to.AccountPerDay, to.SystemPerDay) {
+		return nil, bad
+	}
+	for _, v := range []int{from.AccountPerDay, from.SystemPerDay, to.AccountPerDay, to.SystemPerDay} {
+		if v < 1 || v > maxPlanDailyRequests {
+			return nil, bad
+		}
+	}
+	if to != configured {
+		return nil, fmt.Errorf("ARTEX_PLAN_DAILY_LIMITS_RAISE names to=%d/%d, and this panel is configured with %d/%d (ARTEX_PLAN_ACCOUNT_DAILY_REQUESTS / ARTEX_PLAN_SYSTEM_DAILY_REQUESTS or the defaults)",
+			to.AccountPerDay, to.SystemPerDay, configured.AccountPerDay, configured.SystemPerDay)
+	}
+	return &from, nil
+}
 
 // ARTEX's own development limits on live model requests. They are not, and
 // do not assume anything about, the limits of a ChatGPT subscription.
@@ -166,12 +194,12 @@ func PlanLivePilotFromEnv(getenv func(string) string, sandboxMode string) (*Plan
 	if cfg.SystemDailyRequests, err = planLimitFromEnv(getenv, "ARTEX_PLAN_SYSTEM_DAILY_REQUESTS", maxPlanDailyRequests); err != nil {
 		return nil, err
 	}
-	switch raise := getenv("ARTEX_PLAN_DAILY_LIMITS_RAISE"); raise {
-	case "":
-	case PlanDailyLimitsRaiseAck:
-		cfg.RaiseDailyLimits = true
-	default:
-		return nil, fmt.Errorf("ARTEX_PLAN_DAILY_LIMITS_RAISE must be %q or unset", PlanDailyLimitsRaiseAck)
+	if raise := getenv("ARTEX_PLAN_DAILY_LIMITS_RAISE"); raise != "" {
+		from, err := parsePlanLimitsRaise(raise, cfg.requestLimits())
+		if err != nil {
+			return nil, err
+		}
+		cfg.RaiseDailyLimits, cfg.RaiseFrom = true, from
 	}
 	return cfg, nil
 }
@@ -384,7 +412,16 @@ func (s *Server) initPlanLivePilot() {
 		s.planPilot = nil
 		return
 	}
-	ceiling, err := s.m.pg.DeclareChatGPTPlanLimits(s.ctx, configured, uuid.New(), s.planPilot.RaiseDailyLimits)
+	ceiling, err := s.m.pg.DeclareChatGPTPlanLimitsFrom(s.ctx, configured, uuid.New(), s.planPilot.RaiseDailyLimits, s.planPilot.RaiseFrom)
+	if errors.Is(err, db.ErrChatGPTPlanCeilingRaiseStale) {
+		// Not raised. The panel runs under the stored limits.
+		slog.Error("[plan-pilot] ARTEX_PLAN_DAILY_LIMITS_RAISE was NOT applied: the stored daily limits are not the ones it names as \"from\". Read the current limits and decide again.",
+			"named_from_account", s.planPilot.RaiseFrom.AccountPerDay, "named_from_system", s.planPilot.RaiseFrom.SystemPerDay, "stored_account", ceiling.AccountPerDay, "stored_system", ceiling.SystemPerDay)
+		err = nil
+	} else if err == nil && s.planPilot.RaiseDailyLimits && s.planPilot.RaiseFrom != nil && ceiling == configured && *s.planPilot.RaiseFrom != configured {
+		slog.Warn("[plan-pilot] the stored daily limits are the ones ARTEX_PLAN_DAILY_LIMITS_RAISE names as \"to\" (raised now or earlier; see chatgpt_plan_usage_ceiling_history). Remove the variable.",
+			"account_daily_requests", ceiling.AccountPerDay, "system_daily_requests", ceiling.SystemPerDay)
+	}
 	if err != nil {
 		slog.Error("[plan-pilot] the daily limits could not be recorded; live pilot mode is NOT enabled", "err", err)
 		s.planPilot = nil

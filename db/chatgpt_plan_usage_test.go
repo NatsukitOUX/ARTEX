@@ -374,8 +374,56 @@ func TestPlanDailyCeilingBindsPanelsWithConflictingLimits(t *testing.T) {
 	if got := declare(lim(2, 9), true); got != lim(2, 9) {
 		t.Fatalf("raise to lower numbers: %+v", got)
 	}
+	// Ten panels raise at once, each with its own target, all written for
+	// the stored 2/9. One raise happens; the others find the ceiling changed
+	// and raise nothing.
+	var raises sync.WaitGroup
+	var won, stale int
+	for i := 0; i < 10; i++ {
+		h, target := d, lim(100+i, 1000+i)
+		if i%2 == 1 {
+			h = other
+		}
+		raises.Add(1)
+		go func() {
+			defer raises.Done()
+			from := lim(2, 9)
+			got, err := h.DeclareChatGPTPlanLimitsFrom(ctx, target, uuid.New(), true, &from)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil && got == target:
+				won++
+			case errors.Is(err, ErrChatGPTPlanCeilingRaiseStale) && got.AccountPerDay >= 100:
+				stale++
+			default:
+				t.Errorf("concurrent raise to %+v: %+v %v", target, got, err)
+			}
+		}()
+	}
+	raises.Wait()
+	winner, err := d.ChatGPTPlanEffectiveLimits(ctx, lim(0, 0))
+	if err != nil || won != 1 || stale != 9 || winner.AccountPerDay < 100 || winner.SystemPerDay != winner.AccountPerDay+900 {
+		t.Fatalf("%d raised, %d refused, ceiling %+v (%v)", won, stale, winner, err)
+	}
+	// The same raise again is nothing to do; one written for other limits
+	// is refused and lowers nothing it was not asked to.
+	from := lim(2, 9)
+	if got, err := d.DeclareChatGPTPlanLimitsFrom(ctx, winner, uuid.New(), true, &from); err != nil || got != winner {
+		t.Fatalf("repeating the raise that happened: %+v %v", got, err)
+	}
+	if got, err := d.DeclareChatGPTPlanLimitsFrom(ctx, lim(90000, 90000), uuid.New(), true, &from); !errors.Is(err, ErrChatGPTPlanCeilingRaiseStale) || got != winner {
+		t.Fatalf("a raise written for limits that are gone: %+v %v", got, err)
+	}
+	if got := declare(lim(2, 9), true); got != lim(2, 9) {
+		t.Fatalf("back to 2/9: %+v", got)
+	}
+	changes, err := d.ChatGPTPlanCeilingHistory(ctx, 2)
+	if err != nil || len(changes) != 2 || changes[0].Action != "raised" || changes[0].AccountPerDay != 2 || changes[0].PreviousAccount == nil || *changes[0].PreviousAccount != winner.AccountPerDay || changes[1].AccountPerDay != winner.AccountPerDay {
+		t.Fatalf("history read back: %+v %v", changes, err)
+	}
 	var history string
-	if err := d.QueryRow(`SELECT string_agg(action||':'||account_per_day||'/'||system_per_day, ',' ORDER BY id) FROM chatgpt_plan_usage_ceiling_history`).Scan(&history); err != nil {
+	if err := d.QueryRow(`SELECT string_agg(action||':'||account_per_day||'/'||system_per_day, ',' ORDER BY id) FROM (SELECT * FROM chatgpt_plan_usage_ceiling_history ORDER BY id LIMIT 5) h`).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if history != "declared:6/100000,lowered:4/100000,lowered:4/99999,raised:6/100000,raised:2/9" {

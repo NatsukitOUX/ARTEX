@@ -688,28 +688,112 @@ func TestPhase20CConflictingPanelLimitsPodman(t *testing.T) {
 	f.settle(2)
 }
 
-// The raise is an explicit acknowledgement in the environment.
+// The raise is written for one known state: it names the stored limits it
+// raises and the limits it raises them to. Anything else is a startup error.
 func TestPhase20CDailyLimitRaiseNeedsItsAcknowledgement(t *testing.T) {
-	env := func(v string) func(string) string {
-		return func(k string) string {
-			switch k {
-			case "ARTEX_PLAN_LIVE_PILOT":
-				return PlanLivePilotAck
-			case "ARTEX_PLAN_DAILY_LIMITS_RAISE":
-				return v
-			}
-			return ""
-		}
+	env := func(kv map[string]string) func(string) string {
+		kv["ARTEX_PLAN_LIVE_PILOT"] = PlanLivePilotAck
+		return func(k string) string { return kv[k] }
 	}
-	if cfg, err := PlanLivePilotFromEnv(env(""), "required"); err != nil || cfg.RaiseDailyLimits {
+	const raise = "ARTEX_PLAN_DAILY_LIMITS_RAISE"
+	if cfg, err := PlanLivePilotFromEnv(env(map[string]string{}), "required"); err != nil || cfg.RaiseDailyLimits || cfg.RaiseFrom != nil {
 		t.Fatalf("unset: %+v %v", cfg, err)
 	}
-	if cfg, err := PlanLivePilotFromEnv(env(PlanDailyLimitsRaiseAck), "required"); err != nil || !cfg.RaiseDailyLimits {
+	// The defaults are 10/20; "to" must be exactly what the panel is configured with.
+	cfg, err := PlanLivePilotFromEnv(env(map[string]string{raise: "from=4/8,to=10/20"}), "required")
+	if err != nil || !cfg.RaiseDailyLimits || cfg.RaiseFrom == nil || *cfg.RaiseFrom != (db.ChatGPTPlanRequestLimits{AccountPerDay: 4, SystemPerDay: 8}) {
 		t.Fatalf("acknowledged: %+v %v", cfg, err)
 	}
-	for _, bad := range []string{"1", "true", "yes", "raise"} {
-		if cfg, err := PlanLivePilotFromEnv(env(bad), "required"); err == nil {
+	cfg, err = PlanLivePilotFromEnv(env(map[string]string{raise: "from=10/20,to=30/60", "ARTEX_PLAN_ACCOUNT_DAILY_REQUESTS": "30", "ARTEX_PLAN_SYSTEM_DAILY_REQUESTS": "60"}), "required")
+	if err != nil || cfg.requestLimits() != (db.ChatGPTPlanRequestLimits{AccountPerDay: 30, SystemPerDay: 60}) || *cfg.RaiseFrom != (db.ChatGPTPlanRequestLimits{AccountPerDay: 10, SystemPerDay: 20}) {
+		t.Fatalf("configured raise: %+v %v", cfg, err)
+	}
+	for _, bad := range []string{"1", "true", "yes", "raise", "raise-the-stored-daily-limits", "to=10/20", "from=4/8", "from=4/8,to=30/60", "from=4/8,to=10/20 ", "from=4/8,to=10/20,x", "from=0/8,to=10/20", "from=4/8,to=010/20", "from=-4/8,to=10/20", "from=4/8,to=100001/20"} {
+		if cfg, err := PlanLivePilotFromEnv(env(map[string]string{raise: bad}), "required"); err == nil {
 			t.Errorf("%q accepted: %+v", bad, cfg)
 		}
+	}
+}
+
+// A raise happens once, against the stored limits it names. Left in place it
+// does nothing more; written for limits that are no longer the stored ones it
+// is refused, so it cannot undo what another panel lowered in the meantime.
+// Every change is in the history the usage route shows.
+func TestPhase20CDailyLimitRaiseIsBoundToTheStoredLimits(t *testing.T) {
+	lim := func(a, s int) db.ChatGPTPlanRequestLimits {
+		return db.ChatGPTPlanRequestLimits{AccountPerDay: a, SystemPerDay: s}
+	}
+	panel := func(configured db.ChatGPTPlanRequestLimits, from *db.ChatGPTPlanRequestLimits) *pilotFixture {
+		return newPilotFixtureWith(t, func(f *pilotFixture) {
+			f.config = &PlanLivePilotConfig{AccountDailyRequests: configured.AccountPerDay, SystemDailyRequests: configured.SystemPerDay, RaiseDailyLimits: from != nil, RaiseFrom: from}
+			f.keepCeiling = true
+		})
+	}
+	// The fixture's own unconditional raise sets the scene: 7/70 stored.
+	a := newPilotFixtureWith(t, func(f *pilotFixture) {
+		f.config = &PlanLivePilotConfig{AccountDailyRequests: 7, SystemDailyRequests: 70}
+	})
+	stored := func() db.ChatGPTPlanRequestLimits {
+		t.Helper()
+		got, err := a.m.pg.ChatGPTPlanEffectiveLimits(t.Context(), db.ChatGPTPlanRequestLimits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	changes := func() int {
+		t.Helper()
+		var n int
+		if err := a.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM chatgpt_plan_usage_ceiling_history`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if stored() != lim(7, 70) {
+		t.Fatalf("scene: %+v", stored())
+	}
+	base := changes()
+	// Written for 5/50, which is not what is stored: refused, nothing changes,
+	// and the panel still runs, under the stored limits.
+	wrong := lim(5, 50)
+	b := panel(lim(9, 90), &wrong)
+	if stored() != lim(7, 70) || changes() != base || b.s.planPilot == nil {
+		t.Fatalf("a raise written for other stored limits: stored=%+v changes=%d live=%v", stored(), changes()-base, b.s.planPilot != nil)
+	}
+	if u, raw := b.usage(); u.Limits.Account != 7 || u.Limits.System != 70 {
+		t.Fatalf("the refused panel reports %s", raw)
+	}
+	// Written for 7/70: raised, once, and recorded with what it replaced.
+	right := lim(7, 70)
+	c := panel(lim(9, 90), &right)
+	if stored() != lim(9, 90) || changes() != base+1 {
+		t.Fatalf("the raise: stored=%+v changes=%d", stored(), changes()-base)
+	}
+	_, raw := c.usage()
+	if !strings.Contains(raw, `"limit_changes":[{"action":"raised","account_per_day":9,"system_per_day":90,"previous_account_per_day":7,"previous_system_per_day":70,`) {
+		t.Fatalf("the usage route does not show the raise: %s", raw)
+	}
+	// The variable left in place over a restart: nothing more happens.
+	c.restart()
+	if stored() != lim(9, 90) || changes() != base+1 {
+		t.Fatalf("restart with the variable in place: stored=%+v changes=%d", stored(), changes()-base)
+	}
+	// Another panel lowers the limits. The old raise, still in place on a
+	// restarting panel, does not lift them again.
+	panel(lim(4, 40), nil)
+	if stored() != lim(4, 40) || changes() != base+2 {
+		t.Fatalf("lowering: stored=%+v changes=%d", stored(), changes()-base)
+	}
+	c.restart()
+	if stored() != lim(4, 40) || changes() != base+2 || c.s.planPilot == nil {
+		t.Fatalf("an old raise after a lowering: stored=%+v changes=%d", stored(), changes()-base)
+	}
+	if u, raw := c.usage(); u.Limits.Account != 4 || !strings.Contains(raw, `"configured_account_daily_requests":9`) {
+		t.Fatalf("the panel with the old raise reports %s", raw)
+	}
+	// A panel that was never told to raise never does, whatever its numbers.
+	panel(lim(5000, 50000), nil)
+	if stored() != lim(4, 40) || changes() != base+2 {
+		t.Fatalf("a high configuration without a raise: stored=%+v", stored())
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Autumn-27/artex/faultpoint"
 	"log"
 	"net/http"
 	"strconv"
@@ -416,6 +417,7 @@ func (s *Server) resumeGuardedPlanTask(r *http.Request, runID uuid.UUID, taskID 
 	if err != nil {
 		return PlanReconciliation{TaskID: taskID}, err
 	}
+	faultpoint.Hit(faultpoint.PlanResumeClaimed, strconv.FormatInt(taskID, 10))
 	s.planOwned.mu.Lock()
 	bound := own.provider
 	s.planOwned.mu.Unlock()
@@ -445,6 +447,7 @@ func (s *Server) resumeGuardedPlanTask(r *http.Request, runID uuid.UUID, taskID 
 		_ = own.claim.Decide(ctx, "blocked", "hold not released: "+err.Error())
 		return report, err
 	}
+	faultpoint.Hit(faultpoint.PlanResumeHoldReleased, strconv.FormatInt(taskID, 10))
 	s.planOwned.mu.Lock()
 	own.resumeAdmitted = true
 	s.planOwned.mu.Unlock()
