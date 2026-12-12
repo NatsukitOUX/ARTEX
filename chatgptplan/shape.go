@@ -10,6 +10,10 @@ import (
 	"regexp"
 )
 
+// LabelUnauthorizedBeforeRefresh labels the request that was answered 401
+// before the one token refresh and the second request.
+const LabelUnauthorizedBeforeRefresh = "unauthorized_before_refresh"
+
 // A response shape is what one response from the plan route looked like
 // without any of its content: the status, how the exchange ended, and the
 // runs of stream event types with their counts and sizes. Shapes recorded

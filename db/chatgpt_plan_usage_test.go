@@ -247,3 +247,144 @@ func TestPlanAccountAdmissionLock(t *testing.T) {
 		t.Fatal("account 0 accepted")
 	}
 }
+
+// Panel processes that share a database can be started with different daily
+// limits. The database keeps the lowest one declared, and a reservation is
+// held to it whatever the reserving panel was started with.
+func TestPlanDailyCeilingBindsPanelsWithConflictingLimits(t *testing.T) {
+	d, task, _, _, _ := planActionFixture(t)
+	ctx := t.Context()
+	var account int64
+	if err := d.QueryRow(`SELECT account_id FROM chatgpt_plan_task_identity WHERE task_id=$1`, task.ID).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetChatGPTPlanModelBudget(ctx, task.ID, 1000, "ARTEX"); err != nil {
+		t.Fatal(err)
+	}
+	// Other tests of this package's database leave no ceiling behind, and
+	// this one takes its own away again: the table is test-owned here.
+	clear := func() {
+		if _, err := d.Exec(`ALTER TABLE chatgpt_plan_usage_ceiling DISABLE TRIGGER plan_usage_ceiling_guard; DELETE FROM chatgpt_plan_usage_ceiling; ALTER TABLE chatgpt_plan_usage_ceiling ENABLE TRIGGER plan_usage_ceiling_guard`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clear()
+	t.Cleanup(clear)
+	lim := func(a, s int) ChatGPTPlanRequestLimits {
+		return ChatGPTPlanRequestLimits{AccountPerDay: a, SystemPerDay: s}
+	}
+	declare := func(l ChatGPTPlanRequestLimits, raise bool) ChatGPTPlanRequestLimits {
+		t.Helper()
+		got, err := d.DeclareChatGPTPlanLimits(ctx, l, uuid.New(), raise)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	const far = 100000
+
+	// No ceiling yet: a panel's own limits are all there is.
+	if got, err := d.ChatGPTPlanEffectiveLimits(ctx, lim(7, far)); err != nil || got != lim(7, far) {
+		t.Fatalf("without a ceiling: %+v %v", got, err)
+	}
+	// Panel A declares 6; panel B, started with 500, does not lift it; panel
+	// C, started with 4, lowers it; the system limit moves on its own.
+	if got := declare(lim(6, far), false); got != lim(6, far) {
+		t.Fatalf("first declaration: %+v", got)
+	}
+	if got := declare(lim(500, far), false); got != lim(6, far) {
+		t.Fatalf("a higher declaration changed the ceiling: %+v", got)
+	}
+	if got := declare(lim(4, far), false); got != lim(4, far) {
+		t.Fatalf("a lower declaration: %+v", got)
+	}
+	if got := declare(lim(9, far-1), false); got != lim(4, far-1) {
+		t.Fatalf("mixed declaration: %+v", got)
+	}
+	for _, bad := range []ChatGPTPlanRequestLimits{lim(0, 5), lim(5, 0), lim(-1, 5), lim(100001, 5)} {
+		if _, err := d.DeclareChatGPTPlanLimits(ctx, bad, uuid.New(), true); err == nil {
+			t.Errorf("declared %+v", bad)
+		}
+	}
+	// What each panel is held to: the lower of its own number and the ceiling.
+	for _, c := range []struct{ configured, want ChatGPTPlanRequestLimits }{
+		{lim(500, far), lim(4, far-1)}, {lim(3, 50), lim(3, 50)}, {lim(0, 0), lim(4, far-1)},
+	} {
+		if got, err := d.ChatGPTPlanEffectiveLimits(ctx, c.configured); err != nil || got != c.want {
+			t.Fatalf("configured %+v: held to %+v, want %+v (%v)", c.configured, got, c.want, err)
+		}
+	}
+
+	// Two panels reserve at once, one configured with 500 and one with no
+	// number of its own. Together they get the ceiling's 4 and no more.
+	dsn, _, err := DSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	granted, refused := 0, 0
+	for i := 0; i < 30; i++ {
+		h, configured := d, lim(500, far)
+		if i%2 == 1 {
+			h, configured = other, lim(0, 0)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := h.ReserveChatGPTPlanModelRequestWith(ctx, ChatGPTPlanReservation{TaskID: task.ID, Session: "s", Instance: uuid.New(), Route: ChatGPTPlanRouteLive, Limits: configured})
+			mu.Lock()
+			defer mu.Unlock()
+			var limit *ChatGPTPlanLimitError
+			switch {
+			case err == nil:
+				granted++
+			case errors.As(err, &limit) && limit.Scope == "account_day" && limit.Limit == 4:
+				refused++
+			default:
+				t.Errorf("reservation: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if granted != 4 || refused != 26 {
+		t.Fatalf("%d granted, %d refused; the ceiling is 4", granted, refused)
+	}
+
+	// The ceiling goes up only deliberately, and the database refuses a
+	// raise or a delete that does not say so.
+	if _, err := d.Exec(`UPDATE chatgpt_plan_usage_ceiling SET account_per_day=1000`); err == nil {
+		t.Fatal("the ceiling was raised by a plain update")
+	}
+	if _, err := d.Exec(`DELETE FROM chatgpt_plan_usage_ceiling`); err == nil {
+		t.Fatal("the ceiling was deleted")
+	}
+	if got := declare(lim(6, far), true); got != lim(6, far) {
+		t.Fatalf("deliberate raise: %+v", got)
+	}
+	if _, _, err := d.ReserveChatGPTPlanModelRequestWith(ctx, ChatGPTPlanReservation{TaskID: task.ID, Session: "s", Instance: uuid.New(), Route: ChatGPTPlanRouteLive, Limits: lim(500, far)}); err != nil {
+		t.Fatalf("after the raise: %v", err)
+	}
+	// A raise is exact: it can also set a lower number.
+	if got := declare(lim(2, 9), true); got != lim(2, 9) {
+		t.Fatalf("raise to lower numbers: %+v", got)
+	}
+	var history string
+	if err := d.QueryRow(`SELECT string_agg(action||':'||account_per_day||'/'||system_per_day, ',' ORDER BY id) FROM chatgpt_plan_usage_ceiling_history`).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if history != "declared:6/100000,lowered:4/100000,lowered:4/99999,raised:6/100000,raised:2/9" {
+		t.Fatalf("history: %s", history)
+	}
+	if _, err := d.Exec(`DELETE FROM chatgpt_plan_usage_ceiling_history`); err == nil {
+		t.Fatal("the ceiling history was deleted")
+	}
+	if _, err := d.Exec(`UPDATE chatgpt_plan_usage_ceiling_history SET action='declared'`); err == nil {
+		t.Fatal("the ceiling history was changed")
+	}
+}

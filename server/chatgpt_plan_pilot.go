@@ -85,7 +85,15 @@ type PlanLivePilotConfig struct {
 	// SystemDailyRequests is the most live requests this installation records
 	// in a UTC day. Zero means DefaultPlanSystemDailyRequests.
 	SystemDailyRequests int
+	// RaiseDailyLimits makes this panel's daily limits the database's
+	// ceiling even where they are higher than the stored one. Without it a
+	// panel can only lower the ceiling. It is the operator's deliberate
+	// decision and is recorded.
+	RaiseDailyLimits bool
 }
+
+// PlanDailyLimitsRaiseAck is the value of ARTEX_PLAN_DAILY_LIMITS_RAISE.
+const PlanDailyLimitsRaiseAck = "raise-the-stored-daily-limits"
 
 // ARTEX's own development limits on live model requests. They are not, and
 // do not assume anything about, the limits of a ChatGPT subscription.
@@ -157,6 +165,13 @@ func PlanLivePilotFromEnv(getenv func(string) string, sandboxMode string) (*Plan
 	}
 	if cfg.SystemDailyRequests, err = planLimitFromEnv(getenv, "ARTEX_PLAN_SYSTEM_DAILY_REQUESTS", maxPlanDailyRequests); err != nil {
 		return nil, err
+	}
+	switch raise := getenv("ARTEX_PLAN_DAILY_LIMITS_RAISE"); raise {
+	case "":
+	case PlanDailyLimitsRaiseAck:
+		cfg.RaiseDailyLimits = true
+	default:
+		return nil, fmt.Errorf("ARTEX_PLAN_DAILY_LIMITS_RAISE must be %q or unset", PlanDailyLimitsRaiseAck)
 	}
 	return cfg, nil
 }
@@ -361,9 +376,27 @@ func (s *Server) initPlanLivePilot() {
 		s.planPilot = nil
 		return
 	}
+	// The daily limits are the database's, not this process's: declare this
+	// panel's numbers, and be bound by the lowest any panel has declared.
+	configured := s.planPilot.requestLimits()
+	if s.m == nil || s.m.pg == nil {
+		slog.Error("[plan-pilot] no database to record the daily limits in; live pilot mode is NOT enabled")
+		s.planPilot = nil
+		return
+	}
+	ceiling, err := s.m.pg.DeclareChatGPTPlanLimits(s.ctx, configured, uuid.New(), s.planPilot.RaiseDailyLimits)
+	if err != nil {
+		slog.Error("[plan-pilot] the daily limits could not be recorded; live pilot mode is NOT enabled", "err", err)
+		s.planPilot = nil
+		return
+	}
+	if ceiling.AccountPerDay < configured.AccountPerDay || ceiling.SystemPerDay < configured.SystemPerDay {
+		slog.Warn("[plan-pilot] this panel was started with daily limits above the ones stored in the database; the stored, lower limits apply. Raising them is a deliberate step: ARTEX_PLAN_DAILY_LIMITS_RAISE.",
+			"configured_account", configured.AccountPerDay, "configured_system", configured.SystemPerDay, "stored_account", ceiling.AccountPerDay, "stored_system", ceiling.SystemPerDay)
+	}
 	slog.Warn("[plan-pilot] PLAN LIVE PILOT MODE IS ON: one supervised guarded task can send model requests to the ChatGPT plan endpoint with the connected account's OAuth token. Nothing is sent until the owner creates the task and confirms its start.",
 		"endpoint", chatgptplan.OfficialEndpoints().Responses, "max_model_requests_per_task", s.planPilot.taskRequests(),
-		"account_daily_requests", s.planPilot.requestLimits().AccountPerDay, "system_daily_requests", s.planPilot.requestLimits().SystemPerDay,
+		"account_daily_requests", min(ceiling.AccountPerDay, configured.AccountPerDay), "system_daily_requests", min(ceiling.SystemPerDay, configured.SystemPerDay),
 		"automatic_retries", 0)
 	s.planReplaySafeExtra = map[string]bool{planPilotHTTPTool: true}
 	agent.SetWebFetchWithheld(func(ctx context.Context) bool {
@@ -719,6 +752,11 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 		// What each response looked like, without content, for the
 		// conformance tests. A shape that cannot be stored is not an error of
 		// the request.
+		// The second request after a 401 and a refresh is a model request
+		// like any other: budget, daily limits, ledger.
+		Resend: func(ctx context.Context) error {
+			return agent.CountResend(ctx, chatgptplan.LabelUnauthorizedBeforeRefresh)
+		},
 		Shape: func(shape chatgptplan.ResponseShape) {
 			events := make([]db.ChatGPTPlanShapeEvent, len(shape.Events))
 			for n, e := range shape.Events {
@@ -835,7 +873,10 @@ func planRunRefusalText(code string) string {
 // an account, or "". A request is still checked when it is sent; this keeps a
 // start or a resume from being accepted when it could not ask anything.
 func (s *Server) planPilotDailyLimitReached(ctx context.Context, accountID int64) string {
-	limits := s.planPilot.requestLimits()
+	limits, err := s.m.pg.ChatGPTPlanEffectiveLimits(ctx, s.planPilot.requestLimits())
+	if err != nil {
+		return "the daily limits could not be read"
+	}
 	account, system, err := s.m.pg.ChatGPTPlanLiveUsageToday(ctx, accountID)
 	if err != nil {
 		return "today's usage could not be read"

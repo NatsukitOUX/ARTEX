@@ -173,17 +173,25 @@ func (d *DB) ReserveChatGPTPlanModelRequestWith(ctx context.Context, r ChatGPTPl
 	if usage.Exhausted {
 		return 0, usage, ErrChatGPTPlanBudgetExhausted
 	}
-	if route == ChatGPTPlanRouteLive && (r.Limits.AccountPerDay > 0 || r.Limits.SystemPerDay > 0) {
+	limits := r.Limits
+	if route == ChatGPTPlanRouteLive {
+		// The database's ceiling binds every panel, whatever it was started
+		// with; this panel's own lower number still applies.
+		if limits, err = effectivePlanLimits(ctx, tx, r.Limits); err != nil {
+			return 0, usage, err
+		}
+	}
+	if route == ChatGPTPlanRouteLive && (limits.AccountPerDay > 0 || limits.SystemPerDay > 0) {
 		var account, system int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE account_id=$1), count(*) FROM chatgpt_plan_usage_ledger
  WHERE route='live' AND usage_day=(now() AT TIME ZONE 'UTC')::date`, accountID).Scan(&account, &system); err != nil {
 			return 0, usage, err
 		}
-		if r.Limits.AccountPerDay > 0 && account >= r.Limits.AccountPerDay {
-			return 0, usage, &ChatGPTPlanLimitError{Scope: "account_day", Used: account, Limit: r.Limits.AccountPerDay}
+		if limits.AccountPerDay > 0 && account >= limits.AccountPerDay {
+			return 0, usage, &ChatGPTPlanLimitError{Scope: "account_day", Used: account, Limit: limits.AccountPerDay}
 		}
-		if r.Limits.SystemPerDay > 0 && system >= r.Limits.SystemPerDay {
-			return 0, usage, &ChatGPTPlanLimitError{Scope: "system_day", Used: system, Limit: r.Limits.SystemPerDay}
+		if limits.SystemPerDay > 0 && system >= limits.SystemPerDay {
+			return 0, usage, &ChatGPTPlanLimitError{Scope: "system_day", Used: system, Limit: limits.SystemPerDay}
 		}
 	}
 	var id int64
@@ -291,4 +299,93 @@ func (d *DB) ExtendChatGPTPlanModelBudget(ctx context.Context, taskID int64, act
 		return usage, err
 	}
 	return usage, tx.Commit()
+}
+
+// planQuerier is a transaction or the database.
+type planQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// effectivePlanLimits is the lower of a panel's configured daily limits and
+// the database's ceiling, per limit. Zero in configured means "no number of
+// this panel's own".
+func effectivePlanLimits(ctx context.Context, q planQuerier, configured ChatGPTPlanRequestLimits) (ChatGPTPlanRequestLimits, error) {
+	var account, system int
+	err := q.QueryRowContext(ctx, `SELECT account_per_day, system_per_day FROM chatgpt_plan_usage_ceiling`).Scan(&account, &system)
+	if errors.Is(err, sql.ErrNoRows) {
+		return configured, nil
+	}
+	if err != nil {
+		return configured, err
+	}
+	out := configured
+	if out.AccountPerDay <= 0 || account < out.AccountPerDay {
+		out.AccountPerDay = account
+	}
+	if out.SystemPerDay <= 0 || system < out.SystemPerDay {
+		out.SystemPerDay = system
+	}
+	return out, nil
+}
+
+// ChatGPTPlanEffectiveLimits is what a live reservation of a panel with
+// these configured limits is held to.
+func (d *DB) ChatGPTPlanEffectiveLimits(ctx context.Context, configured ChatGPTPlanRequestLimits) (ChatGPTPlanRequestLimits, error) {
+	return effectivePlanLimits(ctx, d, configured)
+}
+
+// DeclareChatGPTPlanLimits records a panel's daily limits in the database's
+// ceiling and returns the ceiling that results. The first declaration sets
+// it. A lower number lowers it. A higher number changes nothing unless raise
+// is set, which is the operator's deliberate decision and replaces the
+// ceiling with exactly these limits. Every change is in the history.
+func (d *DB) DeclareChatGPTPlanLimits(ctx context.Context, limits ChatGPTPlanRequestLimits, instance uuid.UUID, raise bool) (ChatGPTPlanRequestLimits, error) {
+	if limits.AccountPerDay < 1 || limits.AccountPerDay > 100000 || limits.SystemPerDay < 1 || limits.SystemPerDay > 100000 {
+		return ChatGPTPlanRequestLimits{}, errors.New("daily limits must be between 1 and 100000")
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return ChatGPTPlanRequestLimits{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	// The same lock as a reservation: a ceiling does not change under one.
+	if _, err := tx.ExecContext(ctx, planUsageDayLock); err != nil {
+		return ChatGPTPlanRequestLimits{}, err
+	}
+	var old ChatGPTPlanRequestLimits
+	err = tx.QueryRowContext(ctx, `SELECT account_per_day, system_per_day FROM chatgpt_plan_usage_ceiling FOR UPDATE`).Scan(&old.AccountPerDay, &old.SystemPerDay)
+	next, action := limits, "declared"
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.ExecContext(ctx, `INSERT INTO chatgpt_plan_usage_ceiling(account_per_day, system_per_day) VALUES($1,$2)`, next.AccountPerDay, next.SystemPerDay); err != nil {
+			return ChatGPTPlanRequestLimits{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO chatgpt_plan_usage_ceiling_history(action,account_per_day,system_per_day,instance) VALUES('declared',$1,$2,$3)`,
+			next.AccountPerDay, next.SystemPerDay, instance); err != nil {
+			return ChatGPTPlanRequestLimits{}, err
+		}
+		return next, tx.Commit()
+	case err != nil:
+		return ChatGPTPlanRequestLimits{}, err
+	}
+	if raise {
+		action = "raised"
+		if _, err := tx.ExecContext(ctx, `SET LOCAL artex.plan_ceiling_raise = 'on'`); err != nil {
+			return ChatGPTPlanRequestLimits{}, err
+		}
+	} else {
+		action = "lowered"
+		next = ChatGPTPlanRequestLimits{AccountPerDay: min(old.AccountPerDay, limits.AccountPerDay), SystemPerDay: min(old.SystemPerDay, limits.SystemPerDay)}
+	}
+	if next == old {
+		return old, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE chatgpt_plan_usage_ceiling SET account_per_day=$1, system_per_day=$2, updated_at=now()`, next.AccountPerDay, next.SystemPerDay); err != nil {
+		return ChatGPTPlanRequestLimits{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chatgpt_plan_usage_ceiling_history(action,account_per_day,system_per_day,previous_account_per_day,previous_system_per_day,instance)
+ VALUES($1,$2,$3,$4,$5,$6)`, action, next.AccountPerDay, next.SystemPerDay, old.AccountPerDay, old.SystemPerDay, instance); err != nil {
+		return ChatGPTPlanRequestLimits{}, err
+	}
+	return next, tx.Commit()
 }

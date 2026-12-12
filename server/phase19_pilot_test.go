@@ -180,12 +180,15 @@ type pilotFixture struct {
 	// config is the pilot configuration of the next boot. Nil: the test
 	// limits, far above what a test suite sends in a day.
 	config *PlanLivePilotConfig
+	// keepCeiling: boot with the configuration as given, without raising
+	// the database's stored daily limits to it.
+	keepCeiling bool
 }
 
 // pilotTestLimits keeps the daily limits out of the way of tests that are
 // not about them: every test in a suite shares one database and one UTC day.
 func pilotTestLimits() *PlanLivePilotConfig {
-	return &PlanLivePilotConfig{AccountDailyRequests: 10000, SystemDailyRequests: maxPlanDailyRequests}
+	return &PlanLivePilotConfig{AccountDailyRequests: 10000, SystemDailyRequests: maxPlanDailyRequests, RaiseDailyLimits: true}
 }
 
 // boot starts a panel (manager already set) in live pilot mode on the
@@ -199,6 +202,13 @@ func (f *pilotFixture) boot() {
 	cfg := f.config
 	if cfg == nil {
 		cfg = pilotTestLimits()
+	}
+	if !f.keepCeiling {
+		// Tests share one database: each fixture sets the ceiling it needs
+		// instead of inheriting the lowest an earlier test declared.
+		raised := *cfg
+		raised.RaiseDailyLimits = true
+		cfg = &raised
 	}
 	f.s = New(ctx, f.m, t.TempDir(), f.root, t.TempDir(), WithSandbox(sandbox.NewClient(f.runnerURL, "phase19-runner-token"), sandbox.ModeRequired), WithPlanLivePilot(cfg))
 	if f.s.planPilot == nil {
@@ -288,6 +298,19 @@ const pilotScopes = "openid profile email offline_access resource.invoke chatgpt
 // reaches the mock through a transport. With podman it has a real runner and
 // rootless Podman sandbox; without, a runner with no backend, which is enough
 // for everything that ends before a tool runs.
+// pilotFixturePreBoot, when set, changes a fixture before its first boot.
+// Server tests of this package do not run in parallel.
+var pilotFixturePreBoot func(*pilotFixture)
+
+// newPilotFixtureWith is a fixture without a sandbox whose configuration is
+// set before its panel starts.
+func newPilotFixtureWith(t *testing.T, setup func(*pilotFixture)) *pilotFixture {
+	t.Helper()
+	pilotFixturePreBoot = setup
+	defer func() { pilotFixturePreBoot = nil }()
+	return newPilotFixture(t, false, func(_ int, _ pilotRequest, w http.ResponseWriter) { pilotSSE(w, pilotCompleted) })
+}
+
 func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotRequest, w http.ResponseWriter)) *pilotFixture {
 	t.Helper()
 	skipWithoutDSN(t)
@@ -310,6 +333,9 @@ func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotR
 		t.Fatal(err)
 	}
 	f = &pilotFixture{t: t, m: m, mock: &pilotMock{t: t, handler: handler}, root: root}
+	if pilotFixturePreBoot != nil {
+		pilotFixturePreBoot(f)
+	}
 	if podman {
 		f.backend = sandbox.NewDockerBackend(sandbox.DockerConfig{
 			SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkerImage: sandbox.DefaultWorkerImage,
@@ -729,8 +755,10 @@ func TestPhase19PilotRefreshesOnceThenHoldsOnABrokenStream(t *testing.T) {
 		t.Fatalf("stored credential after refresh: %+v %v", stored, err)
 	}
 	view, raw := f.recovery(p.ID)
-	if view.ModelUsage.Requests != 1 {
-		t.Fatalf("the refreshed exchange was counted %d times: %s", view.ModelUsage.Requests, raw)
+	// Two HTTP requests reached the route, so two are counted: the one
+	// answered 401 and the one sent after the refresh (Phase 20C review).
+	if view.ModelUsage.Requests != 2 || view.ModelUsage.Failed != 2 {
+		t.Fatalf("two requests were sent and %d counted (%d failed): %s", view.ModelUsage.Requests, view.ModelUsage.Failed, raw)
 	}
 	// The interrupted response asked for add_intent; no intent exists.
 	task, _ := f.m.Task(strconv.FormatInt(p.ID, 10))

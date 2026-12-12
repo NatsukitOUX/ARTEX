@@ -38,7 +38,12 @@ func (s *Server) chatgptPlanUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{"days": days, "ledger": ledger, "live_mode": s.planPilot != nil, "automatic_live_retries": 0}
 	if s.planPilot != nil {
-		limits := s.planPilot.requestLimits()
+		configured := s.planPilot.requestLimits()
+		limits, err := pg.ChatGPTPlanEffectiveLimits(r.Context(), configured)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
 		remaining := map[string]int{}
 		for account, used := range ledger.Today.Accounts {
 			remaining[strconv.FormatInt(account, 10)] = max(limits.AccountPerDay-used, 0)
@@ -48,8 +53,12 @@ func (s *Server) chatgptPlanUsage(w http.ResponseWriter, r *http.Request) {
 			"account_daily_requests":   limits.AccountPerDay,
 			"system_daily_requests":    limits.SystemPerDay,
 			"active_tasks_per_account": 1,
-			"day":                      "UTC",
-			"note":                     "ARTEX's own limits, not those of a ChatGPT subscription",
+			// What this panel was started with. The numbers above are the
+			// ones in force: the lowest any panel on this database declared.
+			"configured_account_daily_requests": configured.AccountPerDay,
+			"configured_system_daily_requests":  configured.SystemPerDay,
+			"day":                               "UTC",
+			"note":                              "ARTEX's own limits, not those of a ChatGPT subscription",
 		}
 		out["remaining_today"] = map[string]any{"accounts": remaining, "system": max(limits.SystemPerDay-ledger.Today.System, 0)}
 	}

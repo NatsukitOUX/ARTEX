@@ -344,6 +344,12 @@ type responsesWire struct {
 	// it ended and the runs of stream event types with their sizes. It
 	// receives no header, no body text and no identifier.
 	shape func(ResponseShape)
+	// resend is asked before the request is sent a second time after a 401
+	// and a token refresh. The second request is a model request of its own:
+	// the caller counts it against its limits here, or refuses it.
+	resend func(context.Context) error
+	// countedResend: without a resend hook the request is not sent again.
+	countedResend bool
 }
 
 func (p *responsesWire) noteShape(s ResponseShape) {
@@ -404,7 +410,17 @@ func streamResponses(ctx context.Context, req llm.CompletionRequest, p *response
 			p.note("response", resp.StatusCode, id)
 			if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 				resp.Body.Close()
-				p.noteShape(ResponseShape{HTTPStatus: resp.StatusCode, Outcome: ShapeFailed, Label: "unauthorized_before_refresh"})
+				p.noteShape(ResponseShape{HTTPStatus: resp.StatusCode, Outcome: ShapeFailed, Label: LabelUnauthorizedBeforeRefresh})
+				if p.resend == nil && p.countedResend {
+					yield(llm.StreamEvent{}, &APIError{Kind: KindAuthentication, Status: resp.StatusCode, RequestID: id})
+					return
+				}
+				if p.resend != nil {
+					if err := p.resend(ctx); err != nil {
+						yield(llm.StreamEvent{}, err)
+						return
+					}
+				}
 				continue
 			}
 			if resp.StatusCode != http.StatusOK {

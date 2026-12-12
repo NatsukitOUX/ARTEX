@@ -296,7 +296,7 @@ type continuationProvider struct {
 // next returns the next assistant message of a conversation: the stored one
 // while it is unanswered, otherwise a new one from ask, stored before it is
 // returned. replayed tells the caller no model was contacted.
-func (p *continuationProvider) next(ctx context.Context, req llm.CompletionRequest, ask func() (llm.Message, string, llm.Usage, error)) (msg llm.Message, stop string, usage llm.Usage, err error) {
+func (p *continuationProvider) next(ctx context.Context, req llm.CompletionRequest, ask func(context.Context) (llm.Message, string, llm.Usage, error)) (msg llm.Message, stop string, usage llm.Usage, err error) {
 	c := p.c
 	if err = c.Claim.Alive(ctx); err != nil {
 		return msg, "", usage, fmt.Errorf("guarded Plan task is not owned by this panel process: %w", err)
@@ -415,24 +415,97 @@ var ErrContinuationBudget = errors.New("guarded Plan task is held: its model req
 // against the daily limits, before it is sent, and records how it ended. A
 // request that cannot be counted is not sent. When a limit is used the task
 // is held and the model is not asked.
-func (p *continuationProvider) metered(ctx context.Context, session string, ask func() (llm.Message, string, llm.Usage, error)) (llm.Message, string, llm.Usage, error) {
+// meteredCall is the reservation one model HTTP request is sent under. It
+// travels in the context of the call, so a provider that has to send again
+// (CountResend) can count the second request too.
+type meteredCall struct {
+	c       *Continuation
+	session string
+	id      int64
+	attempt int
+	// resends counts the second requests sent after a 401 and a refresh.
+	resends int
+}
+
+type meteredCallKey struct{}
+
+// reserve counts one model request before it is sent. A refusal is returned
+// as ErrContinuationBudget with the reason to hold the task for.
+func (c *Continuation) reserve(ctx context.Context, session string, attempt int) (int64, string, error) {
+	id, used, err := c.DB.ReserveChatGPTPlanModelRequestWith(ctx, db.ChatGPTPlanReservation{
+		TaskID: c.TaskID, Session: session, Instance: c.Instance, Route: c.Route, Attempt: attempt, Limits: c.Limits})
+	var limit *db.ChatGPTPlanLimitError
+	switch {
+	case errors.Is(err, db.ErrChatGPTPlanBudgetExhausted):
+		return 0, fmt.Sprintf("the task has used its model request budget (%d of %d); the model was not asked again", used.Requests, used.Limit), ErrContinuationBudget
+	case errors.As(err, &limit):
+		return 0, limit.Error() + "; the model was not asked", fmt.Errorf("%w: %s", ErrContinuationBudget, limit.Error())
+	case err != nil:
+		return 0, "", fmt.Errorf("model request could not be counted and was not sent: %w", err)
+	}
+	return id, "", nil
+}
+
+// ResendRefusedError is why a request was not sent a second time.
+type ResendRefusedError struct {
+	Reason string
+	Err    error
+}
+
+func (e *ResendRefusedError) Error() string { return e.Err.Error() }
+func (e *ResendRefusedError) Unwrap() error { return e.Err }
+
+// CountResend is called by a provider before it sends the request of this
+// call a second time (after a 401 and a token refresh). The first request is
+// closed in the ledger under failedAs and the second is reserved like any
+// request: against the task's budget and the daily limits. An error means
+// the second request must not be sent. Outside a metered call it refuses.
+func CountResend(ctx context.Context, failedAs string) error {
+	call, _ := ctx.Value(meteredCallKey{}).(*meteredCall)
+	if call == nil {
+		return &ResendRefusedError{Err: errors.New("a model request outside a counted call is not sent again")}
+	}
+	c := call.c
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	if err := c.DB.FinishChatGPTPlanModelRequestAs(saveCtx, call.id, failedAs, 0, 0); err != nil {
+		slog.Warn("[plan] model request outcome not recorded", "task", c.TaskID, "request", call.id, "err", err)
+	}
+	cancel()
+	call.id = 0
+	id, reason, err := c.reserve(ctx, call.session, call.attempt+1)
+	if err != nil {
+		return &ResendRefusedError{Reason: reason, Err: err}
+	}
+	call.id, call.attempt, call.resends = id, call.attempt+1, call.resends+1
+	return nil
+}
+
+func (p *continuationProvider) metered(ctx context.Context, session string, ask func(context.Context) (llm.Message, string, llm.Usage, error)) (llm.Message, string, llm.Usage, error) {
 	c := p.c
-	for attempt := 1; ; attempt++ {
-		id, used, err := c.DB.ReserveChatGPTPlanModelRequestWith(ctx, db.ChatGPTPlanReservation{
-			TaskID: c.TaskID, Session: session, Instance: c.Instance, Route: c.Route, Attempt: attempt, Limits: c.Limits})
-		var limit *db.ChatGPTPlanLimitError
-		switch {
-		case errors.Is(err, db.ErrChatGPTPlanBudgetExhausted):
-			c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable",
-				fmt.Sprintf("the task has used its model request budget (%d of %d); the model was not asked again", used.Requests, used.Limit))
-			return llm.Message{}, "", llm.Usage{}, ErrContinuationBudget
-		case errors.As(err, &limit):
-			c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", limit.Error()+"; the model was not asked")
-			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %s", ErrContinuationBudget, limit.Error())
-		case err != nil:
-			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("model request could not be counted and was not sent: %w", err)
+	// attempt numbers every HTTP request of this call; retries counts only
+	// the opt-in resends after a temporary failure.
+	for attempt, retries := 1, 0; ; attempt, retries = attempt+1, retries+1 {
+		id, reason, err := c.reserve(ctx, session, attempt)
+		if err != nil {
+			if reason != "" {
+				c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", reason)
+			}
+			return llm.Message{}, "", llm.Usage{}, err
 		}
-		msg, stop, usage, askErr := ask()
+		call := &meteredCall{c: c, session: session, id: id, attempt: attempt}
+		msg, stop, usage, askErr := ask(context.WithValue(ctx, meteredCallKey{}, call))
+		// A resend inside the call was counted as a request of its own.
+		id, attempt = call.id, call.attempt
+		var refused *ResendRefusedError
+		if errors.As(askErr, &refused) {
+			// The second request was not sent; the first is already closed.
+			if refused.Reason != "" {
+				c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", refused.Reason)
+			} else if c.HoldOnModelError && ctx.Err() == nil {
+				c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", "the model request was refused (HTTP 401) and was not sent again: "+refused.Error())
+			}
+			return msg, stop, usage, askErr
+		}
 		kind := ""
 		if askErr != nil {
 			kind = "unclassified"
@@ -446,12 +519,12 @@ func (p *continuationProvider) metered(ctx context.Context, session string, ask 
 			slog.Warn("[plan] model request outcome not recorded", "task", c.TaskID, "request", id, "err", err)
 		}
 		cancel()
-		if askErr != nil && ctx.Err() == nil && attempt <= c.TemporaryRetries && c.Retryable != nil && c.Retryable(askErr) {
-			wait := time.Duration(1<<min(attempt-1, 5)) * time.Second
+		if askErr != nil && ctx.Err() == nil && retries < c.TemporaryRetries && c.Retryable != nil && c.Retryable(askErr) {
+			wait := time.Duration(1<<min(retries, 5)) * time.Second
 			if c.RetryDelay != nil {
-				wait = c.RetryDelay(attempt)
+				wait = c.RetryDelay(retries + 1)
 			}
-			slog.Info("[plan] temporary model failure; the request will be sent again", "task", c.TaskID, "retry", attempt, "of", c.TemporaryRetries, "wait", wait.String())
+			slog.Info("[plan] temporary model failure; the request will be sent again", "task", c.TaskID, "retry", retries+1, "of", c.TemporaryRetries, "wait", wait.String())
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -466,8 +539,11 @@ func (p *continuationProvider) metered(ctx context.Context, session string, ask 
 			if c.ModelErrorReason != nil {
 				why = c.ModelErrorReason(askErr)
 			}
-			if attempt > 1 {
-				why += fmt.Sprintf(" (after %d automatic retries)", attempt-1)
+			if call.resends > 0 {
+				why += " (sent a second time after a token refresh; both requests were counted)"
+			}
+			if retries > 0 {
+				why += fmt.Sprintf(" (after %d automatic retries)", retries)
 			}
 			c.block(RunInfoFrom(ctx).IntentID, "", "", "unavailable", why+"; the model was not asked again")
 		}
@@ -476,14 +552,14 @@ func (p *continuationProvider) metered(ctx context.Context, session string, ask 
 }
 
 func (p *continuationProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return p.next(ctx, req, func() (llm.Message, string, llm.Usage, error) { return p.inner.Complete(ctx, req) })
+	return p.next(ctx, req, func(ctx context.Context) (llm.Message, string, llm.Usage, error) { return p.inner.Complete(ctx, req) })
 }
 
 // Stream buffers the provider's stream: the response has to be stored whole
 // before any of it reaches the agent loop.
 func (p *continuationProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		msg, stop, usage, err := p.next(ctx, req, func() (llm.Message, string, llm.Usage, error) {
+		msg, stop, usage, err := p.next(ctx, req, func(ctx context.Context) (llm.Message, string, llm.Usage, error) {
 			acc := llm.NewAccumulator()
 			for ev, err := range p.inner.Stream(ctx, req) {
 				if err != nil {

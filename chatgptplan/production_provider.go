@@ -62,6 +62,10 @@ type ProductionConfig struct {
 	AdmitTool func(name string) bool
 	// Shape, when set, receives the content-free shape of every response.
 	Shape func(ResponseShape)
+	// Resend is asked before the one second request that follows a 401 and
+	// a token refresh; an error stops it. It is where the caller counts that
+	// request. Without it the production provider does not send again.
+	Resend func(context.Context) error
 }
 
 // NewProductionProvider checks the grant the same way the loopback provider
@@ -98,7 +102,8 @@ func NewProductionProvider(c ProductionConfig) (*ProductionProvider, error) {
 		observe: func(event string, status int, requestID string) {
 			slog.Info("[plan-live] model request "+event, "endpoint", OfficialEndpoints().Responses, "model", g.Model, "account", g.AccountID, "status", status, "request_id", requestID)
 		},
-		shape: c.Shape,
+		shape:  c.Shape,
+		resend: c.Resend, countedResend: true,
 		// A 200 that is not an event stream: labels only, never header or body bytes.
 		reject: func(rejected *APIError) {
 			slog.Warn("[plan-live] model response rejected: "+rejected.BodyShape, "endpoint", OfficialEndpoints().Responses, "model", g.Model, "account", g.AccountID,

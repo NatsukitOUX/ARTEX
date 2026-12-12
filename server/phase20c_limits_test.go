@@ -536,3 +536,180 @@ func TestPhase20CEventStreamsEndAtShutdown(t *testing.T) {
 		resp.Body.Close()
 	}
 }
+
+// A request answered 401 is sent once more after a token refresh. That
+// second HTTP request is a model request of its own: it has its own ledger
+// row, counts against the task's budget and the daily limits, and is not
+// sent when a limit refuses it.
+func TestPhase20CUnauthorizedResendIsCountedPodman(t *testing.T) {
+	unauthorized := func(only func(seq int) bool) func(int, http.ResponseWriter) bool {
+		return func(seq int, w http.ResponseWriter) bool {
+			if !only(seq) {
+				return false
+			}
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte(`{"detail":"Unauthorized"}`))
+			return true
+		}
+	}
+	t.Run("counted and recorded", func(t *testing.T) {
+		sc := newPilot20b(t)
+		f := sc.f
+		sc.failWith = unauthorized(func(seq int) bool { return seq == 1 })
+		refreshes := f.mock.refresh.Load()
+		p := sc.create(5)
+		f.start(p)
+		phase10PendingApproval(t, f.m.pg, strconv.FormatInt(p.ID, 10), "fixture_http_get")
+		rows := f.ledger(p.ID)
+		if len(rows) < 2 || rows[0] != (ledgerRow{"live", "failed", "unauthorized_before_refresh", 1}) || rows[1] != (ledgerRow{"live", "completed", "", 2}) {
+			t.Fatalf("ledger: %+v", rows)
+		}
+		usage, _ := f.m.pg.ChatGPTPlanModelUsageOf(t.Context(), p.ID)
+		if n := f.mock.count(); n != len(rows) || usage.Requests != n || usage.Failed != 1 {
+			t.Fatalf("%d HTTP requests, %d ledger rows, task usage %+v", n, len(rows), usage)
+		}
+		if f.mock.refresh.Load() != refreshes+1 {
+			t.Fatalf("%d token refreshes, want one", f.mock.refresh.Load()-refreshes)
+		}
+		// The task now has one request fewer for its work: the budget of 5
+		// is reached one model answer earlier.
+		sc.approveGET(p)
+		reason := f.waitHeld(p.ID)
+		if !strings.Contains(reason, "model request budget (5 of 5)") || f.mock.count() != 5 {
+			t.Fatalf("held: %q after %d HTTP requests", reason, f.mock.count())
+		}
+		if rows := f.ledger(p.ID); len(rows) != 5 {
+			t.Fatalf("ledger: %+v", rows)
+		}
+	})
+	t.Run("refused by the account's daily limit", func(t *testing.T) {
+		sc := newPilot20b(t)
+		f := sc.f
+		f.config = &PlanLivePilotConfig{AccountDailyRequests: 1, SystemDailyRequests: maxPlanDailyRequests}
+		f.restart()
+		sc.failWith = unauthorized(func(int) bool { return true })
+		p := sc.create(5)
+		f.start(p)
+		reason := f.waitHeld(p.ID)
+		t.Logf("held: %s", reason)
+		if !strings.Contains(reason, "daily live model request limit (1 of 1") {
+			t.Fatalf("hold reason %q", reason)
+		}
+		f.settle(1)
+		if rows := f.ledger(p.ID); len(rows) != 1 || rows[0] != (ledgerRow{"live", "failed", "unauthorized_before_refresh", 1}) {
+			t.Fatalf("ledger: %+v", rows)
+		}
+	})
+	t.Run("refused by the task's budget", func(t *testing.T) {
+		sc := newPilot20b(t)
+		f := sc.f
+		sc.failWith = unauthorized(func(int) bool { return true })
+		p := sc.create(1)
+		f.start(p)
+		reason := f.waitHeld(p.ID)
+		t.Logf("held: %s", reason)
+		if !strings.Contains(reason, "model request budget (1 of 1)") {
+			t.Fatalf("hold reason %q", reason)
+		}
+		f.settle(1)
+		if rows := f.ledger(p.ID); len(rows) != 1 || rows[0].Kind != "unauthorized_before_refresh" {
+			t.Fatalf("ledger: %+v", rows)
+		}
+	})
+	t.Run("a second 401 ends the request after two counted requests", func(t *testing.T) {
+		sc := newPilot20b(t)
+		f := sc.f
+		sc.failWith = unauthorized(func(int) bool { return true })
+		p := sc.create(5)
+		f.start(p)
+		reason := f.waitHeld(p.ID)
+		t.Logf("held: %s", reason)
+		f.settle(2)
+		rows := f.ledger(p.ID)
+		if len(rows) != 2 || rows[0].Kind != "unauthorized_before_refresh" || rows[1].State != "failed" || rows[1].Attempt != 2 {
+			t.Fatalf("ledger: %+v", rows)
+		}
+	})
+}
+
+// Two panel processes on one database, started with different daily limits.
+// The one with the higher number is held to the lower: at start-up, in what
+// it reports, when a task is started, and when a request is reserved. Only
+// the deliberate raise lifts the stored limit.
+func TestPhase20CConflictingPanelLimitsPodman(t *testing.T) {
+	sc := newPilot20b(t)
+	f := sc.f
+	// The strict panel: 2 per account per day.
+	f.config = &PlanLivePilotConfig{AccountDailyRequests: 2, SystemDailyRequests: maxPlanDailyRequests}
+	f.restart()
+	// A second, lenient panel on the same database, running at the same
+	// time, started without the raise.
+	lenient := newPilotFixtureWith(t, func(l *pilotFixture) {
+		l.config = &PlanLivePilotConfig{AccountDailyRequests: 5000, SystemDailyRequests: maxPlanDailyRequests}
+		l.keepCeiling = true
+	})
+	if lenient.s.planPilot == nil {
+		t.Fatal("the lenient panel is not in live mode")
+	}
+	u, raw := lenient.usage()
+	if u.Limits.Account != 2 || !strings.Contains(raw, `"configured_account_daily_requests":5000`) {
+		t.Fatalf("the lenient panel reports %s", raw)
+	}
+	if got, err := lenient.m.pg.ChatGPTPlanEffectiveLimits(t.Context(), lenient.s.planPilot.requestLimits()); err != nil || got.AccountPerDay != 2 {
+		t.Fatalf("the lenient panel is held to %+v (%v)", got, err)
+	}
+	// The same panel process restarted with the higher number and no raise:
+	// a full pilot run through it stops at 2.
+	f.config = &PlanLivePilotConfig{AccountDailyRequests: 5000, SystemDailyRequests: maxPlanDailyRequests}
+	f.keepCeiling = true
+	f.restart()
+	p := sc.create(5)
+	f.start(p)
+	reason := f.waitHeld(p.ID)
+	t.Logf("held: %s", reason)
+	if !strings.Contains(reason, "daily live model request limit (2 of 2") {
+		t.Fatalf("hold reason %q", reason)
+	}
+	f.settle(2)
+	if code, body := sc.resume(p, p.Confirm); code != 409 || !strings.Contains(body, "daily live model request limit (2 of 2") {
+		t.Fatalf("resume through the lenient configuration: %d %s", code, body)
+	}
+	// The deliberate raise, and only it, lifts the limit.
+	f.config = &PlanLivePilotConfig{AccountDailyRequests: 5000, SystemDailyRequests: maxPlanDailyRequests, RaiseDailyLimits: true}
+	f.restart()
+	if u, raw := f.usage(); u.Limits.Account != 5000 {
+		t.Fatalf("after the raise: %s", raw)
+	}
+	var history string
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT string_agg(action, ',' ORDER BY id) FROM (SELECT id, action FROM chatgpt_plan_usage_ceiling_history ORDER BY id DESC LIMIT 2) h`).Scan(&history); err != nil || history != "raised,raised" {
+		// the strict boot (fixture raise to 2) and the final raise to 5000
+		t.Fatalf("ceiling history tail %q (%v)", history, err)
+	}
+	f.settle(2)
+}
+
+// The raise is an explicit acknowledgement in the environment.
+func TestPhase20CDailyLimitRaiseNeedsItsAcknowledgement(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			switch k {
+			case "ARTEX_PLAN_LIVE_PILOT":
+				return PlanLivePilotAck
+			case "ARTEX_PLAN_DAILY_LIMITS_RAISE":
+				return v
+			}
+			return ""
+		}
+	}
+	if cfg, err := PlanLivePilotFromEnv(env(""), "required"); err != nil || cfg.RaiseDailyLimits {
+		t.Fatalf("unset: %+v %v", cfg, err)
+	}
+	if cfg, err := PlanLivePilotFromEnv(env(PlanDailyLimitsRaiseAck), "required"); err != nil || !cfg.RaiseDailyLimits {
+		t.Fatalf("acknowledged: %+v %v", cfg, err)
+	}
+	for _, bad := range []string{"1", "true", "yes", "raise"} {
+		if cfg, err := PlanLivePilotFromEnv(env(bad), "required"); err == nil {
+			t.Errorf("%q accepted: %+v", bad, cfg)
+		}
+	}
+}

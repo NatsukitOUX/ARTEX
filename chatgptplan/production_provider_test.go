@@ -95,7 +95,14 @@ func productionProvider(t *testing.T, client *http.Client, token PrototypeTokenS
 	if token == nil {
 		token = func(context.Context, int64, bool) (string, error) { return "oauth-access-token", nil }
 	}
-	p, err := NewProductionProvider(ProductionConfig{HTTP: client, Grant: productionGrant(), Token: token, ClientID: "oaiapp_test", AdmitTool: productionAdmit})
+	return productionProviderResend(t, client, token, func(context.Context) error { return nil })
+}
+
+// productionProviderResend builds the provider with the given answer to "may
+// the request be sent a second time after a 401"; nil is no answer at all.
+func productionProviderResend(t *testing.T, client *http.Client, token PrototypeTokenSource, resend func(context.Context) error) *ProductionProvider {
+	t.Helper()
+	p, err := NewProductionProvider(ProductionConfig{HTTP: client, Grant: productionGrant(), Token: token, ClientID: "oaiapp_test", AdmitTool: productionAdmit, Resend: resend})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,9 +446,22 @@ func TestProductionRefreshOnceAfterUnauthorized(t *testing.T) {
 		}
 		sse(w, `{"type":"response.output_text.delta","delta":"ok"}`, completedEvent)
 	})
-	msg, _, _, err := productionProvider(t, client, token).Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("go")}})
-	if err != nil || msg.Text() != "ok" || mock.count() != 2 || len(forced) != 2 || forced[0] || !forced[1] {
-		t.Fatalf("msg=%q err=%v requests=%d forced=%v", msg.Text(), err, mock.count(), forced)
+	asked := 0
+	counted := func(context.Context) error { asked++; return nil }
+	msg, _, _, err := productionProviderResend(t, client, token, counted).Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("go")}})
+	if err != nil || msg.Text() != "ok" || mock.count() != 2 || len(forced) != 2 || forced[0] || !forced[1] || asked != 1 {
+		t.Fatalf("msg=%q err=%v requests=%d forced=%v asked=%d", msg.Text(), err, mock.count(), forced, asked)
+	}
+	// The second request is the caller's to count. If the caller refuses it,
+	// or gave the provider no way to ask, it is not sent.
+	refusal := errors.New("limit reached")
+	for name, resend := range map[string]func(context.Context) error{"refused": func(context.Context) error { return refusal }, "no hook": nil} {
+		mock, client = newMockPlanRoute(t, func(_ int, _ capturedPlanRequest, w http.ResponseWriter) { w.WriteHeader(401) })
+		_, _, _, err = productionProviderResend(t, client, token, resend).Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("go")}})
+		var api *APIError
+		if err == nil || mock.count() != 1 || (resend != nil && !errors.Is(err, refusal)) || (resend == nil && (!errors.As(err, &api) || api.Kind != KindAuthentication)) {
+			t.Fatalf("%s: err=%v requests=%d; want one request and no second", name, err, mock.count())
+		}
 	}
 
 	mock, client = newMockPlanRoute(t, func(_ int, _ capturedPlanRequest, w http.ResponseWriter) {
