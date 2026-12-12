@@ -49,6 +49,7 @@ import { useQueryState } from "@/hooks/use-query-state";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
+import { taskCompletionNote, taskStatusKey } from "@/lib/status";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { ScopeApprovalBanner } from "./_components/scope-approval-banner";
@@ -456,7 +457,14 @@ function TaskDetailInner() {
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
-          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {/* A completion state (verified, workflow only, held) replaces the plain status. */}
+          <span title={taskCompletionNote(task) || undefined} className="inline-flex">
+            <StatusBadge
+              domain={terminal || task.completion ? "task" : "engine"}
+              value={terminal || task.completion ? taskStatusKey(task) : engineMode}
+              dot
+            />
+          </span>
           {planning && (
             <>
               <Tooltip>

@@ -32,20 +32,26 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
-	ID                 string             `json:"id"`
-	ExplorationID      int64              `json:"exploration_id"`
-	Name               string             `json:"name"` // optional task name; empty = unnamed
-	CategoryID         *int64             `json:"category_id,omitempty"`
-	CategoryName       string             `json:"category_name,omitempty"`
-	Pinned             bool               `json:"pinned"`
-	PinnedAt           string             `json:"pinned_at,omitempty"`
-	Description        string             `json:"description"`
-	Goal               string             `json:"goal"`
-	Status             string             `json:"status"` // created | running | paused | done | failed
-	CreatedAt          string             `json:"created_at"`
-	CreatedUnix        int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
-	CompletedAt        string             `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
-	CompletedUnix      int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
+	ID            string `json:"id"`
+	ExplorationID int64  `json:"exploration_id"`
+	Name          string `json:"name"` // optional task name; empty = unnamed
+	CategoryID    *int64 `json:"category_id,omitempty"`
+	CategoryName  string `json:"category_name,omitempty"`
+	Pinned        bool   `json:"pinned"`
+	PinnedAt      string `json:"pinned_at,omitempty"`
+	Description   string `json:"description"`
+	Goal          string `json:"goal"`
+	Status        string `json:"status"` // created | running | paused | done | failed
+	CreatedAt     string `json:"created_at"`
+	CreatedUnix   int64  `json:"created_unix"`   // created_at as unix seconds (for run-duration calc)
+	CompletedAt   string `json:"completed_at"`   // RFC3339 finish time (done/failed); "" if unfinished
+	CompletedUnix int64  `json:"completed_unix"` // completed_at as unix seconds (0 if unfinished)
+	// EndReason is tasks.end_reason: "" (ordinary end), "budget" or
+	// "workflow_complete". Completion is derived from host records for
+	// display (see taskCompletion): "goals_verified", "workflow_complete",
+	// "held" or "".
+	EndReason          string             `json:"end_reason,omitempty"`
+	Completion         string             `json:"completion,omitempty"`
 	LastActivity       int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
 	Paused             bool               `json:"paused"`
 	Queued             bool               `json:"queued"`
@@ -137,6 +143,34 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 	}
 }
 
+// Completion states shown to the operator. They separate "the workflow ran to
+// its end" from "the security goal was verified", and both from a guarded
+// task that is held.
+const (
+	CompletionGoalsVerified    = "goals_verified"
+	CompletionWorkflowComplete = "workflow_complete"
+	CompletionHeld             = "held"
+)
+
+// taskCompletion derives the completion state from host records only: the
+// task status, its end reason, the goal nodes and the guarded hold. A done
+// task counts as goals_verified only when it has goals and every one is met;
+// a done task ended as workflow_complete is never shown as verified, whatever
+// its goal counts say. A done task without goals, or a done task from before
+// end reasons were recorded, gets no completion state and reads as plain
+// "completed" with its goal count beside it.
+func taskCompletion(status, endReason string, goalsTotal, goalsMet int, held bool) string {
+	switch {
+	case status == "done" && endReason == db.EndReasonWorkflowComplete:
+		return CompletionWorkflowComplete
+	case status == "done" && endReason == "" && goalsTotal > 0 && goalsMet == goalsTotal:
+		return CompletionGoalsVerified
+	case held && !db.IsTerminal(status):
+		return CompletionHeld
+	}
+	return ""
+}
+
 func taskDTO(t *Task, status string) TaskDTO {
 	lifecycle := t.lifecycleSnapshot()
 	llmState := t.llmStateSnapshot()
@@ -160,6 +194,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CreatedUnix:        t.CreatedAt,
 		CompletedAt:        completedRFC(lifecycle.CompletedAt),
 		CompletedUnix:      lifecycle.CompletedAt,
+		EndReason:          lifecycle.EndReason,
 		Paused:             lifecycle.Paused,
 		Queued:             lifecycle.Queued,
 		LLMProfileID:       llmState.ProfileID,

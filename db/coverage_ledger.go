@@ -38,6 +38,12 @@ const (
 // per run: a revive to running clears it (ApplyTaskAdmission, SetStatus).
 const EndReasonBudget = "budget"
 
+// EndReasonWorkflowComplete is the tasks.end_reason of a task the host ended
+// because its bounded workflow finished. The status is done, but no goal was
+// verified by it: goals keep their state and only prove_goal closes one. A
+// done task with an empty end_reason ended the ordinary way.
+const EndReasonWorkflowComplete = "workflow_complete"
+
 // Ledger field limits (characters, after normalisation). Over a limit the write
 // is refused, never truncated.
 const (

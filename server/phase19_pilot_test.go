@@ -942,7 +942,21 @@ func TestPhase19PilotFinishesAfterTheResultPodman(t *testing.T) {
 	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM findings WHERE task_id=$1`, p.ID).Scan(&findings); err != nil || findings != 0 {
 		t.Fatalf("findings after the finish: %d %v", findings, err)
 	}
-	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM activity WHERE exploration_id=$1 AND worker='planner' AND summary=$2`, task.Store.ID(), planPilotFinishedReason).Scan(&said); err != nil || said != 1 {
-		t.Fatalf("the finish reason was recorded %d times: %v", said, err)
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM activity WHERE exploration_id=$1 AND worker='system' AND summary=$2`, task.Store.ID(), "Workflow completed; security goal remains unverified. "+planPilotFinishedReason).Scan(&said); err != nil || said != 1 {
+		t.Fatalf("the workflow completion was recorded %d times: %v", said, err)
+	}
+	// Phase 20A: done, with the end reason that says it is not a verified
+	// completion, and shown that way by the API.
+	stored, err := f.m.pg.GetTask(p.ID)
+	if err != nil || stored == nil || stored.Status != "done" || stored.EndReason != db.EndReasonWorkflowComplete {
+		t.Fatalf("stored task: %+v %v", stored, err)
+	}
+	want := completionView{Status: "done", EndReason: db.EndReasonWorkflowComplete, Completion: CompletionWorkflowComplete, GoalsTotal: 1, GoalsMet: 0}
+	if detail, listed := f.completionOf(taskID); detail != want || listed != want {
+		t.Fatalf("detail %+v, list %+v, want %+v", detail, listed, want)
+	}
+	var claims int
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM activity WHERE exploration_id=$1 AND (lower(summary) LIKE '%goals met%' OR lower(summary) LIKE '%goals have been met%')`, task.Store.ID()).Scan(&claims); err != nil || claims != 0 {
+		t.Fatalf("%d host activity lines claim met goals: %v", claims, err)
 	}
 }

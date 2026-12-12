@@ -359,7 +359,10 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool)
 	// The final round judges, it does not explore: a gated call never waits here.
 	fctx = e.plannerGateContext(fctx, t, 0)
 	e.BeginLLMCall(t.ID)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), t.TargetGuard.Hooks(), emit)
+	// Only a verified completion counts here: the final judgment of a timed-out
+	// or budget-ended task has no workflow-complete outcome.
+	outcome, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), t.TargetGuard.Hooks(), emit)
+	met = outcome == agent.PlanGoalsVerified
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)

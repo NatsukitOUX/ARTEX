@@ -2861,5 +2861,11 @@
   "decisions from egress.jsonl": "quyết định từ egress.jsonl",
   "The per-task audit file is not being written yet.": "Tệp kiểm toán của nhiệm vụ chưa được ghi.",
   "No decisions recorded yet.": "Chưa ghi nhận quyết định nào.",
-  "Older entries are not shown.": "Các mục cũ hơn không được hiển thị."
+  "Older entries are not shown.": "Các mục cũ hơn không được hiển thị.",
+  "Completed · goals verified": "Hoàn thành · mục tiêu đã xác minh",
+  "Workflow completed · goal unverified": "Quy trình hoàn tất · mục tiêu chưa xác minh",
+  "Held · needs operator": "Đang giữ · cần người vận hành",
+  "Every goal of this task was proven with verified evidence.": "Mọi mục tiêu của tác vụ này đã được chứng minh bằng bằng chứng đã xác minh.",
+  "The workflow ran to its end, but no security goal was verified and no finding was made. Open goals stay open.": "Quy trình đã chạy đến hết, nhưng không có mục tiêu bảo mật nào được xác minh và không có phát hiện nào được tạo. Các mục tiêu đang mở vẫn mở.",
+  "This task is held and will not continue by itself. An operator has to review it.": "Tác vụ này đang bị giữ và sẽ không tự tiếp tục. Cần người vận hành xem xét."
 }

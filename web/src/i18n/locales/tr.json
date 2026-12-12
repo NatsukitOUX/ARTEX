@@ -2861,5 +2861,11 @@
   "decisions from egress.jsonl": "egress.jsonl içindeki kararlar",
   "The per-task audit file is not being written yet.": "Görev denetim dosyası henüz yazılmıyor.",
   "No decisions recorded yet.": "Henüz karar kaydedilmedi.",
-  "Older entries are not shown.": "Daha eski kayıtlar gösterilmiyor."
+  "Older entries are not shown.": "Daha eski kayıtlar gösterilmiyor.",
+  "Completed · goals verified": "Tamamlandı · hedefler doğrulandı",
+  "Workflow completed · goal unverified": "İş akışı tamamlandı · hedef doğrulanmadı",
+  "Held · needs operator": "Bekletiliyor · operatör gerekli",
+  "Every goal of this task was proven with verified evidence.": "Bu görevin her hedefi doğrulanmış kanıtla kanıtlandı.",
+  "The workflow ran to its end, but no security goal was verified and no finding was made. Open goals stay open.": "İş akışı sonuna kadar çalıştı, ancak hiçbir güvenlik hedefi doğrulanmadı ve hiçbir bulgu oluşturulmadı. Açık hedefler açık kalır.",
+  "This task is held and will not continue by itself. An operator has to review it.": "Bu görev bekletiliyor ve kendiliğinden devam etmeyecek. Bir operatörün incelemesi gerekiyor."
 }

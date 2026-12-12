@@ -65,7 +65,7 @@ const (
 	// planPilotFinishedReason is recorded when the host ends a pilot task. The
 	// status becomes done because the bounded workflow ran to its end; it says
 	// nothing about a security objective, and the goal stays open.
-	planPilotFinishedReason = "Pilot workflow finished (host records): the approved GET ran once, its intent is done and the planner added no work. No goal was proven and no finding was made; the goal stays open."
+	planPilotFinishedReason = "Host records: the approved GET ran once, its intent is done and the planner added no work. No goal was proven and no finding was made; the goal stays open."
 	// planPilotDefaultModelRequests is the budget when none is asked for.
 	planPilotDefaultModelRequests = 3
 

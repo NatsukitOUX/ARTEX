@@ -48,9 +48,10 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 	// emptyRoundFinal is asked when a round ended normally without dispatchable
-	// progress, before the one recovery attempt. True ends the task as complete
-	// with the returned reason instead of asking the model again. nil = always
-	// retry. The host decides from its own records, never from model text.
+	// progress, before the one recovery attempt. True ends the round with
+	// PlanWorkflowComplete and the returned reason instead of asking the model
+	// again. nil = always retry. The host decides from its own records, never
+	// from model text, and the answer proves no goal.
 	emptyRoundFinal func(ctx context.Context, taskID int64) (bool, string)
 	// lessonsBlock is the raw RSI evidence block. Empty = off. Plan() frames it
 	// with a per-run data envelope (field=lessons) and appends it after the

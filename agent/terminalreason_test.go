@@ -139,7 +139,7 @@ func TestTerminalTextNonAbortReasons(t *testing.T) {
 
 func TestAbortCausesAreWellFormed(t *testing.T) {
 	all := []*AbortCause{
-		AbortPausedByUser, AbortPausedByOrchestrator, AbortSandboxUnavailable, AbortTaskDeleted, AbortPausedOnReload, AbortPlanGuardHold,
+		AbortPausedByUser, AbortPausedByOrchestrator, AbortSandboxUnavailable, AbortTaskDeleted, AbortPausedOnReload, AbortPlanGuardHold, AbortWorkflowComplete,
 		AbortGoalMet, AbortSettleDrainTimeout, AbortKilledByPlanner, AbortWorkPausedByUser,
 		AbortWorkCancelledByUser, AbortWorkClaimLost, AbortWorkFinished, AbortPausedRaceGuard,
 		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished,

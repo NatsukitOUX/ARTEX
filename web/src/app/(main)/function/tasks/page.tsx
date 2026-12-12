@@ -127,6 +127,7 @@ import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { setVisibleInterval } from "@/lib/polling";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { taskCompletionNote, taskStatusKey } from "@/lib/status";
 import type {
   Company,
   DeleteTaskOptions,
@@ -1235,7 +1236,9 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <span title={taskCompletionNote(task) || undefined}>
+          <StatusBadge domain="task" value={taskStatusKey(task)} dot />
+        </span>
       </TableCell>
       <TableCell className="text-center text-muted-foreground text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
@@ -2502,7 +2505,7 @@ function SourceTaskPicker({
                     </p>
                     {task?.goal && <p className="truncate text-muted-foreground text-xs">{task.goal}</p>}
                   </div>
-                  {task && <StatusBadge domain="task" value={task.status} />}
+                  {task && <StatusBadge domain="task" value={taskStatusKey(task)} />}
                 </div>
               </ComboboxItem>
             );
@@ -2802,7 +2805,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
         </ItemDescription>
       </ItemContent>
       <ItemActions>
-        <StatusBadge domain="task" value={task.status} />
+        <StatusBadge domain="task" value={taskStatusKey(task)} />
       </ItemActions>
     </Item>
   );

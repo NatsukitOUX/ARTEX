@@ -2861,5 +2861,11 @@
   "decisions from egress.jsonl": "egress.jsonl 中的决策",
   "The per-task audit file is not being written yet.": "任务的审计文件尚未写入。",
   "No decisions recorded yet.": "尚未记录任何决策。",
-  "Older entries are not shown.": "更早的条目未显示。"
+  "Older entries are not shown.": "更早的条目未显示。",
+  "Completed · goals verified": "已完成 · 目标已验证",
+  "Workflow completed · goal unverified": "流程已完成 · 目标未验证",
+  "Held · needs operator": "已挂起 · 需要操作员",
+  "Every goal of this task was proven with verified evidence.": "此任务的每个目标都已通过经验证的证据证明。",
+  "The workflow ran to its end, but no security goal was verified and no finding was made. Open goals stay open.": "流程已运行结束，但没有任何安全目标得到验证，也没有产生漏洞发现。未完成的目标保持开放。",
+  "This task is held and will not continue by itself. An operator has to review it.": "此任务已被挂起，不会自行继续，需要操作员审查。"
 }

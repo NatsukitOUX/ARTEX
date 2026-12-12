@@ -56,7 +56,44 @@ const task: Record<string, StatusMeta> = {
   done: { label: t("Completed"), tone: "green" },
   failed: { label: t("Failed"), tone: "red" },
   timeout: { label: t("Timed out"), tone: "amber" },
+  // Completion states (see taskStatusKey): a finished workflow is not a
+  // verified goal, and a held guarded task is neither.
+  done_verified: { label: t("Completed · goals verified"), tone: "green" },
+  done_workflow: { label: t("Workflow completed · goal unverified"), tone: "amber" },
+  held: { label: t("Held · needs operator"), tone: "red" },
 };
+
+// taskStatusKey picks the task status to display. The server derives
+// `completion` from its own records; without it the plain status is shown.
+export function taskStatusKey(task: { status: string; completion?: string }): string {
+  switch (task.completion) {
+    case "goals_verified":
+      return "done_verified";
+    case "workflow_complete":
+      return "done_workflow";
+    case "held":
+      return "held";
+    default:
+      return task.status;
+  }
+}
+
+// taskCompletionNote explains a completion state in one sentence, for a
+// tooltip or a line under the status; empty when there is nothing to add.
+export function taskCompletionNote(task: { completion?: string }): string {
+  switch (task.completion) {
+    case "goals_verified":
+      return t("Every goal of this task was proven with verified evidence.");
+    case "workflow_complete":
+      return t(
+        "The workflow ran to its end, but no security goal was verified and no finding was made. Open goals stay open.",
+      );
+    case "held":
+      return t("This task is held and will not continue by itself. An operator has to review it.");
+    default:
+      return "";
+  }
+}
 
 const severity: Record<string, StatusMeta> = {
   critical: { label: t("Critical"), tone: "rose" },

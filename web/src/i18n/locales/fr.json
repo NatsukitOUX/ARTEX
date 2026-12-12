@@ -2861,5 +2861,11 @@
   "decisions from egress.jsonl": "décisions issues de egress.jsonl",
   "The per-task audit file is not being written yet.": "Le fichier d'audit de la tâche n'est pas encore écrit.",
   "No decisions recorded yet.": "Aucune décision enregistrée pour l'instant.",
-  "Older entries are not shown.": "Les entrées plus anciennes ne sont pas affichées."
+  "Older entries are not shown.": "Les entrées plus anciennes ne sont pas affichées.",
+  "Completed · goals verified": "Terminé · objectifs vérifiés",
+  "Workflow completed · goal unverified": "Workflow terminé · objectif non vérifié",
+  "Held · needs operator": "En attente · opérateur requis",
+  "Every goal of this task was proven with verified evidence.": "Chaque objectif de cette tâche a été prouvé par des preuves vérifiées.",
+  "The workflow ran to its end, but no security goal was verified and no finding was made. Open goals stay open.": "Le workflow est allé jusqu'au bout, mais aucun objectif de sécurité n'a été vérifié et aucune découverte n'a été faite. Les objectifs ouverts restent ouverts.",
+  "This task is held and will not continue by itself. An operator has to review it.": "Cette tâche est suspendue et ne reprendra pas d'elle-même. Un opérateur doit l'examiner."
 }

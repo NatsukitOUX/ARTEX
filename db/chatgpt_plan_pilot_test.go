@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"errors"
 	"net/netip"
 	"strings"
@@ -170,4 +171,141 @@ func TestPlanPilotGETDeliveredNeedsEveryRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	no("intent done, call never dispatched")
+}
+
+// The delivered-GET check, state by state. Only one combination answers yes:
+// claimed, dispatched, completed without error, originating intent done.
+func TestPlanPilotGETDeliveredStateMatrix(t *testing.T) {
+	const session = "exp-worker"
+	const input = `{"url":"http://192.0.2.10:8080/proof"}`
+	cases := []struct {
+		name        string
+		dispatched  bool
+		outcome     string // "", "ok", "error", "uncertain"
+		intentState string
+		want        bool
+	}{
+		{"delivered", true, "ok", "done", true},
+		{"approved call never dispatched", false, "ok", "done", false},
+		{"call still executing", true, "", "done", false},
+		{"call failed", true, "error", "done", false},
+		{"call outcome uncertain", true, "uncertain", "done", false},
+		{"intent still running", true, "ok", "running", false},
+		{"intent open again", true, "ok", "open", false},
+		{"intent blocked", true, "ok", "blocked", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d, task, intent, _, _ := planActionFixture(t)
+			ctx := t.Context()
+			if err := d.CreateChatGPTPlanPilotTask(ctx, task.ID, "http://192.0.2.10:8080/proof", netip.MustParseAddr("192.0.2.10"), "ARTEX"); err != nil {
+				t.Fatal(err)
+			}
+			planStoreCall(t, d, task.ID, session, "call_get", "fixture_http_get", input)
+			if _, err := d.BeginChatGPTPlanToolCall(ctx, task.ID, session, "call_get", "fixture_http_get", []byte(input), intent); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.ClaimChatGPTPlanPilotGET(ctx, task.ID, intent, "call_get", strings.Repeat("a", 64)); err != nil {
+				t.Fatal(err)
+			}
+			if c.dispatched {
+				if _, err := d.Exec(`UPDATE chatgpt_plan_tool_calls SET dispatched=true WHERE task_id=$1 AND tool_use_id='call_get'`, task.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch c.outcome {
+			case "ok":
+				if err := d.CompleteChatGPTPlanToolCall(ctx, task.ID, session, "call_get", []byte(`{"content":"body"}`), false); err != nil {
+					t.Fatal(err)
+				}
+			case "error":
+				if err := d.CompleteChatGPTPlanToolCall(ctx, task.ID, session, "call_get", []byte(`{"content":"refused"}`), true); err != nil {
+					t.Fatal(err)
+				}
+			case "uncertain":
+				if err := d.MarkChatGPTPlanToolCallUncertain(ctx, task.ID, session, "call_get", "the runner did not answer"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := d.Exec(`UPDATE exploration_nodes SET state=$2 WHERE id=$1`, intent, c.intentState); err != nil {
+				t.Fatal(err)
+			}
+			got, err := d.ChatGPTPlanPilotGETDelivered(ctx, task.ID)
+			if err != nil || got != c.want {
+				t.Fatalf("delivered=%v err=%v, want %v", got, err, c.want)
+			}
+		})
+	}
+}
+
+// A workflow completion is stored once. Of many concurrent writers one wins,
+// the end reason is workflow_complete, and a later attempt (a replay after a
+// restart) changes nothing. A task that ended the ordinary way keeps its empty
+// end reason when a workflow completion arrives late.
+func TestWorkflowCompleteEndReasonIsStoredOnce(t *testing.T) {
+	d, task, _, _, _ := planActionFixture(t)
+	read := func(id int64) (status, reason string, completed sql.NullTime) {
+		t.Helper()
+		if err := d.QueryRow(`SELECT status, end_reason, completed_at FROM tasks WHERE id=$1`, id).Scan(&status, &reason, &completed); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			won, err := d.SetTerminalStatusGuarded(task.ID, "done", EndReasonWorkflowComplete)
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if won {
+				wins++
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("%d writers recorded the completion", wins)
+	}
+	status, reason, first := read(task.ID)
+	if status != "done" || reason != EndReasonWorkflowComplete || !first.Valid {
+		t.Fatalf("status=%q end_reason=%q completed=%v", status, reason, first)
+	}
+	// Replay: the same completion again, and a different terminal status.
+	for _, attempt := range [][2]string{{"done", EndReasonWorkflowComplete}, {"done", ""}, {"timeout", EndReasonBudget}} {
+		if won, err := d.SetTerminalStatusGuarded(task.ID, attempt[0], attempt[1]); err != nil || won {
+			t.Fatalf("replay %v: won=%v err=%v", attempt, won, err)
+		}
+	}
+	status, reason, again := read(task.ID)
+	if status != "done" || reason != EndReasonWorkflowComplete || !again.Time.Equal(first.Time) {
+		t.Fatalf("a replay changed the record: status=%q end_reason=%q completed=%v (was %v)", status, reason, again.Time, first.Time)
+	}
+	got, err := d.GetTask(task.ID)
+	if err != nil || got == nil || got.EndReason != EndReasonWorkflowComplete || got.Status != "done" {
+		t.Fatalf("reloaded task: %+v %v", got, err)
+	}
+	// The task runs again: the reason belongs to the finished run only.
+	if err := d.SetStatus(task.ID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	if _, reason, _ := read(task.ID); reason != "" {
+		t.Fatalf("a running task kept end_reason %q", reason)
+	}
+	// An ordinary completion is not turned into a workflow one afterwards.
+	if won, err := d.SetTerminalStatusGuarded(task.ID, "done", ""); err != nil || !won {
+		t.Fatalf("ordinary completion: won=%v err=%v", won, err)
+	}
+	if won, err := d.SetTerminalStatusGuarded(task.ID, "done", EndReasonWorkflowComplete); err != nil || won {
+		t.Fatalf("late workflow completion: won=%v err=%v", won, err)
+	}
+	if status, reason, _ := read(task.ID); status != "done" || reason != "" {
+		t.Fatalf("ordinary completion overwritten: status=%q end_reason=%q", status, reason)
+	}
 }

@@ -57,7 +57,8 @@ func TestPlannerProgressRejectsSilentEmptyRound(t *testing.T) {
 		return progressText("I have planned the next steps."), "end_turn", nil
 	}}
 	p, s, id := progressFixture(t, provider)
-	met, _, err := p.Plan(t.Context(), id, nil, s, "Produce the missing comparison from supplied fixture facts", nil, nil, nil)
+	metOutcome, _, err := p.Plan(t.Context(), id, nil, s, "Produce the missing comparison from supplied fixture facts", nil, nil, nil)
+	met := metOutcome == PlanGoalsVerified
 	active, queryErr := s.HasRunnableOrRunningIntent()
 	if queryErr != nil {
 		t.Fatal(queryErr)
@@ -82,7 +83,8 @@ func TestPlannerProgressRecoversAndPersistsRealIntent(t *testing.T) {
 		return progressText("The comparison is queued."), "end_turn", nil
 	}}
 	p, s, id := progressFixture(t, provider)
-	met, _, err := p.Plan(t.Context(), id, nil, s, "Produce the missing comparison", nil, nil, nil)
+	metOutcome, _, err := p.Plan(t.Context(), id, nil, s, "Produce the missing comparison", nil, nil, nil)
+	met := metOutcome == PlanGoalsVerified
 	if err != nil || met || !sawRecovery {
 		t.Fatalf("met=%v recovery=%v err=%v", met, sawRecovery, err)
 	}
@@ -122,7 +124,8 @@ func TestPlannerProgressExistingWorkDoesNotDuplicate(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			met, _, err := p.Plan(t.Context(), id, nil, s, "comparison", nil, nil, nil)
+			metOutcome, _, err := p.Plan(t.Context(), id, nil, s, "comparison", nil, nil, nil)
+			met := metOutcome == PlanGoalsVerified
 			if err != nil || met || provider.calls != 1 {
 				t.Fatalf("met=%v calls=%d err=%v", met, provider.calls, err)
 			}
@@ -165,7 +168,8 @@ func TestPlannerProgressWaitReferencesAndRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			met, _, err := p.Plan(t.Context(), id, nil, s, "comparison", nil, nil, nil)
+			metOutcome, _, err := p.Plan(t.Context(), id, nil, s, "comparison", nil, nil, nil)
+			met := metOutcome == PlanGoalsVerified
 			valid := kind == "future" || kind == "paused" || kind == "blocked_fact"
 			progress, queryErr := s.PlanningProgress(t.Context())
 			if queryErr != nil {
@@ -293,7 +297,8 @@ func TestPlannerProgressToolFailureIsNotDispatch(t *testing.T) {
 		return progressText("Planning response ended."), "end_turn", nil
 	}}
 	p, s, id := progressFixture(t, provider)
-	met, _, err := p.Plan(t.Context(), id, nil, s, "comparison", nil, nil, nil)
+	metOutcome, _, err := p.Plan(t.Context(), id, nil, s, "comparison", nil, nil, nil)
+	met := metOutcome == PlanGoalsVerified
 	n, e := s.CountReadyIntents()
 	if err != nil || e != nil || met || n != 1 || !sawFailure {
 		t.Fatal(met, n, sawFailure, err, e)

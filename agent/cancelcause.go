@@ -37,6 +37,8 @@ var (
 		"The task is being deleted (DELETE /api/tasks/{id}); the deletion barrier has cancelled the task's running Planner, Worker, and main agent; this run's results will not be used")
 	AbortPausedOnReload = cause("paused_on_reload", "Restored the paused state on startup",
 		"On startup the backend restored the task pause from the state persisted in the database. This run was cancelled; normally no agent is running during the restore phase")
+	AbortWorkflowComplete = cause("workflow_complete", "The bounded workflow finished",
+		"The host ended this task because its bounded workflow finished according to the host's own records. No goal was verified by this and no finding was made; workers still running were cancelled and their intents are marked stopped, not failed")
 	AbortPlanGuardHold = cause("plan_guard_hold", "A guarded plan action was held",
 		"The guarded ChatGPT Plan task could not safely continue (for example its model request budget was used up, or an action could not be reconciled), so it was held and paused. Nothing was retried; the reason is in the task activity and the hold record, and the task stays held until an operator decides")
 	AbortGoalMet = cause("goal_met", "The planner judged the task goals met",

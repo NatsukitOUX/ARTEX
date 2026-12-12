@@ -45,8 +45,11 @@ type Task struct {
 	Goal         string `json:"goal"`
 	CreatedAt    int64  `json:"created_at"`
 	CompletedAt  int64  `json:"completed_at,omitempty"` // unix seconds when a terminal state was reached; 0 = not finished
-	Paused       bool   `json:"paused"`
-	Queued       bool   `json:"queued"` // parked by the concurrency cap, waiting for a free slot to auto-start; true = not started yet
+	// EndReason mirrors tasks.end_reason: what kind of end a terminal status
+	// is ("" ordinary, budget, workflow_complete). Empty while the task runs.
+	EndReason string `json:"-"`
+	Paused    bool   `json:"paused"`
+	Queued    bool   `json:"queued"` // parked by the concurrency cap, waiting for a free slot to auto-start; true = not started yet
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
 	// their real FIFO order.
@@ -111,6 +114,7 @@ type taskLifecycleState struct {
 	QueuedAt      int64
 	QueueMode     string
 	CompletedAt   int64
+	EndReason     string
 	FirstRunAt    int64
 	DeadlineAt    int64
 	SourceTaskIDs []int64
@@ -138,6 +142,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		QueuedAt:      t.QueuedAt,
 		QueueMode:     t.QueueMode,
 		CompletedAt:   t.CompletedAt,
+		EndReason:     t.EndReason,
 		FirstRunAt:    t.FirstRunAt,
 		DeadlineAt:    t.DeadlineAt,
 		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
@@ -162,6 +167,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.QueuedAt = state.QueuedAt
 	t.QueueMode = state.QueueMode
 	t.CompletedAt = state.CompletedAt
+	t.EndReason = state.EndReason
 	t.FirstRunAt = state.FirstRunAt
 	t.DeadlineAt = state.DeadlineAt
 	t.SourceTaskIDs = append(t.SourceTaskIDs[:0], state.SourceTaskIDs...)
@@ -1167,7 +1173,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		PinnedAt:    unixOrZero(pt.PinnedAt),
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
-		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
+		CompletedAt: unixOrZero(pt.CompletedAt), EndReason: pt.EndReason, Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID, LLMRotate: pt.LLMRotate,
 		LLMChainRevision: pt.LLMChainRevision,
@@ -1613,6 +1619,9 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 			if completedAt.Valid {
 				state.CompletedAt = completedAt.Time.Unix()
 			}
+			if !pgdb.IsTerminal(status) {
+				state.EndReason = "" // same rule as the statement above
+			}
 			state.FirstRunAt = 0
 			if firstRunAt.Valid {
 				state.FirstRunAt = firstRunAt.Time.Unix()
@@ -1780,7 +1789,8 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
-// endReason is persisted with the status (empty or db.EndReasonBudget).
+// endReason is persisted with the status (empty, db.EndReasonBudget or
+// db.EndReasonWorkflowComplete) and mirrored on the live handle.
 func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -1796,6 +1806,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, 
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			state.EndReason = endReason
 			if state.CompletedAt == 0 {
 				state.CompletedAt = time.Now().Unix()
 			}
@@ -1830,6 +1841,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 				}
 			} else {
 				state.CompletedAt = 0
+				state.EndReason = "" // SetStatus clears it for a task that runs again
 			}
 		})
 	}

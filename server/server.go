@@ -1423,6 +1423,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[tasks] list metrics query failed — metrics zeroed: %v", err)
 	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	held, err := s.m.PG().ChatGPTPlanHeldTasks(r.Context())
+	if err != nil {
+		log.Printf("[tasks] held-task query failed — holds not shown: %v", err)
+	}
 	// company keeps the tasks scoped to that company (the sidebar switcher). A
 	// non-numeric id, or one no task is scoped to, returns an empty list.
 	companyParam := strings.TrimSpace(r.URL.Query().Get("company"))
@@ -1435,6 +1439,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
+		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		dto.Completion = taskCompletion(dto.Status, dto.EndReason, dto.GoalsTotal, dto.GoalsMet, held[taskID])
 		dtos = append(dtos, dto)
 	}
 	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
@@ -2379,6 +2385,11 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	s.applyTaskMetrics(&dto, t, metrics)
 	// Best effort: only this task's blocker, not the whole relation table.
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	held, err := s.m.PG().ChatGPTPlanTaskHeld(r.Context(), taskID)
+	if err != nil {
+		log.Printf("[tasks] hold query failed for %s — hold not shown: %v", t.ID, err)
+	}
+	dto.Completion = taskCompletion(dto.Status, dto.EndReason, dto.GoalsTotal, dto.GoalsMet, held)
 	blocker, _ := s.m.PG().TaskArchiveBlocker(taskID)
 	applyTaskArchiveBlockerID(&dto, blocker)
 	// Best effort: a failed read leaves planning out, as when no row exists.

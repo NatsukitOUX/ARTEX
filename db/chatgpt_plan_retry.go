@@ -656,6 +656,25 @@ func (d *DB) ChatGPTPlanTaskHeld(ctx context.Context, taskID int64) (bool, error
 	return held, err
 }
 
+// ChatGPTPlanHeldTasks returns the ids of every guarded task that is held.
+// The table has one row per held task, so this is small.
+func (d *DB) ChatGPTPlanHeldTasks(ctx context.Context) (map[int64]bool, error) {
+	rows, err := d.QueryContext(ctx, `SELECT task_id FROM chatgpt_plan_recovery_holds`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		held[id] = true
+	}
+	return held, rows.Err()
+}
+
 // ChatGPTPlanActionAssessmentFor returns the operator assessment of an action.
 func (d *DB) ChatGPTPlanActionAssessmentFor(ctx context.Context, taskID, intentID int64) (*ChatGPTPlanActionAssessment, error) {
 	var a ChatGPTPlanActionAssessment

@@ -18,6 +18,11 @@ export interface Task {
   created_unix?: number; // created_at as unix seconds (run-duration calc)
   completed_at?: string; // RFC3339 finish time (done/failed); "" if unfinished
   completed_unix?: number; // completed_at as unix seconds (0/undef if unfinished)
+  // end_reason qualifies a terminal status: "" ordinary, "budget", "workflow_complete".
+  end_reason?: string;
+  // completion is derived by the server from host records: "goals_verified",
+  // "workflow_complete" (finished, goal not verified), "held", or absent.
+  completion?: "goals_verified" | "workflow_complete" | "held" | "";
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
   queued?: boolean;

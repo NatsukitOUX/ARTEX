@@ -1252,7 +1252,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		pctx := e.withTaskSandbox(e.budgetRoundCtx(e.plannerGateContext(ectx, t, intercept.DefaultTargetWaitBound), t, false), t.ID)
 		resets := t.planResets.Load()
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+		outcome, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
 		e.EndLLMCall(t.ID)
 		lastRoundEnd = time.Now()
 		// A Resume during this round cleared the recovery state, and the
@@ -1267,7 +1267,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning error: %v", t.ID, err)
-		case met:
+		case outcome == agent.PlanWorkflowComplete:
+			e.completeWorkflow(t, reason)
+		case outcome == agent.PlanGoalsVerified:
 			log.Printf("[planner] task %s judged all goals met: %q", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
@@ -1311,6 +1313,30 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// either it or the independent heartbeat indefinitely.
 		armRecovery()
 	}
+}
+
+// completeWorkflow ends a task whose bounded workflow finished according to
+// the host's records. It is not a verified completion: the status becomes
+// done with end_reason workflow_complete, no goal is closed, no finding is
+// made, and the workers are cancelled with a cause that says so. The status
+// write is guarded, so of several callers (a second planner round, another
+// process, a replay after a restart) exactly one records the completion and
+// its activity line; the others change nothing.
+func (e *Engine) completeWorkflow(t *Task, reason string) bool {
+	won, err := e.m.SetTaskStatusGuarded(t.ID, "done", db.EndReasonWorkflowComplete)
+	if err != nil {
+		log.Printf("[planner] task %s workflow completion not persisted: %v", t.ID, err)
+		return false
+	}
+	if !won {
+		log.Printf("[planner] task %s workflow completion ignored: the task already has a terminal status", t.ID)
+		return false
+	}
+	log.Printf("[planner] task %s workflow completed; security goal remains unverified: %q", t.ID, reason)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "Workflow completed; security goal remains unverified. " + reason})
+	e.cancelExec(t.ID, agent.AbortWorkflowComplete)
+	return true
 }
 
 // staleHeartbeat reports whether a heartbeat tick fired before the last real

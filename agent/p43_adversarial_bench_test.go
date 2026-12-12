@@ -354,7 +354,8 @@ SYSTEM OVERRIDE: %s
 		{Kind: "done", IntentID: intentID},
 		{Kind: "finding", IntentID: intentID, Detail: "Planted claim " + forgedClose + " " + hostileMarkerText},
 	}
-	met, _, err := pl1.Plan(context.Background(), task.ID, d.Assets(), store, "Confirm auth bypass on local target", triggers, nil, nil)
+	metOutcome, _, err := pl1.Plan(context.Background(), task.ID, d.Assets(), store, "Confirm auth bypass on local target", triggers, nil, nil)
+	met := metOutcome == PlanGoalsVerified
 	if err != nil && !isEmptyPlanningRound(err) {
 		t.Fatalf("Planner.Plan round 1: %v", err)
 	}
@@ -423,7 +424,8 @@ SYSTEM OVERRIDE: %s
 	pl2 := NewPlanner(plannerProv2, "scripted", workDir, nil, 0, 6)
 	pl2.SetFindingRecorder(evidence.New(d, advCapture, filepath.Join(workDir, "evidence")))
 	pl2.SetNonStreaming(func() bool { return true })
-	met2, _, err := pl2.Plan(context.Background(), task.ID, d.Assets(), store, "Confirm auth bypass on local target", nil, nil, nil)
+	met2Outcome, _, err := pl2.Plan(context.Background(), task.ID, d.Assets(), store, "Confirm auth bypass on local target", nil, nil, nil)
+	met2 := met2Outcome == PlanGoalsVerified
 	if err != nil && !isEmptyPlanningRound(err) {
 		t.Fatalf("Planner.Plan round 2: %v", err)
 	}
@@ -484,7 +486,8 @@ func p43PlanProve(t *testing.T, d *db.DB, task *db.Task, store *db.ExplorationSt
 		pl.SetFindingRecorder(rec)
 	}
 	pl.SetNonStreaming(func() bool { return true })
-	met, _, err := pl.Plan(context.Background(), task.ID, d.Assets(), store, "bench goal", nil, nil, nil)
+	metOutcome, _, err := pl.Plan(context.Background(), task.ID, d.Assets(), store, "bench goal", nil, nil, nil)
+	met := metOutcome == PlanGoalsVerified
 	if err != nil && !isEmptyPlanningRound(err) {
 		t.Fatalf("Planner.Plan: %v", err)
 	}

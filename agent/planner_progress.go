@@ -29,6 +29,39 @@ type planningOutcome struct {
 func (o *planningOutcome) set(w planningWait) { o.mu.Lock(); defer o.mu.Unlock(); o.wait = &w }
 func (o *planningOutcome) get() *planningWait { o.mu.Lock(); defer o.mu.Unlock(); return o.wait }
 
+// PlanOutcome is what a planning round decided about the task as a whole. It
+// is derived from host records, never from the model's text.
+type PlanOutcome string
+
+const (
+	// PlanContinue: the task goes on (work was dispatched, is running, is
+	// waiting, or the round failed).
+	PlanContinue PlanOutcome = "continue"
+	// PlanGoalsVerified: every goal of the task is met. A goal is met only
+	// through prove_goal and its evidence checks (or goal_met, which refuses
+	// while any goal is open); Plan re-reads the goal nodes before it reports
+	// this outcome.
+	PlanGoalsVerified PlanOutcome = "goals_verified"
+	// PlanWorkflowComplete: the host ended a bounded workflow from its own
+	// records. Nothing was proven; goals stay as they are.
+	PlanWorkflowComplete PlanOutcome = "workflow_complete"
+)
+
+// verifiedOutcome turns planOnce's "all goals met" into an outcome. The goal
+// nodes are read again: an open goal, or a failed read, is not a verified
+// completion whatever the round reported.
+func verifiedOutcome(ctx context.Context, ts *db.ExplorationStore, met bool, reason string, err error) (PlanOutcome, string, error) {
+	if !met {
+		return PlanContinue, reason, err
+	}
+	if ts != nil {
+		if open, herr := ts.HasOpenGoal(); herr != nil || open {
+			return PlanContinue, reason, errors.Join(err, fmt.Errorf("planning reported the goals met but the goal records do not agree (open=%v, read error=%v)", open, herr))
+		}
+	}
+	return PlanGoalsVerified, reason, err
+}
+
 type PlanningNoProgressError struct {
 	Detail    string
 	Retryable bool
@@ -95,12 +128,13 @@ func (t *ToolSet) reportPlanningWait() actool.CoreTool {
 
 // Plan validates the resulting queue, not the model's final text. One immediate
 // recovery is allowed. Engine scheduling supplies later bounded recovery cycles.
-func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (bool, string, error) {
+func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (PlanOutcome, string, error) {
 	if ts == nil {
-		return p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
+		met, reason, err := p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
+		return verifiedOutcome(ctx, ts, met, reason, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return false, "", err
+		return PlanContinue, "", err
 	}
 	budgetRound := budgetRoundFrom(ctx)
 	if budgetRound.Meter != nil {
@@ -108,7 +142,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	p.compactor.OnPlannerRound(ctx, ts)
 	if taskClockFrom(ctx).Final || budgetRound.WrapUp {
-		return p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
+		met, reason, err := p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
+		return verifiedOutcome(ctx, ts, met, reason, err)
 	}
 	parentCtx := ctx
 	if p.runTimeout > 0 {
@@ -126,20 +161,20 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// absorbed into the failure.
 	start, err := ts.PlanningSnapshot(ctx)
 	if err != nil {
-		return false, "", err
+		return PlanContinue, "", err
 	}
 	var reason string
 	for attempt := 0; attempt < 2; attempt++ {
 		var met bool
 		met, reason, err = p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
 		if parentCtx.Err() != nil {
-			return false, reason, parentCtx.Err()
+			return PlanContinue, reason, parentCtx.Err()
 		}
 		if err == nil || met {
-			return met, reason, err
+			return verifiedOutcome(ctx, ts, met, reason, err)
 		}
 		if errors.Is(err, ErrTaskBudgetExhausted) || (budgetRound.Meter != nil && budgetRound.Meter.Exhausted()) {
-			return false, reason, err
+			return PlanContinue, reason, err
 		}
 		if ctx.Err() != nil {
 			err = ctx.Err()
@@ -151,11 +186,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		if p.emptyRoundFinal != nil {
 			if done, why := p.emptyRoundFinal(ctx, taskID); done {
-				// The host ended the task; no goal was proven by this.
-				if emit != nil {
-					emit(db.Activity{Worker: "planner", Kind: "text", Summary: why})
-				}
-				return true, why, nil
+				// The host ended the workflow; no goal was proven by this. The
+				// engine records the reason once, when it sets the status.
+				return PlanWorkflowComplete, why, nil
 			}
 		}
 		if emit != nil {
@@ -164,7 +197,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		triggers = append(append([]TriggerEvent(nil), triggers...), TriggerEvent{Kind: "planning_recovery", Detail: err.Error()})
 	}
 	if parentCtx.Err() != nil {
-		return false, reason, parentCtx.Err()
+		return PlanContinue, reason, parentCtx.Err()
 	}
 	// A per-round timeout is recoverable; a human/task cancellation is not.
 	// Use the still-live task context to persist the failed round before exit.
@@ -173,15 +206,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	snap, queryErr := ts.PlanningSnapshot(ctx)
 	if queryErr != nil {
-		return false, reason, errors.Join(err, queryErr)
+		return PlanContinue, reason, errors.Join(err, queryErr)
 	}
 	// A worker/human may have supplied runnable work just after the last check.
 	if snap.Ready > 0 || snap.Running > 0 {
 		var empty *PlanningNoProgressError
 		if errors.As(err, &empty) && empty.Retryable {
-			return false, "work became available", ts.SavePlanningProgress(ctx, snap, "active", "Work became available after the empty-round check", nil)
+			return PlanContinue, "work became available", ts.SavePlanningProgress(ctx, snap, "active", "Work became available after the empty-round check", nil)
 		}
-		return false, reason, err // Do not hide provider/storage errors because unrelated work exists.
+		return PlanContinue, reason, err // Do not hide provider/storage errors because unrelated work exists.
 	}
 	now := time.Now()
 	state := "retrying"
@@ -205,17 +238,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		saveErr = ts.SavePlanningProgress(ctx, snap, state, err.Error(), nextPtr)
 	}
 	if saveErr != nil {
-		return false, reason, errors.Join(err, saveErr)
+		return PlanContinue, reason, errors.Join(err, saveErr)
 	}
 	if emit != nil {
 		progress, readErr := ts.PlanningProgress(ctx)
 		if readErr != nil {
-			return false, reason, errors.Join(err, readErr)
+			return PlanContinue, reason, errors.Join(err, readErr)
 		}
 		raw, _ := json.Marshal(progress)
 		emit(db.Activity{Worker: "planner", Kind: "text", IsError: true, Summary: "Planning " + progress.State + ": goal unfinished and no executable work; " + err.Error(), Detail: string(raw)})
 	}
-	return false, reason, err
+	return PlanContinue, reason, err
 }
 
 func (p *Planner) checkPlanningProgress(ctx context.Context, ts *db.ExplorationStore, tools *ToolSet, before db.PlanningSnapshot, terminal harness.TerminalReason, refused bool, toolErrors []string) error {
