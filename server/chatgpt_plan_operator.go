@@ -109,6 +109,9 @@ type planRecoveryView struct {
 	// LiveResumeConfirmation is set for a live task: the phrase a resume
 	// decision must carry, because resuming allows further live model requests.
 	LiveResumeConfirmation string `json:"live_resume_confirmation,omitempty"`
+	// LiveToolTier is the stored tool tier of a live pilot task: 0 is the
+	// pilot's two tools, 1 adds read-only tools over the task's own records.
+	LiveToolTier *int `json:"live_tool_tier,omitempty"`
 }
 
 // planTaskStopped reports whether the task is paused in this process, so that
@@ -190,6 +193,9 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		// task's confirmation phrase with the decision. Shown here so that
 		// the operator knows before deciding; it does not block.
 		view.LiveResumeConfirmation = planPilotConfirmation(taskID)
+		if pilot, perr := pg.ChatGPTPlanPilotTaskOf(ctx, taskID); perr == nil && pilot != nil {
+			view.LiveToolTier = &pilot.ToolTier
+		}
 		if reason := s.planPilotResumeBlocked(ctx, taskID); reason != "" {
 			view.ResumeBlocked = append(view.ResumeBlocked, reason)
 		}

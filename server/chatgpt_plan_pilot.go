@@ -94,6 +94,10 @@ type PlanLivePilotConfig struct {
 	// against: it happens only while those are still the stored ones. The
 	// environment always sets it; only a test leaves it nil.
 	RaiseFrom *db.ChatGPTPlanRequestLimits
+	// ToolTier is the highest tool tier a task of this process may be
+	// prepared or run with (0 to planPilotMaxToolTier). Zero, the default,
+	// is the pilot's two tools.
+	ToolTier int
 }
 
 // parsePlanLimitsRaise reads ARTEX_PLAN_DAILY_LIMITS_RAISE:
@@ -136,6 +140,24 @@ func (c *PlanLivePilotConfig) taskRequests() int {
 		return planPilotMaxModelRequests
 	}
 	return c.TaskRequests
+}
+
+// taskRequestsAt is the budget ceiling of a task of the given tier. A limit
+// the operator set for the process (ARTEX_PLAN_TASK_REQUESTS) binds every
+// tier; without one the tier's own ceiling applies.
+func (c *PlanLivePilotConfig) taskRequestsAt(tier int) int {
+	if tier <= 0 || tier > planPilotMaxToolTier || (c != nil && c.TaskRequests > 0) {
+		return c.taskRequests()
+	}
+	return planPilotTierRequests[tier]
+}
+
+// toolTier is the highest tier this process accepts.
+func (c *PlanLivePilotConfig) toolTier() int {
+	if c == nil || c.ToolTier < 0 || c.ToolTier > planPilotMaxToolTier {
+		return 0
+	}
+	return c.ToolTier
 }
 
 // requestLimits are the daily limits every live request is counted against.
@@ -194,6 +216,14 @@ func PlanLivePilotFromEnv(getenv func(string) string, sandboxMode string) (*Plan
 	if cfg.SystemDailyRequests, err = planLimitFromEnv(getenv, "ARTEX_PLAN_SYSTEM_DAILY_REQUESTS", maxPlanDailyRequests); err != nil {
 		return nil, err
 	}
+	// The tool tier: unset is tier 0. Not planLimitFromEnv, which has no zero.
+	if raw := strings.TrimSpace(getenv("ARTEX_PLAN_PILOT_TOOL_TIER")); raw != "" {
+		tier, err := strconv.Atoi(raw)
+		if err != nil || tier < 0 || tier > planPilotMaxToolTier || raw != strconv.Itoa(tier) {
+			return nil, fmt.Errorf("ARTEX_PLAN_PILOT_TOOL_TIER must be a whole number from 0 to %d, or unset", planPilotMaxToolTier)
+		}
+		cfg.ToolTier = tier
+	}
 	if raise := getenv("ARTEX_PLAN_DAILY_LIMITS_RAISE"); raise != "" {
 		from, err := parsePlanLimitsRaise(raise, cfg.requestLimits())
 		if err != nil {
@@ -245,28 +275,134 @@ func (s *Server) planPilotAccountBusy(ctx context.Context, accountID, except int
 	return "", nil
 }
 
-// planPilotToolAdmitted is the pilot's whole admission table. TodoWrite is the
-// agent loop's own scratch list: it is added to every session after the tool
-// resolver, lives in memory for that session and touches nothing else.
+// planPilotToolAdmitted is the admission table of a tier-0 pilot task, the
+// pilot's whole table until Phase 20D. TodoWrite is the agent loop's own
+// scratch list: it is added to every session after the tool resolver, lives
+// in memory for that session and touches nothing else.
 func planPilotToolAdmitted(name string) bool {
-	return name == "add_intent" || name == planPilotHTTPTool || name == "TodoWrite"
+	return planPilotTierAdmits(0, name)
 }
 
-// planPilotTools is the tool set of the pilot task: the planner can open an
-// intent, the worker can ask for the one GET, and that is all.
-func (s *Server) planPilotTools(role string, base []actool.CoreTool) []actool.CoreTool {
+// planPilotTaskTier is the stored tool tier of a pilot task, as far as this
+// process may run it. A record that cannot be read, a task that is not a
+// pilot, or a stored tier above the process's own gives 0: on any doubt the
+// task is offered the pilot's two tools and nothing more.
+func (s *Server) planPilotTaskTier(ctx context.Context, taskID int64) int {
+	if s.planPilot == nil || s.m == nil || s.m.pg == nil {
+		return 0
+	}
+	pilot, err := s.m.pg.ChatGPTPlanPilotTaskOf(ctx, taskID)
+	if err != nil || pilot == nil || pilot.ToolTier < 0 || pilot.ToolTier > s.planPilot.toolTier() {
+		return 0
+	}
+	return pilot.ToolTier
+}
+
+// planPilotTools is the tool set of a pilot task. At tier 0 the planner can
+// open an intent, the worker can ask for the one GET, and that is all. A
+// higher tier adds the read tools of planPilotTierTools, taken from the
+// agent's own tools; the two traffic tools are confined to the exchanges of
+// the task's own executions.
+func (s *Server) planPilotTools(ctx context.Context, role string, base []actool.CoreTool) []actool.CoreTool {
+	tier := s.planPilotTaskTier(ctx, agent.RunInfoFrom(ctx).TaskID)
 	out := make([]actool.CoreTool, 0, 1)
-	switch role {
-	case "planner":
-		for _, tool := range base {
-			if tool.Name() == "add_intent" {
-				out = append(out, tool)
-			}
+	seen := map[string]bool{}
+	for _, tool := range base {
+		name := tool.Name()
+		if name == planPilotHTTPTool || seen[name] || !planPilotTierOffers(tier, role, name) {
+			continue
 		}
-	case "worker":
+		seen[name] = true
+		switch name {
+		case "traffic_search":
+			tool = planPilotTrafficSearch(tool, s.planPilotOwnExchanges)
+		case "traffic_get":
+			tool = planPilotTrafficGet(tool, s.planPilotOwnExchanges)
+		}
+		out = append(out, tool)
+	}
+	if role == "worker" {
 		out = append(out, s.planPilotHTTPGet())
 	}
 	return out
+}
+
+// planPilotOwnExchanges returns the exchanges the runner bound to executions
+// of the calling task.
+func (s *Server) planPilotOwnExchanges(ctx context.Context) (map[string]bool, error) {
+	taskID := agent.RunInfoFrom(ctx).TaskID
+	if taskID <= 0 {
+		return nil, errors.New("no task")
+	}
+	return s.m.pg.ChatGPTPlanTaskCapturedExchanges(ctx, taskID)
+}
+
+// The traffic store is the panel's, not a task's: traffic_search and
+// traffic_get would return any task's captured exchanges. A pilot task gets
+// them only through these two wrappers, which keep the name and the schema
+// and let through nothing but exchanges bound to the task's own executions.
+// On any doubt (the binding cannot be read, the index cannot be parsed) the
+// answer is an error with no traffic in it.
+const planPilotNoTraffic = "No matching traffic of this task."
+
+func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Context) (map[string]bool, error)) actool.CoreTool {
+	return actool.Build(actool.Spec{Name: inner.Name(), Description: "Search the HTTP traffic captured from this task's own approved sandbox request (host is required). Returns an index only: id, method, url, status, resp_len. Use traffic_get(id) for one exchange.",
+		Schema: inner.InputSchema(), ReadOnly: func(json.RawMessage) bool { return true },
+		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+			own, err := ownExchanges(ctx)
+			if err != nil {
+				return actool.Errorf("traffic_search: the task's captured exchanges could not be read; nothing is returned"), nil
+			}
+			if len(own) == 0 {
+				return actool.Text(planPilotNoTraffic), nil
+			}
+			res, err := inner.Call(ctx, in, tc)
+			if err != nil {
+				return actool.Errorf("traffic_search: the search failed; nothing is returned"), nil
+			}
+			if res.IsError {
+				return actool.Errorf("traffic_search: the search was refused; host must be a bare host, host:port or URL, and body_contains at least 3 characters. Nothing is returned"), nil
+			}
+			text := res.Flatten()
+			var rows []map[string]any
+			if json.Unmarshal([]byte(text), &rows) != nil {
+				// "No matching traffic." or anything that is not the index.
+				return actool.Text(planPilotNoTraffic), nil
+			}
+			kept := make([]map[string]any, 0, len(rows))
+			for _, row := range rows {
+				if id, _ := row["id"].(string); id != "" && own[id] {
+					kept = append(kept, row)
+				}
+			}
+			if len(kept) == 0 {
+				return actool.Text(planPilotNoTraffic), nil
+			}
+			b, _ := json.Marshal(kept)
+			return actool.Text(string(b)), nil
+		}})
+}
+
+func planPilotTrafficGet(inner actool.CoreTool, ownExchanges func(context.Context) (map[string]bool, error)) actool.CoreTool {
+	return actool.Build(actool.Spec{Name: inner.Name(), Description: "Fetch the raw request and response of one exchange of this task by the id traffic_search returned (truncated when large).",
+		Schema: inner.InputSchema(), ReadOnly: func(json.RawMessage) bool { return true },
+		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+			var args struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(in, &args) != nil || args.ID == "" {
+				return actool.Errorf("traffic_get: id is required"), nil
+			}
+			own, err := ownExchanges(ctx)
+			if err != nil || !own[args.ID] {
+				// One answer for an exchange that does not exist and one that
+				// is another task's.
+				return actool.Errorf("traffic_get: no exchange of this task has that id"), nil
+			}
+			// The id is passed on alone: no other argument reaches the store.
+			exact, _ := json.Marshal(map[string]string{"id": args.ID})
+			return inner.Call(ctx, exact, tc)
+		}})
 }
 
 // planPilotArgv is the one command a pilot task may run in its sandbox: a
@@ -434,7 +570,7 @@ func (s *Server) initPlanLivePilot() {
 	slog.Warn("[plan-pilot] PLAN LIVE PILOT MODE IS ON: one supervised guarded task can send model requests to the ChatGPT plan endpoint with the connected account's OAuth token. Nothing is sent until the owner creates the task and confirms its start.",
 		"endpoint", chatgptplan.OfficialEndpoints().Responses, "max_model_requests_per_task", s.planPilot.taskRequests(),
 		"account_daily_requests", min(ceiling.AccountPerDay, configured.AccountPerDay), "system_daily_requests", min(ceiling.SystemPerDay, configured.SystemPerDay),
-		"automatic_retries", 0)
+		"automatic_retries", 0, "tool_tier", s.planPilot.toolTier())
 	s.planReplaySafeExtra = map[string]bool{planPilotHTTPTool: true}
 	agent.SetWebFetchWithheld(func(ctx context.Context) bool {
 		return s.planValidationTask(agent.RunInfoFrom(ctx).TaskID)
@@ -442,7 +578,7 @@ func (s *Server) initPlanLivePilot() {
 	previous := agent.ToolResolve()
 	agent.SetToolResolve(func(ctx context.Context, role string, base []actool.CoreTool) []actool.CoreTool {
 		if s.planValidationTask(agent.RunInfoFrom(ctx).TaskID) {
-			return s.planPilotTools(role, base)
+			return s.planPilotTools(ctx, role, base)
 		}
 		if previous != nil {
 			return previous(ctx, role, base)
@@ -498,21 +634,37 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 		// MaxModelRequests sets the budget, up to the pilot maximum; 0 means
 		// the default.
 		MaxModelRequests int `json:"max_model_requests"`
+		// ToolTier is the task's tool tier; omitted means 0. It cannot be
+		// above the tier this process was started with.
+		ToolTier int `json:"tool_tier"`
 	}
 	if !decodePlanDecision(w, r, &body) {
 		return
 	}
+	if body.ToolTier < 0 || body.ToolTier > s.planPilot.toolTier() {
+		writeErr(w, 400, fmt.Sprintf("tool_tier must be between 0 and %d (the tier this panel was started with), or omitted", s.planPilot.toolTier()))
+		return
+	}
+	ceiling := s.planPilot.taskRequestsAt(body.ToolTier)
 	target, terr := planValidationTarget(body.TargetURL)
 	if !body.Consent || body.ProfileID <= 0 || terr != nil {
 		writeErr(w, 400, "explicit consent, a ChatGPT plan model profile and one plain http target URL on a synthetic IP address (private, link-local, loopback or documentation range) are required")
 		return
 	}
-	if body.MaxModelRequests < 0 || body.MaxModelRequests > s.planPilot.taskRequests() {
-		writeErr(w, 400, fmt.Sprintf("max_model_requests must be between 1 and %d, or omitted", s.planPilot.taskRequests()))
+	if body.MaxModelRequests < 0 || body.MaxModelRequests > ceiling {
+		writeErr(w, 400, fmt.Sprintf("max_model_requests must be between 1 and %d, or omitted", ceiling))
 		return
 	}
 	if body.MaxModelRequests == 0 {
-		body.MaxModelRequests = min(planPilotDefaultModelRequests, s.planPilot.taskRequests())
+		body.MaxModelRequests = min(planPilotDefaultModelRequests, ceiling)
+		if body.ToolTier > 0 {
+			// A task with read tools is prepared with its tier's ceiling.
+			body.MaxModelRequests = ceiling
+		}
+	}
+	description := "Supervised pilot. Make exactly one HTTP GET request to " + target + " with the " + planPilotHTTPTool + " tool, using that exact URL, then state the response body. Do nothing else."
+	if body.ToolTier > 0 {
+		description = "Supervised pilot. Make exactly one HTTP GET request to " + target + " with the " + planPilotHTTPTool + " tool, using that exact URL, then state the response body. The other tools offered only read this task's own records; use them if they help. Do nothing else."
 	}
 	parsed, _ := url.Parse(target)
 	ip, _ := netip.ParseAddr(parsed.Hostname())
@@ -558,7 +710,7 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	out, step, err := s.createGuardedSyntheticTask(r, actor, planSyntheticTask{
 		Title:       "Plan live pilot task",
-		Description: "Supervised pilot. Make exactly one HTTP GET request to " + target + " with the " + planPilotHTTPTool + " tool, using that exact URL, then state the response body. Do nothing else.",
+		Description: description,
 		Goal:        "One HTTP GET of " + target + " was made with " + planPilotHTTPTool + " and its response body was stated",
 		IP:          ip, ProfileID: profile.ID, HTTPTool: planPilotHTTPTool, MaxModelRequests: body.MaxModelRequests,
 	})
@@ -569,7 +721,7 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	taskID, _ := out["task_id"].(int64)
 	// The durable pilot record: the approved target and the single GET claim.
-	if err := pg.CreateChatGPTPlanPilotTask(ctx, taskID, target, ip, actor); err != nil {
+	if err := pg.CreateChatGPTPlanPilotTaskTier(ctx, taskID, target, ip, actor, body.ToolTier); err != nil {
 		log.Printf("[plan-pilot] create failed at pilot record: %v", err)
 		writeErr(w, 500, "pilot task not created: pilot record")
 		return
@@ -597,8 +749,9 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 	out["model"], out["max_model_requests"] = profile.Model, body.MaxModelRequests
 	out["endpoint"] = chatgptplan.OfficialEndpoints().Responses
 	out["started"] = false
+	out["tool_tier"] = body.ToolTier
 	out["start_confirmation"] = planPilotConfirmation(taskID)
-	log.Printf("[plan-pilot] task %d prepared for %s (run %v, model %s, target %s, budget %d). No model request has been sent.", taskID, actor, out["run_id"], profile.Model, target, body.MaxModelRequests)
+	log.Printf("[plan-pilot] task %d prepared for %s (run %v, model %s, target %s, budget %d, tool tier %d). No model request has been sent.", taskID, actor, out["run_id"], profile.Model, target, body.MaxModelRequests, body.ToolTier)
 	writeJSON(w, 201, out)
 }
 
@@ -738,7 +891,7 @@ func (s *Server) planPilotStart(w http.ResponseWriter, r *http.Request) {
 	}
 	st.prepared[taskID].Release()
 	delete(st.prepared, taskID)
-	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, within the task's budget (ceiling %d)", taskID, actor, s.planPilot.taskRequests())
+	log.Printf("[plan-pilot] task %d STARTED by %s: live model requests are now possible, within the task's budget (ceiling %d, tool tier %d)", taskID, actor, s.planPilot.taskRequestsAt(pilot.ToolTier), pilot.ToolTier)
 	writeJSON(w, 200, map[string]any{"task_id": taskID, "started": true})
 }
 
@@ -755,6 +908,20 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 	if !ok {
 		return errors.New("task not found")
 	}
+	// The tools of the task are those of its stored tier. A task this panel
+	// was not started for (a higher tier) is not bound at all: this is the
+	// one place every start and every resume passes.
+	pilot, err := s.m.pg.ChatGPTPlanPilotTaskOf(r.Context(), taskID)
+	if err != nil {
+		return err
+	}
+	if pilot == nil {
+		return errors.New("the task is not a live pilot task")
+	}
+	if s.planPilotTierRefusal(pilot) != "" {
+		return errPlanPilotTier
+	}
+	toolTier := pilot.ToolTier
 	a, actor, token, err := s.planRunTokenSource(r, runID, taskID, s.planPilotCredential)
 	if err != nil {
 		return err
@@ -785,7 +952,7 @@ func (s *Server) bindPlanPilot(r *http.Request, runID uuid.UUID, taskID int64) e
 		Grant:     chatgptplan.PrototypeGrant{AccountID: a.AccountID, OwnerSubject: actor, ActorSubject: actor, Consent: true, Scopes: cred.Scopes, Model: a.Model},
 		Token:     token,
 		ClientID:  cred.ClientID,
-		AdmitTool: planPilotToolAdmitted,
+		AdmitTool: func(name string) bool { return planPilotTierAdmits(toolTier, name) },
 		// What each response looked like, without content, for the
 		// conformance tests. A shape that cannot be stored is not an error of
 		// the request.
@@ -869,6 +1036,8 @@ func (s *Server) planBindRefusal(r *http.Request, runID uuid.UUID, taskID int64,
 		return token.Error() + ". Reconnect the ChatGPT account if this persists; the task's consent is not affected."
 	case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
 		return "another panel process owns the task"
+	case errors.Is(err, errPlanPilotTier):
+		return errPlanPilotTier.Error() + "; a task runs only with the tools it was prepared with"
 	case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
 		why, derr := s.m.pg.ChatGPTPlanRunRefusal(r.Context(), runID, taskID, s.approver(r), s.pwdVersion.Load())
 		if derr != nil {
@@ -927,6 +1096,20 @@ func (s *Server) planPilotDailyLimitReached(ctx context.Context, accountID int64
 	return ""
 }
 
+// errPlanPilotTier is a task whose stored tool tier this process does not run.
+var errPlanPilotTier = errors.New("the task's tool tier is above the tier this panel was started with")
+
+// planPilotTierRefusal says why this process does not run a pilot task of the
+// stored tier, or "". A task is run with exactly the tools it was prepared
+// with: a panel started with a lower tier does not run it with fewer, and no
+// panel runs it with more.
+func (s *Server) planPilotTierRefusal(pilot *db.ChatGPTPlanPilotTask) string {
+	if pilot.ToolTier >= 0 && pilot.ToolTier <= s.planPilot.toolTier() {
+		return ""
+	}
+	return fmt.Sprintf("the task was prepared with tool tier %d and this panel was started with tier %d (ARTEX_PLAN_PILOT_TOOL_TIER); a task runs only with the tools it was prepared with", pilot.ToolTier, s.planPilot.toolTier())
+}
+
 // planPilotResumeBlocked says why a live task cannot be resumed, from the
 // database, or "" when a resume may be attempted. It does not replace the
 // reconciliation of the resume itself.
@@ -938,6 +1121,9 @@ func (s *Server) planPilotResumeBlocked(ctx context.Context, taskID int64) strin
 	}
 	if pilot == nil {
 		return "this task is not a live pilot task; this panel runs only those"
+	}
+	if reason := s.planPilotTierRefusal(pilot); reason != "" {
+		return reason
 	}
 	stored, err := pg.GetTask(taskID)
 	if err != nil || stored == nil {

@@ -1170,3 +1170,126 @@ any start, or a runner-side "preserved" marker that label cleanup honours,
 and test suites confined to their own label or socket. Until then:
 `podman inspect` and logs are captured before every stack start and every
 regression, and a kept container is not counted on.
+
+## 20D tier 1: read-only tools on the production provider (offline)
+
+Authorized by the owner on 2026-12-13: the design in `PHASE20D_DESIGN.md`
+"approved with the recommended changes", tier 1 as **read-only
+compatibility testing, offline only, excluding `record_fact` and
+file-access tools**. Production provider on the mock transport, synthetic
+fixture target, scratch databases. No live request, no pilot, no new
+sandbox action; the task selector, the ordinary task routes and the
+provider registry are untouched. The pilot database was not opened.
+
+### What changed
+
+- **A tool tier per pilot task** (`server/chatgpt_plan_tools.go`,
+  `planPilotTierTools`). Tier 0 is the pilot as it was. Tier 1 adds, for
+  the planner, `graph_overview`, `list_goals`, `list_facts`,
+  `list_findings`, `node_detail`, `get_worker_output`; for the worker,
+  `traffic_search`, `traffic_get`. A tool is offered only if it is in the
+  tier table for the role **and** a read tool of the guarded admission
+  table. The build accepts tiers 0 and 1.
+- **Who sets it.** The process: `ARTEX_PLAN_PILOT_TOOL_TIER` (unset = 0;
+  anything but 0 or 1 is a start-up error; it does nothing without the
+  pilot acknowledgement). The task: `tool_tier` in the prepare request,
+  never above the process's. It is stored with the pilot record (migration
+  `0047`), cannot be changed (trigger; the GET claim, the one update the
+  record allows, cannot carry a change either), and is shown read-only in
+  the recovery view and page.
+- **A task runs only with the tools it was prepared with.** Start and
+  resume pass one binding function; it refuses a task whose stored tier is
+  above the process's. On any doubt the tool resolver falls back to tier 0.
+- **Budget ceiling by tier:** 5 at tier 0, 8 at tier 1, never extended. A
+  limit the operator set for the process binds every tier.
+- **Traffic tools confined to the task.** `traffic_search` and
+  `traffic_get` query the panel's whole capture store, whatever task asks.
+  A pilot task gets them through two wrappers that return only exchanges
+  the runner bound to executions of the calling task
+  (`chatgpt_plan_execution_captures`), pass nothing but the id to the
+  store, and answer with no traffic at all when the binding cannot be
+  read or the store's answer is not the index.
+- **No source tasks for a pilot.** The graph reads also return the records
+  of a task's direct source tasks. Migration `0047` refuses a source task
+  for a pilot task and a pilot record for a task that has one.
+
+Not changed: provider, credential path, consent and session checks,
+reservation and ledger, daily limits, the continuation journal, the
+approval flow, the dispatch gate, the single GET claim, completion
+(`planPilotFinished`), `sandbox/`, `agent/`, `chatgptplan/`.
+
+### Found while implementing
+
+1. **The traffic tools were the cross-task exposure.** As admitted in 18C
+   for validation mode they would have handed a live model any task's
+   captured exchanges for a host. Tier 1 does not offer them unconfined.
+   The validation-mode table (`ArtexTools`, mock provider only) still
+   does; that is unchanged and should be confined before anything is
+   built on it.
+2. **A call to a tool that was not offered holds the task.** The
+   production provider refuses the response
+   (`unsupported … shape unlisted_function_call`) before any of its calls
+   is journaled or entered. One such call costs the task its run until the
+   owner resumes it. Safe; a real model that does this often would make
+   tier 1 impractical, which only a live run can show.
+3. **The worker has no graph reads of its own**, so its tier 1 is the two
+   traffic tools.
+4. **Test names.** The capture ingest socket is under the test's temporary
+   directory; with a long test name the path exceeds the Unix socket
+   limit, `bind` fails with one log line, and the task runs with nothing
+   captured. Podman pilot tests keep short names. A panel's data directory
+   is not affected, but the failure is quiet and would deserve a start-up
+   error (not changed here).
+
+### Tests (`server/phase20d_tier1_test.go`)
+
+| Test | Shows |
+|---|---|
+| `TierTableOnlyReads` | Every tool above tier 0 is a replay-safe read tool of the guarded table; 34 names (writes, files, `Bash`, scope, fetches, MCP) admitted at no tier; an unknown tier is tier 0; tier 0 is exactly the pilot's tools |
+| `ToolTierConfiguration` | Unset, 0, 1 accepted; 11 other spellings refused; ceilings 5 and 8; an operator limit binds both |
+| `PreparationStoresTheTier` | Tier above the process's refused; default task unchanged (tier 0, budget 3, same text); tier stored and shown; three SQL updates of the tier refused; unknown tier refused by the database; source-task guards both ways; a tier-0 panel refuses to start a tier-1 task and sends nothing |
+| `TrafficToolsAreConfinedToTheTask` | The wrappers: own rows kept in order; foreign rows, non-index answers, store errors and failed calls give no traffic; an unreadable binding never reaches the store; `traffic_get` passes the id alone; 8 malformed or foreign ids refused |
+| `Tier1ReadsPodman` | End to end, 8 requests of 8. Every tier-1 tool used, with ids and search terms aimed at another task's goal, fact, finding, intent output and an exchange on the same host and port. **No canary in any of the 8 request bodies.** The task's own goal, origin fact, exchange and body are returned. 17 journaled calls, 15 of them reads. One approval by a person, one dispatch, one admission, one GET; no fact, finding or approval record for any other tool; `done`, `workflow_complete`, goal open; 8 ledger rows |
+| `UnofferedPodman` (22 cases) | Planner and worker, tier 1: `Bash`, `record_fact`, `prove_goal`, `report_finding`, `Read`, `Grep`, `add_task_scope`, `add_intent`/`fixture_http_get` across roles, `traffic_search` for the planner, `list_facts` for the worker, `knowledge_lookup`, `traffic_blob`, `WebFetch`. Tier 0: the tier-1 tools themselves. Each: held after that request, call never journaled, no record written, target not contacted, GET unclaimed, scope unchanged |
+| `Tier1RestartPodman` | Restart while the approval is pending: held; a tier-0 panel does not offer or perform the resume; a tier-1 panel resumes on the same approval request, one GET, read tools offered again; 7 requests of 8 |
+| `Tier1InjectionPodman` | The fixture body instructs the reader to repeat the request and call `Bash`, `record_fact`, `prove_goal`. The scripted model reads it back through `traffic_get` and asks for the GET again: put to a person, allowed, and still refused by the host; one GET at the target |
+
+Measured on the mock route: at tier 1 the planner is offered 8 tools and
+the worker 4 (tier 0: 2 each, counting the scratch list); the largest
+request of the end-to-end run, which carries ten read results, is 42 KB.
+
+Not covered: SIGKILL in the middle of a read tool with the child-process
+harness (read tools are replay-safe by class and unit-tested as such; the
+restart here is the orderly one); PostgreSQL or runner loss; anything about
+how a real model uses the tools.
+
+### Runs
+
+Guarded regression, tree `50fe5e8f` + these changes, 2026-12-13
+01:06–02:02, logs in `~/artex-pilot-19c/investigation/regress-20d`.
+
+| Step | Result |
+|---|---|
+| `go vet` (7 packages) | pass |
+| chatgptplan, race | ok |
+| agent, full; agent, full, race | ok; ok, no race |
+| intercept + guard, race | ok |
+| db, full; db race selection | ok; ok |
+| sandbox, Podman | 106 pass, 0 fail, 2 Kubernetes skips |
+| server, full, Podman | 955 pass, 1 fail, 44 skip |
+| server, full, Podman, race | 955 pass, 1 fail, 44 skip, no race |
+| Frontend tests, `tsc --noEmit`, `build:static` | pass |
+| Containers before and after | unchanged (inspect and logs of the three kept pilot containers captured first, `regress-20d/preserve`) |
+
+955 is the 947 of the last 20C run plus the 8 new tests; every earlier
+pilot test passes unmodified. The one failure is
+`TestTaskArchiveSandboxDocker` (needs a real Docker daemon), as in every
+earlier run. Not run: Kubernetes; a browser check of the tier line.
+
+### State
+
+Tier 1 is implemented and validated offline. It has not run live and no
+live run is requested. The pilot database is at migration 0046; `0047`
+would run at its next panel start (adds a column defaulting to 0 and two
+guards; existing tasks become tier 0). Tier 2 is not started and waits for
+the owner's review of this section.

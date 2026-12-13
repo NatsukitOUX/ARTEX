@@ -23,6 +23,8 @@ export type RecoveryView = {
   // Set for a live task: resuming allows further live model requests, so the
   // decision must carry this phrase, typed by the operator.
   live_resume_confirmation?: string;
+  // Set for a live pilot task: the tool tier it was prepared with (read only).
+  live_tool_tier?: number;
   calls: RecoveryCall[] | null; retry_attempts: RetryAttempt[] | null;
   recovery_blocks: { classification: string; reason: string; recorded_at: string; tool_use_id?: string }[] | null;
   claims: { actor: string; kind: string; outcome: string; detail: string; claimed_at: string }[] | null;

@@ -17,6 +17,8 @@ type ChatGPTPlanPilotTask struct {
 	TargetIP   netip.Addr
 	PreparedBy string
 	PreparedAt time.Time
+	// ToolTier is the tool tier the task was prepared with; it never changes.
+	ToolTier int
 	// The claim; Claimed is false until a dispatch takes it.
 	Claimed       bool
 	ClaimedAt     time.Time
@@ -32,12 +34,39 @@ var ErrChatGPTPlanPilotGETUsed = errors.New("the pilot task has already used its
 // CreateChatGPTPlanPilotTask marks a task as a live pilot with its approved
 // target. A task is marked once.
 func (d *DB) CreateChatGPTPlanPilotTask(ctx context.Context, taskID int64, targetURL string, targetIP netip.Addr, preparedBy string) error {
-	if taskID <= 0 || !targetIP.IsValid() || preparedBy == "" {
+	return d.CreateChatGPTPlanPilotTaskTier(ctx, taskID, targetURL, targetIP, preparedBy, 0)
+}
+
+// CreateChatGPTPlanPilotTaskTier is CreateChatGPTPlanPilotTask with the
+// task's tool tier. The database refuses a tier it does not know, a later
+// change of the tier, and a task that has source tasks.
+func (d *DB) CreateChatGPTPlanPilotTaskTier(ctx context.Context, taskID int64, targetURL string, targetIP netip.Addr, preparedBy string, toolTier int) error {
+	if taskID <= 0 || !targetIP.IsValid() || preparedBy == "" || toolTier < 0 {
 		return errors.New("invalid pilot task record")
 	}
-	_, err := d.ExecContext(ctx, `INSERT INTO chatgpt_plan_pilot_tasks(task_id,target_url,target_ip,prepared_by) VALUES($1,$2,$3::inet,$4)`,
-		taskID, targetURL, targetIP.Unmap().String(), preparedBy)
+	_, err := d.ExecContext(ctx, `INSERT INTO chatgpt_plan_pilot_tasks(task_id,target_url,target_ip,prepared_by,tool_tier) VALUES($1,$2,$3::inet,$4,$5)`,
+		taskID, targetURL, targetIP.Unmap().String(), preparedBy, toolTier)
 	return err
+}
+
+// ChatGPTPlanTaskCapturedExchanges returns the ids of the traffic exchanges
+// the runner bound to executions of this task. Nothing a proxy delivered or a
+// worker sent contributes to that binding.
+func (d *DB) ChatGPTPlanTaskCapturedExchanges(ctx context.Context, taskID int64) (map[string]bool, error) {
+	rows, err := d.QueryContext(ctx, `SELECT exchange_id FROM chatgpt_plan_execution_captures WHERE task_id=$1`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 // ChatGPTPlanPilotTaskOf returns the pilot record of a task, or nil when the
@@ -48,8 +77,8 @@ func (d *DB) ChatGPTPlanPilotTaskOf(ctx context.Context, taskID int64) (*ChatGPT
 	var claimedAt sql.NullTime
 	var intent sql.NullInt64
 	var toolUse, digest sql.NullString
-	err := d.QueryRowContext(ctx, `SELECT task_id,target_url,host(target_ip),prepared_by,prepared_at,get_claimed_at,get_intent_id,get_tool_use_id,get_request_digest
- FROM chatgpt_plan_pilot_tasks WHERE task_id=$1`, taskID).Scan(&p.TaskID, &p.TargetURL, &ip, &p.PreparedBy, &p.PreparedAt, &claimedAt, &intent, &toolUse, &digest)
+	err := d.QueryRowContext(ctx, `SELECT task_id,target_url,host(target_ip),prepared_by,prepared_at,tool_tier,get_claimed_at,get_intent_id,get_tool_use_id,get_request_digest
+ FROM chatgpt_plan_pilot_tasks WHERE task_id=$1`, taskID).Scan(&p.TaskID, &p.TargetURL, &ip, &p.PreparedBy, &p.PreparedAt, &p.ToolTier, &claimedAt, &intent, &toolUse, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
