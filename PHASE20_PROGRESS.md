@@ -1293,3 +1293,124 @@ live run is requested. The pilot database is at migration 0046; `0047`
 would run at its next panel start (adds a column defaulting to 0 and two
 guards; existing tasks become tier 0). Tier 2 is not started and waits for
 the owner's review of this section.
+
+## 20D tier 1: provisional acceptance and open concerns (2026-12-13)
+
+The owner provisionally accepted the tier-1 offline validation and had
+`d4407362`, with `50fe5e8f` before it, pushed to
+`feature/chatgpt-plan-provider` for independent review (remote head
+verified as `d4407362`). Until that review is complete: no tier 2, no
+further change, no live request, no new pilot, no added execution
+permission. The concerns below are recorded for the reviewer. None is
+remediated.
+
+### C1. Traffic isolation is established on mock transport and synthetic data only
+
+- What is shown: with one foreign exchange planted directly in the capture
+  store for the same host and port, the two wrapped tools returned only
+  the exchange bound to the task. The wrappers' failure paths are
+  unit-tested against a fake store.
+- What is not shown: the same on a store holding real captures of many
+  tasks, WebSocket or streamed exchanges, rewritten exchanges, oversized
+  bodies (`traffic_get` prints a blob reference for those; `traffic_blob`
+  is not offered, so the reference is inert, but it is content-derived),
+  or exchanges whose binding row is written late. The wrappers filter the
+  store's answer after the store has searched everything: paging is by the
+  unfiltered result, so a task's own exchange can sit behind foreign rows
+  on a later page, and the search itself still runs over other tasks'
+  bodies (`body_contains`). Nothing foreign is returned, but whether the
+  task has a match on a page is not independent of foreign data.
+- The isolation depends on one table, `chatgpt_plan_execution_captures`,
+  being written only by the runner-validated ingest. That was reviewed in
+  17D, not again here.
+- **Validation mode still offers the unconfined traffic tools**
+  (`planGuardedTools`, `ArtexTools`). It reaches only the loopback mock,
+  so nothing leaves the machine, but any later work that takes that table
+  as "what a guarded task may have" inherits the exposure. The same holds
+  for `get_finding_traffic`, which no tier offers and which was not
+  examined.
+- The graph reads were tested against one unrelated task. Company-level
+  records shared between tasks (assets, coverage figures in
+  `graph_overview`) were checked for one planted address only.
+
+### C2. A person is asked to approve an action the host will refuse
+
+In the injection test the model asked for the GET a second time. The
+request was put to a person as a new approval, the person allowed it, and
+the host then refused it (the intent's dispatch journal; the single GET
+claim would have refused it otherwise). The outcome is safe. The approval
+was unnecessary: the host already knew the task's one GET was used. Costs:
+a person decides something that cannot happen, an "allowed" record exists
+for an action that never ran, and repeated prompts of this kind wear down
+the attention the approval step depends on. A refusal before the approval
+request (claim already taken: refuse, record, do not ask) would remove it.
+This is pre-existing pilot behaviour that tier 1 makes more likely, since
+the model now reads target content back. It touches the approval path, so
+it belongs with 20F.
+
+Separately, each approved GET has two rows in `intercept_pending`: the
+target gate's own record (decided by `system`) and the human one. Anything
+that counts "allowed" rows without the decider counts two.
+
+### C3. The capture socket can fail without stopping anything
+
+If the scoped ingest socket cannot be bound (seen here: a path longer than
+the Unix socket limit), the panel logs one line, `[traffic] scoped ingest
+unavailable`, and runs. A task then executes its GET with nothing captured:
+no evidence, no lineage, and at tier 1 the traffic tools answer "no
+matching traffic of this task", which a model or an operator can read as
+"the request left no trace". For a mode whose later tiers rest on capture
+lineage, a panel in live pilot mode should refuse to start, or a pilot
+task refuse to start, without a working ingest. Not changed. Also not
+examined: the socket disappearing while a panel runs.
+
+### C4. Credentials are not excluded from what tier 1 can send to the model
+
+Tier 1 sends ARTEX records to the model provider. On the synthetic fixture
+they contain no secret. Nothing in the implementation enforces that:
+
+- `traffic_get` returns the stored request and response of the task's own
+  exchange, up to 2,500 and 4,000 characters. The capture screen
+  (`capture/screen.go`, 18D) decides which request query strings and
+  bodies are kept; an exchange with a cookie, bearer or custom header is
+  stored incomplete. What exactly remains readable in such an exchange,
+  and whether response headers (`Set-Cookie`) and response bodies (tokens
+  returned by a login) are screened at all, was **not verified** in this
+  work. They should be assumed readable until shown otherwise.
+- Facts, findings, goals and worker output are free text written by
+  agents and operators; `list_facts`, `node_detail` and
+  `get_worker_output` return them as stored.
+- No test plants a credential-shaped value in a record of the task and
+  asserts it does not reach a model request.
+
+On the single plain-HTTP fixture this has no effect. It is a precondition
+for any target that answers with a session or a secret, that is, for 20E
+and 20G, and it is the owner's data-handling decision named in
+`PHASE19_CLOSEOUT.md`, section 9.
+
+### C5. Data minimization
+
+- Every request carries the schemas of all offered tools: 8 for the
+  planner and 4 for the worker at tier 1, against 2 and 2. The size per
+  request with no tool result was not measured separately; the largest
+  request of the end-to-end run was 42 KB, most of it ten read results in
+  one round.
+- `graph_overview` returns the whole overview (coverage, counts, notes)
+  whatever the model needs from it, and tool descriptions are ARTEX's
+  ordinary ones, which mention tools and features a pilot task does not
+  have.
+- Results stay in the conversation and are sent again with every later
+  request of that agent, so one large read is paid for, and disclosed,
+  several times. There is no per-task cap on bytes sent to the provider,
+  only on the number of requests.
+- The requests use `store:false`; what the provider retains regardless is
+  governed by its terms, not by ARTEX.
+- Tier 1 was chosen as "what the plan lists", not from a measured need: no
+  run has shown which of the eight reads a pilot workflow uses. A smaller
+  tier (for example `list_goals` and `traffic_get` alone) may serve the
+  same purpose.
+
+### Also open, from the tier-1 section
+
+A call to a tool that was not offered holds the task; SIGKILL in the
+middle of a read tool is untested; residual findings R1 and R2 of 20C.
