@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/server/perm"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
@@ -315,7 +317,11 @@ func (s *Server) planPilotTools(ctx context.Context, role string, base []actool.
 		seen[name] = true
 		switch name {
 		case "traffic_search":
-			tool = planPilotTrafficSearch(tool, s.planPilotOwnExchanges)
+			var within planPilotSearchWithin
+			if tr := s.m.Traffic(); tr != nil {
+				within = tr.SearchWithin
+			}
+			tool = planPilotTrafficSearch(tool, s.planPilotOwnExchanges, within)
 		case "traffic_get":
 			tool = planPilotTrafficGet(tool, s.planPilotOwnExchanges)
 		}
@@ -339,40 +345,72 @@ func (s *Server) planPilotOwnExchanges(ctx context.Context) (map[string]bool, er
 
 // The traffic store is the panel's, not a task's: traffic_search and
 // traffic_get would return any task's captured exchanges. A pilot task gets
-// them only through these two wrappers, which keep the name and the schema
-// and let through nothing but exchanges bound to the task's own executions.
-// On any doubt (the binding cannot be read, the index cannot be parsed) the
-// answer is an error with no traffic in it.
+// them only through these two wrappers, which keep the name and the schema.
+//
+// traffic_search does not call the store's tool at all. It asks the store to
+// search within the exchanges the runner bound to the task's own executions
+// (traffic.SearchWithin): the restriction is part of the query, before
+// ordering and paging, so neither the rows returned nor the page they are on
+// depend on any other task's traffic. Filtering the tool's answer afterwards
+// would return nothing foreign either, but would let a caller count foreign
+// matches by where its own exchange lands, and would hide the task's own
+// exchange behind newer foreign ones.
+//
+// traffic_get passes on an id only when it is one of the task's.
+//
+// On any doubt (the binding cannot be read, the search fails) the answer is
+// an error with no traffic in it.
 const planPilotNoTraffic = "No matching traffic of this task."
 
-func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Context) (map[string]bool, error)) actool.CoreTool {
+// planPilotSearchWithin is traffic.(*Traffic).SearchWithin.
+type planPilotSearchWithin func(ids []string, host, contains, bodyContains string, page, limit int) ([]traffic.ExchangeMeta, error)
+
+func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Context) (map[string]bool, error), within planPilotSearchWithin) actool.CoreTool {
 	return actool.Build(actool.Spec{Name: inner.Name(), Description: "Search the HTTP traffic captured from this task's own approved sandbox request (host is required). Returns an index only: id, method, url, status, resp_len. Use traffic_get(id) for one exchange.",
 		Schema: inner.InputSchema(), ReadOnly: func(json.RawMessage) bool { return true },
-		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			// The arguments of the store's own tool, read the same way.
+			var a struct {
+				Host, Contains string
+				BodyContains   string `json:"body_contains"`
+				Limit          int
+				Page           int
+			}
+			_ = json.Unmarshal(in, &a)
+			if strings.TrimSpace(a.Host) == "" {
+				return actool.Errorf("traffic_search: host is a required parameter (a bare host, host:port, or URL). Nothing is returned"), nil
+			}
 			own, err := ownExchanges(ctx)
-			if err != nil {
+			if err != nil || within == nil {
 				return actool.Errorf("traffic_search: the task's captured exchanges could not be read; nothing is returned"), nil
 			}
 			if len(own) == 0 {
 				return actool.Text(planPilotNoTraffic), nil
 			}
-			res, err := inner.Call(ctx, in, tc)
-			if err != nil {
-				return actool.Errorf("traffic_search: the search failed; nothing is returned"), nil
+			ids := make([]string, 0, len(own))
+			for id := range own {
+				ids = append(ids, id)
 			}
-			if res.IsError {
+			sort.Strings(ids)
+			rows, err := within(ids, a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+			if err != nil {
+				// The store's errors are about the arguments (an unparsable
+				// host, a body term that is too short) or its own state;
+				// none of their text is passed on.
 				return actool.Errorf("traffic_search: the search was refused; host must be a bare host, host:port or URL, and body_contains at least 3 characters. Nothing is returned"), nil
 			}
-			text := res.Flatten()
-			var rows []map[string]any
-			if json.Unmarshal([]byte(text), &rows) != nil {
-				// "No matching traffic." or anything that is not the index.
-				return actool.Text(planPilotNoTraffic), nil
+			type liteRow struct {
+				ID      string `json:"id"`
+				Method  string `json:"method"`
+				URL     string `json:"url"`
+				Status  int    `json:"status"`
+				RespLen int    `json:"resp_len"`
 			}
-			kept := make([]map[string]any, 0, len(rows))
-			for _, row := range rows {
-				if id, _ := row["id"].(string); id != "" && own[id] {
-					kept = append(kept, row)
+			kept := make([]liteRow, 0, len(rows))
+			for _, r := range rows {
+				// The store was asked for these ids only; checked again.
+				if own[r.ID] {
+					kept = append(kept, liteRow{ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen})
 				}
 			}
 			if len(kept) == 0 {

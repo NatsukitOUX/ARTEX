@@ -1245,7 +1245,7 @@ approval flow, the dispatch gate, the single GET claim, completion
 
 | Test | Shows |
 |---|---|
-| `TierTableOnlyReads` | Every tool above tier 0 is a replay-safe read tool of the guarded table; 34 names (writes, files, `Bash`, scope, fetches, MCP) admitted at no tier; an unknown tier is tier 0; tier 0 is exactly the pilot's tools |
+| `TierTableOnlyReads` | Every tool above tier 0 is a replay-safe read tool of the guarded table; 36 names (writes, files, `Bash`, scope, fetches, MCP) admitted at no tier; an unknown tier is tier 0; tier 0 is exactly the pilot's tools |
 | `ToolTierConfiguration` | Unset, 0, 1 accepted; 11 other spellings refused; ceilings 5 and 8; an operator limit binds both |
 | `PreparationStoresTheTier` | Tier above the process's refused; default task unchanged (tier 0, budget 3, same text); tier stored and shown; three SQL updates of the tier refused; unknown tier refused by the database; source-task guards both ways; a tier-0 panel refuses to start a tier-1 task and sends nothing |
 | `TrafficToolsAreConfinedToTheTask` | The wrappers: own rows kept in order; foreign rows, non-index answers, store errors and failed calls give no traffic; an unreadable binding never reaches the store; `traffic_get` passes the id alone; 8 malformed or foreign ids refused |
@@ -1414,3 +1414,133 @@ and 20G, and it is the owner's data-handling decision named in
 
 A call to a tool that was not offered holds the task; SIGKILL in the
 middle of a read tool is untested; residual findings R1 and R2 of 20C.
+
+## 20D tier 1: review corrections (2026-12-13)
+
+The owner asked for the review to be done here instead of independently.
+It is a self-review (the reviewer wrote the code) of `42136528..19cd85be`
+and is recorded as such; an independent review is still owed. It found no
+defect that breaks a safety control and four things to correct. The owner
+approved the corrections: offline, synthetic data, isolated databases,
+mock transport. No live request, no pilot, no added execution permission;
+the pilot database and the evidence directories were not touched.
+
+### 1 and 2. The traffic search was filtered after the store had searched (corrected)
+
+`traffic_search` for a pilot task called the store's own tool and dropped
+foreign rows from its answer. Nothing foreign was returned, but the store
+had already ordered and paged over every task's exchanges of the host:
+
+- **A count leaked.** Which page the task's own exchange landed on
+  depended on how many newer foreign exchanges matched the same URL or
+  body filter. A caller could count them, for any text that also occurs in
+  its own exchange.
+- **The task's own exchange could be unreachable.** The default page is
+  three rows, newest first. With more than three newer foreign exchanges
+  on the host the first page was "no matching traffic of this task".
+
+Now: `traffic.(*Traffic).SearchWithin` runs the same search restricted to
+a given set of exchange ids, as part of the query, before ordering and
+paging (ties ordered by id). The pilot's `traffic_search` no longer calls
+the store's tool; it asks `SearchWithin` for the ids the runner bound to
+the task's executions, with the caller's filters, and returns the same
+five-field index. Without a host, a readable binding, a bound exchange or
+a store, the store is not asked. `traffic_get` is unchanged. The ordinary
+`traffic_search` and its query are unchanged for every other caller.
+
+Tests:
+
+- `traffic`: `TestSearchWithinDependsOnlyOnTheNamedExchanges`. Seven
+  exchanges of a set; 360 queries (six page sizes, ten pages, URL and
+  body filters) answered with the set alone, then with forty foreign
+  exchanges on the same host and port (newer, older, tied timestamps,
+  same URL parts and body text), then with those deleted: identical
+  answers each time. The unconfined search's first page on that host is
+  all foreign. Also: no ids, unknown ids, no host, another host or port,
+  the id limit (5,000) and one past it, an id containing SQL.
+- `server`: `TestPhase20DTrafficToolsAreConfinedToTheTask` rewritten for
+  the new wrapper (the store is asked with exactly the task's ids and the
+  caller's filters; a foreign row in a store answer is dropped; a store
+  error passes on none of its text; the store's own search tool is never
+  called).
+- `server`: `TestPhase20DTier1ReadsPodman` now plants thirteen foreign
+  exchanges on the target's host and port, twelve of them for the URL the
+  pilot requests and with the fixture's own body text. The worker's
+  search with the default page size returns the task's exchange; a search
+  on the shared text with a page size of one returns it first; later
+  pages are empty; an unconfined search of the host does not have it on
+  its first page. Still no canary in any model request.
+
+### 3. The source-task guard did not hold across concurrent transactions (corrected)
+
+Migration 0047 checks "a pilot task has no source task" from two
+triggers, each reading the other table. Two concurrent transactions do
+not see each other's uncommitted row. **Reproduced before the fix:** with
+one transaction holding an uncommitted relation, the pilot record was
+accepted at once, and both committed; sixty uncoordinated pairs failed in
+the first round.
+
+Migration `0048` replaces the trigger function: both checks first take a
+row lock on the task (`FOR NO KEY UPDATE`, which does not block the
+key-share locks of unrelated foreign-key checks). The second transaction
+waits, then reads again and is refused; after a rollback it proceeds.
+0047 is not altered. This relies on READ COMMITTED, the level ARTEX uses
+everywhere; under a snapshot isolation level the check would need a
+different construction.
+
+Tests (`db/chatgpt_plan_pilot_sources_test.go`): an open transaction in
+each order (the second statement waits, is refused after the commit, and
+exactly one row exists); a first transaction that rolls back (the second
+then succeeds); sixty racing pairs with no coordination (never both rows,
+always exactly one, results agree with the stored state; over three runs
+either side won); sixteen concurrent relations of ordinary tasks, all
+accepted.
+
+### 4. Documentation and test cleanup (corrected)
+
+The tier-1 section said 34 tool names are admitted at no tier; the test
+checks 36. Corrected in place. The first assertion of
+`TestPhase20DToolTierConfiguration` had a redundant nested condition; it
+is now one check.
+
+### Noted by the review, not changed
+
+- The provider-side admission of a pilot task is the union of both roles'
+  tools; the split by role is the tool resolver's alone. Correct and
+  tested, one layer.
+- The end-to-end isolation fixture is one unrelated task. The source-task
+  path is covered by the database guard, not by an end-to-end attempt.
+- Checked and sound: tier 0 is unchanged; start and resume pass the one
+  binding function; the tier variable accepts only canonical spellings;
+  the task's own captured request, as sent to the model, holds no proxy
+  or capture credential; the cross-task lessons block is never attached
+  to a pilot's agents; the pilot launcher sets no per-task limit.
+
+Concerns C2 to C5 of the previous section are unchanged. C1 is narrowed:
+the paging dependence is gone; the rest of it stands.
+
+### Runs
+
+Guarded regression, tree `19cd85be` + these changes, 2026-12-13
+02:32–03:37, logs in `~/artex-pilot-19c/investigation/regress-20d-fix`.
+
+| Step | Result |
+|---|---|
+| `go vet` (7 packages) | pass |
+| chatgptplan, race | ok |
+| **traffic, full, race** (new in this run) | ok, no race |
+| agent, full; agent, full, race | ok; ok, no race |
+| intercept + guard, race | ok |
+| db, full; db race selection (includes the new guard tests) | ok; ok, no race |
+| sandbox, Podman | 106 pass, 0 fail, 2 Kubernetes skips |
+| server, full, Podman | 955 pass, 1 fail, 44 skip |
+| server, full, Podman, race | 955 pass, 1 fail, 44 skip, no race |
+| Frontend tests, `tsc --noEmit`, `build:static` | pass |
+| Containers before and after | unchanged; the three kept pilot containers are present (inspect and logs captured first, `regress-20d-fix/preserve`) |
+
+The one failure is `TestTaskArchiveSandboxDocker` (needs a real Docker
+daemon), as in every earlier run. The server count is unchanged because
+no server test was added, only rewritten or extended. Not run: Kubernetes.
+
+The pilot database is at migration 0046; 0047 and 0048 would run at its
+next panel start. Tier 2 is not started.

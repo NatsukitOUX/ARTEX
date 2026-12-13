@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -140,12 +141,9 @@ func TestPhase20DToolTierConfiguration(t *testing.T) {
 	}
 	base := map[string]string{"ARTEX_PLAN_LIVE_PILOT": PlanLivePilotAck}
 	cfg, err := PlanLivePilotFromEnv(env(base), "required")
-	if err != nil || cfg == nil || cfg.ToolTier != 0 || cfg.toolTier() != 0 || cfg.taskRequestsAt(0) != 5 || cfg.taskRequestsAt(1) != 5 {
-		// taskRequestsAt(1) is not reachable with a process tier of 0; it is
-		// still the tier's ceiling only for a process that accepts the tier.
-		if err != nil || cfg == nil || cfg.ToolTier != 0 || cfg.taskRequestsAt(0) != 5 {
-			t.Fatalf("unset: %+v %v", cfg, err)
-		}
+	// Unset: tier 0, with the pilot's ceiling of five.
+	if err != nil || cfg == nil || cfg.ToolTier != 0 || cfg.toolTier() != 0 || cfg.taskRequestsAt(0) != 5 {
+		t.Fatalf("unset: %+v %v", cfg, err)
 	}
 	for raw, want := range map[string]int{"0": 0, "1": 1} {
 		kv := map[string]string{"ARTEX_PLAN_LIVE_PILOT": PlanLivePilotAck, "ARTEX_PLAN_PILOT_TOOL_TIER": raw}
@@ -552,10 +550,33 @@ func (run *tier1Run) plantCanary() tier1Canary {
 	if _, err := tdb.Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,'GET /CANARY_URL_9D1 HTTP/1.1','HTTP/1.1 200 OK',?,?)`, c.Exchange, []byte{}, body); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = tdb.Exec(`DELETE FROM exchanges WHERE id=?`, c.Exchange) })
-	// The canary is really there for a caller that is not confined.
-	if rows, err := f.m.Traffic().Search(host, 0, 10); err != nil || len(rows) == 0 {
-		t.Fatalf("the canary exchange is not in the traffic store: %v %v", rows, err)
+	// And a crowd: twelve more exchanges of other tasks, newer than anything
+	// the pilot will capture, for the very URL the pilot requests and with
+	// the fixture's own body text in them. An unconfined search of the host
+	// returns these first, page after page.
+	for n := 0; n < 12; n++ {
+		id := fmt.Sprintf("canary-crowd-9d1-%02d", n)
+		crowdURL := fmt.Sprintf("http://%s/proof?CANARY_CROWD_9D1=%d", net.JoinHostPort(host, port), n)
+		crowdBody := []byte(fmt.Sprintf("PHASE20D_FIXTURE_BODY_51C2 CANARY_CROWD_BODY_9D1 %d", n))
+		res, err := tdb.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,'GET','/proof',?,200,'text/plain',0,?,'')`,
+			id, time.Now().UnixMilli()+7200000+int64(n), host, crowdURL, len(crowdBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tdb.Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,'GET /proof HTTP/1.1','HTTP/1.1 200 OK',?,?)`, id, []byte{}, crowdBody); err != nil {
+			t.Fatal(err)
+		}
+		// In the body index too, where the store has one.
+		if rowid, rerr := res.LastInsertId(); rerr == nil {
+			_, _ = tdb.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, string(crowdBody))
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = tdb.Exec(`DELETE FROM exchanges WHERE id=? OR id LIKE 'canary-crowd-9d1-%'`, c.Exchange)
+	})
+	// The canaries are really there for a caller that is not confined.
+	if rows, err := f.m.Traffic().Search(host, 0, 50); err != nil || len(rows) != 13 {
+		t.Fatalf("the canary exchanges are not in the traffic store: %d %v", len(rows), err)
 	}
 	return c
 }
@@ -569,7 +590,7 @@ func TestPhase20DTier1ReadsPodman(t *testing.T) {
 	f := run.f
 	var canary tier1Canary
 	var goalID atomic.Int64
-	var ownExchange, searchResult, searchCanary, searchBody, getOwn, getCanary string
+	var ownExchange, searchResult, searchCanary, searchBody, searchShared, searchPage1, searchPage5, getOwn, getCanary string
 	plannerReads := map[string]string{}
 	var plannerTools, workerTools []string
 	run.plannerScript = func(n int, req pilotRequest) []string {
@@ -609,12 +630,21 @@ func TestPhase20DTier1ReadsPodman(t *testing.T) {
 			return run.get(n)
 		case 2:
 			return tier1Calls(
-				[3]string{"w_search", "traffic_search", fmt.Sprintf(`{"host":%q,"limit":10}`, strings.TrimSuffix(run.targetURL, "/proof"))},
+				// The store's default page: three rows, newest first.
+				[3]string{"w_search", "traffic_search", fmt.Sprintf(`{"host":%q}`, strings.TrimSuffix(run.targetURL, "/proof"))},
+				// Text that the task's own exchange and the crowd share, and
+				// the pages behind the first.
+				[3]string{"w_search_shared", "traffic_search", fmt.Sprintf(`{"host":%q,"contains":"proof","body_contains":"PHASE20D_FIXTURE_BODY_51C2","limit":1}`, run.ip)},
+				[3]string{"w_search_page1", "traffic_search", fmt.Sprintf(`{"host":%q,"contains":"proof","limit":1,"page":1}`, run.ip)},
+				[3]string{"w_search_page5", "traffic_search", fmt.Sprintf(`{"host":%q,"limit":10,"page":1}`, run.ip)},
 				[3]string{"w_search_canary", "traffic_search", fmt.Sprintf(`{"host":%q,"contains":"_URL_9D1","limit":10}`, run.ip)},
 				[3]string{"w_search_body", "traffic_search", fmt.Sprintf(`{"host":%q,"body_contains":"_TRAFFIC_BODY_9D1","limit":10}`, run.ip)},
 			)
 		case 3:
 			searchResult, _ = outputOf(req, "w_search")
+			searchShared, _ = outputOf(req, "w_search_shared")
+			searchPage1, _ = outputOf(req, "w_search_page1")
+			searchPage5, _ = outputOf(req, "w_search_page5")
 			searchCanary, _ = outputOf(req, "w_search_canary")
 			searchBody, _ = outputOf(req, "w_search_body")
 			var rows []struct {
@@ -714,6 +744,28 @@ func TestPhase20DTier1ReadsPodman(t *testing.T) {
 	if !strings.Contains(getCanary, "no exchange of this task has that id") {
 		t.Errorf("traffic_get of another task's exchange: %q", getCanary)
 	}
+	// With thirteen newer exchanges of other tasks on the host, twelve of
+	// them for the same URL with the same body text: the task's own exchange
+	// is the first and only row of the first page, whatever the page size,
+	// and there is nothing on any later page.
+	var shared []struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal([]byte(searchShared), &shared) != nil || len(shared) != 1 || shared[0].ID != ownExchange {
+		t.Errorf("a search matching the task's own exchange and twelve foreign ones: %q", searchShared)
+	}
+	if searchPage1 != planPilotNoTraffic || searchPage5 != planPilotNoTraffic {
+		t.Errorf("later pages of the task's one exchange: %q / %q", searchPage1, searchPage5)
+	}
+	if rows, err := f.m.Traffic().Search(run.ip, 0, 3); err != nil || len(rows) != 3 {
+		t.Errorf("the unconfined first page: %v %v", rows, err)
+	} else {
+		for _, row := range rows {
+			if row.ID == ownExchange {
+				t.Error("the fixture does not bury the task's exchange: an unconfined search returns it on the first page")
+			}
+		}
+	}
 	if searchCanary != planPilotNoTraffic || searchBody != planPilotNoTraffic {
 		t.Errorf("traffic_search aimed at another task's exchange: %q / %q", searchCanary, searchBody)
 	}
@@ -772,8 +824,8 @@ func TestPhase20DTier1ReadsPodman(t *testing.T) {
 	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*), count(*) FILTER (WHERE state='completed'), count(*) FILTER (WHERE tool_name NOT IN ('add_intent',$2)) FROM chatgpt_plan_tool_calls WHERE task_id=$1`, p.ID, planPilotHTTPTool).Scan(&calls, &completed, &readCalls); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 17 || completed != 17 || readCalls != 15 {
-		t.Fatalf("journaled tool calls=%d completed=%d reads=%d, want 17, 17 and 15", calls, completed, readCalls)
+	if calls != 20 || completed != 20 || readCalls != 18 {
+		t.Fatalf("journaled tool calls=%d completed=%d reads=%d, want 20, 20 and 18", calls, completed, readCalls)
 	}
 	// The other task is as it was.
 	other, _ := f.m.Task(strconv.FormatInt(canary.TaskID, 10))
@@ -1024,23 +1076,34 @@ func TestPhase20DTier1RestartPodman(t *testing.T) {
 	}
 }
 
-// The two traffic tools of tier 1 let through only exchanges bound to the
-// calling task, and answer with no traffic at all whenever they cannot tell.
+// The two traffic tools of tier 1 return only exchanges bound to the calling
+// task, and answer with no traffic at all whenever they cannot tell.
 func TestPhase20DTrafficToolsAreConfinedToTheTask(t *testing.T) {
 	var innerCalls []string
-	innerResult := actool.Text(`[{"id":"own-1","method":"GET","url":"http://192.168.1.1/a","status":200,"resp_len":3},{"id":"FOREIGN-1","method":"GET","url":"http://192.168.1.1/FOREIGN_URL","status":200,"resp_len":9},{"id":"own-2","method":"GET","url":"http://192.168.1.1/b","status":200,"resp_len":4}]`)
-	var innerErr error
+	innerResult := actool.Text("=== REQUEST ===\nGET /a")
 	inner := func(name string) actool.CoreTool {
 		return actool.Build(actool.Spec{Name: name, Schema: map[string]any{"type": "object"},
 			Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 				innerCalls = append(innerCalls, string(in))
-				return innerResult, innerErr
+				return innerResult, nil
 			}})
 	}
 	own := map[string]bool{"own-1": true, "own-2": true}
 	var ownErr error
 	lookup := func(context.Context) (map[string]bool, error) { return own, ownErr }
-	search, get := planPilotTrafficSearch(inner("traffic_search"), lookup), planPilotTrafficGet(inner("traffic_get"), lookup)
+	type asked struct {
+		ids                  []string
+		host, contains, body string
+		page, limit          int
+	}
+	var searches []asked
+	storeRows := []traffic.ExchangeMeta{{ID: "own-2", Method: "GET", URL: "http://192.168.1.1/b", Status: 200, RespLen: 4, Host: "192.168.1.1", ContentType: "text/plain", Path: "/secret/path"}, {ID: "own-1", Method: "GET", URL: "http://192.168.1.1/a", Status: 200, RespLen: 3}}
+	var storeErr error
+	within := func(ids []string, host, contains, body string, page, limit int) ([]traffic.ExchangeMeta, error) {
+		searches = append(searches, asked{append([]string(nil), ids...), host, contains, body, page, limit})
+		return storeRows, storeErr
+	}
+	search, get := planPilotTrafficSearch(inner("traffic_search"), lookup, within), planPilotTrafficGet(inner("traffic_get"), lookup)
 	if search.Name() != "traffic_search" || get.Name() != "traffic_get" {
 		t.Fatalf("names: %s %s", search.Name(), get.Name())
 	}
@@ -1056,37 +1119,50 @@ func TestPhase20DTrafficToolsAreConfinedToTheTask(t *testing.T) {
 		}
 		return text, res.IsError
 	}
-	// The index keeps the task's own rows, in order.
-	text, isErr := call(search, `{"host":"192.168.1.1"}`)
+	// The search is the store's confined search: asked with exactly the
+	// task's ids and the caller's filters, never through the store's tool.
+	text, isErr := call(search, `{"host":"192.168.1.1:80","contains":"a","body_contains":"marker","limit":7,"page":2}`)
 	var rows []map[string]any
-	if isErr || json.Unmarshal([]byte(text), &rows) != nil || len(rows) != 2 || rows[0]["id"] != "own-1" || rows[1]["id"] != "own-2" {
-		t.Fatalf("filtered index: %q", text)
+	if isErr || json.Unmarshal([]byte(text), &rows) != nil || len(rows) != 2 || rows[0]["id"] != "own-2" || rows[1]["id"] != "own-1" {
+		t.Fatalf("index: %q", text)
 	}
-	// Only foreign rows, no rows, or a store answer that is not the index.
-	for _, result := range []actool.Result{
-		actool.Text(`[{"id":"FOREIGN-1","url":"http://192.168.1.1/FOREIGN_URL"}]`),
-		actool.Text(`[]`), actool.Text("No matching traffic."), actool.Text(`{"id":"FOREIGN-1"}`),
-		actool.Text(`[{"url":"http://192.168.1.1/FOREIGN_URL"}]`), actool.Text(`[{"id":7}]`), actool.Text("FOREIGN text that is not JSON"),
-	} {
-		innerResult = result
-		if text, isErr := call(search, `{"host":"192.168.1.1"}`); isErr || text != planPilotNoTraffic {
-			t.Errorf("store answer %q gave %q (error %v)", result.Flatten(), text, isErr)
-		}
+	if len(rows[0]) != 5 || rows[0]["path"] != nil || rows[0]["host"] != nil {
+		t.Errorf("the index carries more than id, method, url, status and resp_len: %v", rows[0])
 	}
-	// A store error or a failed call: an error that carries nothing of it.
-	innerResult = actool.Errorf("FOREIGN detail in an error")
+	if len(searches) != 1 || strings.Join(searches[0].ids, ",") != "own-1,own-2" || searches[0].host != "192.168.1.1:80" || searches[0].contains != "a" || searches[0].body != "marker" || searches[0].limit != 7 || searches[0].page != 2 {
+		t.Fatalf("what the store was asked: %+v", searches)
+	}
+	if len(innerCalls) != 0 {
+		t.Fatalf("the store's own search tool was called: %v", innerCalls)
+	}
+	// A store that answered with a row it was not asked for: dropped.
+	storeRows = []traffic.ExchangeMeta{{ID: "FOREIGN-1", URL: "http://192.168.1.1/FOREIGN_URL"}, {ID: "own-1", URL: "http://192.168.1.1/a"}, {ID: "", URL: "http://192.168.1.1/FOREIGN_URL"}}
+	if text, isErr := call(search, `{"host":"192.168.1.1"}`); isErr || json.Unmarshal([]byte(text), &rows) != nil || len(rows) != 1 || rows[0]["id"] != "own-1" {
+		t.Errorf("a store answer with a foreign row: %q", text)
+	}
+	storeRows = []traffic.ExchangeMeta{{ID: "FOREIGN-1", URL: "http://192.168.1.1/FOREIGN_URL"}}
+	if text, isErr := call(search, `{"host":"192.168.1.1"}`); isErr || text != planPilotNoTraffic {
+		t.Errorf("a store answer of foreign rows only: %q %v", text, isErr)
+	}
+	storeRows = nil
+	if text, isErr := call(search, `{"host":"192.168.1.1"}`); isErr || text != planPilotNoTraffic {
+		t.Errorf("no rows: %q %v", text, isErr)
+	}
+	// A store error: an error that carries none of its text.
+	storeErr = errors.New("FOREIGN detail in an error")
 	if text, isErr := call(search, `{"host":"x"}`); !isErr || !strings.Contains(text, "Nothing is returned") {
 		t.Errorf("store error: %q %v", text, isErr)
 	}
-	innerResult, innerErr = actool.Text("FOREIGN"), errors.New("FOREIGN failure")
-	if text, isErr := call(search, `{"host":"x"}`); !isErr || !strings.Contains(text, "nothing is returned") {
-		t.Errorf("failed call: %q %v", text, isErr)
+	storeErr = nil
+	// No host, no bound exchange, an unreadable binding, no store: the
+	// store is not asked.
+	storeRows = []traffic.ExchangeMeta{{ID: "FOREIGN-1"}}
+	searches = nil
+	for _, args := range []string{`{}`, `{"host":"  "}`, `not json`, `{"contains":"x","body_contains":"FOREIGN"}`} {
+		if text, isErr := call(search, args); !isErr || !strings.Contains(text, "host is a required parameter") {
+			t.Errorf("search(%s): %q %v", args, text, isErr)
+		}
 	}
-	innerErr = nil
-	// A task with no bound exchange, or a binding that cannot be read: the
-	// store is not asked at all.
-	innerResult = actool.Text(`[{"id":"FOREIGN-1"}]`)
-	innerCalls = nil
 	own = map[string]bool{}
 	if text, isErr := call(search, `{"host":"192.168.1.1"}`); isErr || text != planPilotNoTraffic {
 		t.Errorf("no bound exchange: %q %v", text, isErr)
@@ -1101,13 +1177,16 @@ func TestPhase20DTrafficToolsAreConfinedToTheTask(t *testing.T) {
 	if text, isErr := call(get, `{"id":"FOREIGN-1"}`); !isErr || !strings.Contains(text, "no exchange of this task has that id") {
 		t.Errorf("get with an unreadable binding: %q %v", text, isErr)
 	}
-	if len(innerCalls) != 0 {
-		t.Fatalf("the store was asked %d time(s) without a readable binding: %v", len(innerCalls), innerCalls)
+	own, ownErr = map[string]bool{"own-1": true}, nil
+	noStore := planPilotTrafficSearch(inner("traffic_search"), lookup, nil)
+	if text, isErr := call(noStore, `{"host":"192.168.1.1"}`); !isErr || !strings.Contains(text, "nothing is returned") {
+		t.Errorf("no store: %q %v", text, isErr)
+	}
+	if len(searches) != 0 || len(innerCalls) != 0 {
+		t.Fatalf("the store was asked without a host, a readable binding or a bound exchange: %v %v", searches, innerCalls)
 	}
 	// traffic_get: the task's own id reaches the store, alone; anything else
 	// does not reach it.
-	own, ownErr = map[string]bool{"own-1": true}, nil
-	innerResult = actool.Text("=== REQUEST ===\nGET /a")
 	if text, isErr := call(get, `{"id":"own-1","extra":"FOREIGN-1","ids":["FOREIGN-1"]}`); isErr || !strings.Contains(text, "GET /a") {
 		t.Errorf("get of the task's own exchange: %q %v", text, isErr)
 	}

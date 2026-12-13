@@ -2603,6 +2603,40 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	return t.queryWithin(nil, false, host, contains, bodyContains, page, limit)
+}
+
+// MaxSearchWithin is the most exchange ids one SearchWithin call accepts.
+const MaxSearchWithin = 5000
+
+// ErrSearchWithinTooMany reports more ids than MaxSearchWithin.
+var ErrSearchWithinTooMany = errors.New("too many exchange ids for one confined search")
+
+// SearchWithin is the search of traffic_search confined to a given set of
+// exchanges: the same filters, page size and order, applied to those
+// exchanges only. The restriction is part of the query, before ordering and
+// paging, so what a caller gets, on which page, and how many pages there
+// are, depend on nothing but the exchanges named. With no ids nothing is
+// searched. host is required, as for the tool.
+func (t *Traffic) SearchWithin(ids []string, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	if strings.TrimSpace(host) == "" {
+		return nil, errors.New("host is a required parameter")
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) > MaxSearchWithin {
+		return nil, ErrSearchWithinTooMany
+	}
+	return t.queryWithin(ids, true, host, contains, bodyContains, page, limit)
+}
+
+// queryWithin is query, restricted to the given exchange ids when restrict
+// is set (an empty set then matches nothing).
+func (t *Traffic) queryWithin(ids []string, restrict bool, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	if restrict && len(ids) == 0 {
+		return nil, nil
+	}
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2614,6 +2648,12 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	}
 	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
 	args := []any{}
+	if restrict {
+		q += ` AND id IN (?` + strings.Repeat(`,?`, len(ids)-1) + `)`
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
@@ -2666,7 +2706,13 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		q += ` AND ` + cond
 		args = append(args, arg)
 	}
-	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
+	if restrict {
+		// A confined search orders ties by id, so that its pages are a
+		// function of the named exchanges alone.
+		q += ` ORDER BY ts DESC, id LIMIT ? OFFSET ?`
+	} else {
+		q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
+	}
 	args = append(args, limit, page*limit)
 	rows, err := t.db.Query(q, args...)
 	if err != nil {
