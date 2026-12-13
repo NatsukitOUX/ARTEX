@@ -252,3 +252,34 @@ func (d *DB) ChatGPTPlanPilotPreparationHeld(ctx context.Context, taskID int64) 
  AND ((classid::bigint<<32) | objid::bigint)=$1)`, key).Scan(&held)
 	return held, err
 }
+
+// ChatGPTPlanPilotCaptureState is what the host's records say about the
+// evidence of a pilot task's single request.
+type ChatGPTPlanPilotCaptureState struct {
+	// Claimed: a dispatch took the task's single GET.
+	Claimed bool `json:"claimed"`
+	// Executed: the claimed call was dispatched and its result is stored.
+	Executed bool `json:"executed"`
+	// Exchanges and Complete count the exchanges the runner bound to the
+	// task's executions, and those of them stored completely.
+	Exchanges int `json:"exchanges"`
+	Complete  int `json:"complete"`
+	// Missing: the request ran and nothing was captured for it.
+	Missing bool `json:"missing"`
+}
+
+// ChatGPTPlanPilotCapture reads the capture state of a pilot task. For a task
+// that is not a pilot everything is zero.
+func (d *DB) ChatGPTPlanPilotCapture(ctx context.Context, taskID int64) (ChatGPTPlanPilotCaptureState, error) {
+	var st ChatGPTPlanPilotCaptureState
+	err := d.QueryRowContext(ctx, `SELECT
+ COALESCE((SELECT get_claimed_at IS NOT NULL FROM chatgpt_plan_pilot_tasks WHERE task_id=$1), false),
+ EXISTS(SELECT 1 FROM chatgpt_plan_pilot_tasks p
+   JOIN chatgpt_plan_tool_calls c ON c.task_id=p.task_id AND c.tool_use_id=p.get_tool_use_id AND c.intent_id=p.get_intent_id
+   WHERE p.task_id=$1 AND p.get_claimed_at IS NOT NULL AND c.dispatched AND c.state='completed'),
+ (SELECT count(*) FROM chatgpt_plan_execution_captures WHERE task_id=$1),
+ (SELECT count(*) FROM chatgpt_plan_execution_captures WHERE task_id=$1 AND complete)`, taskID).
+		Scan(&st.Claimed, &st.Executed, &st.Exchanges, &st.Complete)
+	st.Missing = st.Executed && st.Exchanges == 0
+	return st, err
+}

@@ -302,6 +302,11 @@ const pilotScopes = "openid profile email offline_access resource.invoke chatgpt
 // Server tests of this package do not run in parallel.
 var pilotFixturePreBoot func(*pilotFixture)
 
+// pilotFixtureNoCapture builds the next fixture's sandbox without traffic
+// capture, to show what a task and its operator are told when a request
+// runs and nothing is captured.
+var pilotFixtureNoCapture bool
+
 // newPilotFixtureWith is a fixture without a sandbox whose configuration is
 // set before its panel starts.
 func newPilotFixtureWith(t *testing.T, setup func(*pilotFixture)) *pilotFixture {
@@ -315,7 +320,16 @@ func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotR
 	t.Helper()
 	skipWithoutDSN(t)
 	t.Setenv("ARTEX_DNS_RESOLVERS", "off")
-	root := t.TempDir()
+	// A short path of its own, not t.TempDir(): the panel binds its capture
+	// ingest socket under this directory, and a Unix socket path has room
+	// for about a hundred characters. With the test's name in the path the
+	// bind fails for a long name, and a panel without the ingest does not
+	// enter live pilot mode.
+	root, err := os.MkdirTemp("", "pf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	for _, dir := range []string{filepath.Join(root, "tasks"), filepath.Join(root, "egress-audit")} {
 		if err := os.MkdirAll(dir, 0o777); err != nil {
 			t.Fatal(err)
@@ -341,7 +355,7 @@ func newPilotFixture(t *testing.T, podman bool, handler func(seq int, req pilotR
 			SocketPath: os.Getenv("ARTEX_SANDBOX_TEST_SOCKET"), WorkerImage: sandbox.DefaultWorkerImage,
 			ProxyImage: "artex-egress-proxy:phase18d", WorkspaceRoot: filepath.Join(root, "tasks"), HostWorkspaceRoot: filepath.Join(root, "tasks"),
 			AuditRoot: filepath.Join(root, "egress-audit"), HostAuditRoot: filepath.Join(root, "egress-audit"),
-			TaskNetPrefix: "artex-p19-task-", EgressNet: "artex-p19-egress-net", CaptureEnabled: true,
+			TaskNetPrefix: "artex-p19-task-", EgressNet: "artex-p19-egress-net", CaptureEnabled: !pilotFixtureNoCapture,
 		})
 	}
 	ledger, err := sandbox.OpenExecutionStore(filepath.Join(root, "runner-private", "executions.sqlite"))

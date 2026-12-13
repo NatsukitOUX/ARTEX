@@ -224,6 +224,12 @@ func PlanLivePilotFromEnv(getenv func(string) string, sandboxMode string) (*Plan
 		if err != nil || tier < 0 || tier > planPilotMaxToolTier || raw != strconv.Itoa(tier) {
 			return nil, fmt.Errorf("ARTEX_PLAN_PILOT_TOOL_TIER must be a whole number from 0 to %d, or unset", planPilotMaxToolTier)
 		}
+		// A process configured from its environment is a real panel: its
+		// model requests go to the live endpoint. It gets the tiers that
+		// are released for live use and no other.
+		if tier > planPilotLiveMaxToolTier {
+			return nil, fmt.Errorf("ARTEX_PLAN_PILOT_TOOL_TIER=%d is refused: tool tier %d is validated offline only (mock transport) and is not released for a panel that sends live model requests; the highest live tier is %d", tier, tier, planPilotLiveMaxToolTier)
+		}
 		cfg.ToolTier = tier
 	}
 	if raise := getenv("ARTEX_PLAN_DAILY_LIMITS_RAISE"); raise != "" {
@@ -285,6 +291,22 @@ func planPilotToolAdmitted(name string) bool {
 	return planPilotTierAdmits(0, name)
 }
 
+// planPilotOffline reports whether this process's model requests can only
+// reach a test transport. planPilotHTTP is an unexported field that nothing
+// but a test of this package can set; a panel built by cmd/artex has none,
+// and its production provider then uses the live endpoint.
+func (s *Server) planPilotOffline() bool { return s.planPilotHTTP != nil }
+
+// planPilotTierUsable reports whether this process may prepare or run a task
+// of the tier: within the process's own tier, and above the live ceiling
+// only when the process is offline.
+func (s *Server) planPilotTierUsable(tier int) bool {
+	if s.planPilot == nil || tier < 0 || tier > s.planPilot.toolTier() {
+		return false
+	}
+	return tier <= planPilotLiveMaxToolTier || s.planPilotOffline()
+}
+
 // planPilotTaskTier is the stored tool tier of a pilot task, as far as this
 // process may run it. A record that cannot be read, a task that is not a
 // pilot, or a stored tier above the process's own gives 0: on any doubt the
@@ -294,7 +316,7 @@ func (s *Server) planPilotTaskTier(ctx context.Context, taskID int64) int {
 		return 0
 	}
 	pilot, err := s.m.pg.ChatGPTPlanPilotTaskOf(ctx, taskID)
-	if err != nil || pilot == nil || pilot.ToolTier < 0 || pilot.ToolTier > s.planPilot.toolTier() {
+	if err != nil || pilot == nil || !s.planPilotTierUsable(pilot.ToolTier) {
 		return 0
 	}
 	return pilot.ToolTier
@@ -321,9 +343,14 @@ func (s *Server) planPilotTools(ctx context.Context, role string, base []actool.
 			if tr := s.m.Traffic(); tr != nil {
 				within = tr.SearchWithin
 			}
-			tool = planPilotTrafficSearch(tool, s.planPilotOwnExchanges, within)
+			tool = planPilotTrafficSearch(tool, s.planPilotOwnExchanges, within, s.planPilotNoTrafficNote)
 		case "traffic_get":
-			tool = planPilotTrafficGet(tool, s.planPilotOwnExchanges)
+			tool = planPilotScreened(planPilotTrafficGet(tool, s.planPilotOwnExchanges), planPilotReadLimit)
+		case "add_intent":
+			// The pilot's own tier-0 tool: unchanged.
+		default:
+			// Every other read: screened for credentials and cut.
+			tool = planPilotScreened(tool, planPilotReadLimit)
 		}
 		out = append(out, tool)
 	}
@@ -365,7 +392,35 @@ const planPilotNoTraffic = "No matching traffic of this task."
 // planPilotSearchWithin is traffic.(*Traffic).SearchWithin.
 type planPilotSearchWithin func(ids []string, host, contains, bodyContains string, page, limit int) ([]traffic.ExchangeMeta, error)
 
-func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Context) (map[string]bool, error), within planPilotSearchWithin) actool.CoreTool {
+// planPilotNoTrafficNote says why a pilot task has no captured exchange, from
+// the host's records: the request has not run, or it ran and nothing was
+// captured for it. The second is a capture fault and is reported as one, so
+// that an empty answer is not read as "the request left no trace".
+func (s *Server) planPilotNoTrafficNote(ctx context.Context) string {
+	state, err := s.m.pg.ChatGPTPlanPilotCapture(ctx, agent.RunInfoFrom(ctx).TaskID)
+	if err != nil {
+		return planPilotNoTraffic
+	}
+	return planPilotCaptureNote(state)
+}
+
+const (
+	planPilotNoTrafficYet   = "No traffic of this task yet: its approved request has not completed."
+	planPilotNoTrafficFault = "CAPTURE FAULT: this task's approved request ran, and no exchange was captured for it. That is a failure of evidence capture, not a sign that nothing was sent or received. There is no traffic to read."
+)
+
+func planPilotCaptureNote(state db.ChatGPTPlanPilotCaptureState) string {
+	switch {
+	case state.Exchanges > 0:
+		return planPilotNoTraffic
+	case state.Executed:
+		return planPilotNoTrafficFault
+	default:
+		return planPilotNoTrafficYet
+	}
+}
+
+func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Context) (map[string]bool, error), within planPilotSearchWithin, noTraffic func(context.Context) string) actool.CoreTool {
 	return actool.Build(actool.Spec{Name: inner.Name(), Description: "Search the HTTP traffic captured from this task's own approved sandbox request (host is required). Returns an index only: id, method, url, status, resp_len. Use traffic_get(id) for one exchange.",
 		Schema: inner.InputSchema(), ReadOnly: func(json.RawMessage) bool { return true },
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
@@ -385,6 +440,9 @@ func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Con
 				return actool.Errorf("traffic_search: the task's captured exchanges could not be read; nothing is returned"), nil
 			}
 			if len(own) == 0 {
+				if noTraffic != nil {
+					return actool.Text(noTraffic(ctx)), nil
+				}
 				return actool.Text(planPilotNoTraffic), nil
 			}
 			ids := make([]string, 0, len(own))
@@ -410,7 +468,10 @@ func planPilotTrafficSearch(inner actool.CoreTool, ownExchanges func(context.Con
 			for _, r := range rows {
 				// The store was asked for these ids only; checked again.
 				if own[r.ID] {
-					kept = append(kept, liteRow{ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen})
+					// The id is ARTEX's own and is needed for traffic_get;
+					// the URL is the target's and is screened.
+					url, _ := planRedactSecrets(r.URL)
+					kept = append(kept, liteRow{ID: r.ID, Method: r.Method, URL: url, Status: r.Status, RespLen: r.RespLen})
 				}
 			}
 			if len(kept) == 0 {
@@ -488,11 +549,38 @@ func (s *Server) planPilotHTTPGet() actool.CoreTool {
 			if err != nil {
 				return actool.Result{}, err
 			}
+			// The request ran. Whether it was captured is the host's to know
+			// and to say: a run without a captured exchange has no evidence
+			// behind it, whatever the body was.
+			s.planPilotReportCapture(ctx, pilot.TaskID)
 			if resp.ExitCode != 0 {
-				return actool.Errorf(fmt.Sprintf("curl exited %d: %s", resp.ExitCode, resp.Stderr)), nil
+				stderr, _ := planRedactSecrets(resp.Stderr)
+				return actool.Errorf(fmt.Sprintf("curl exited %d: %s", resp.ExitCode, stderr)), nil
 			}
-			return actool.Text(resp.Stdout), nil
+			// The body goes to the model, and so to the model provider:
+			// what looks like a credential in it is replaced first.
+			body, replaced := planRedactSecrets(resp.Stdout)
+			if replaced > 0 {
+				slog.Warn("[plan-pilot] credential-shaped values were removed from the response body before it was given to the model", "task", pilot.TaskID, "replaced", replaced)
+			}
+			return actool.Text(body), nil
 		}})
+}
+
+// planPilotReportCapture logs, once the approved request has run, whether an
+// exchange was captured for the task. A missing capture is an error of the
+// installation and is logged as one; the recovery view shows the same state
+// from the database at any later time.
+func (s *Server) planPilotReportCapture(ctx context.Context, taskID int64) {
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	own, err := s.m.pg.ChatGPTPlanTaskCapturedExchanges(check, taskID)
+	switch {
+	case err != nil:
+		slog.Error("[plan-pilot] the capture of the approved request could not be checked", "task", taskID, "err", err)
+	case len(own) == 0:
+		slog.Error("[plan-pilot] CAPTURE FAULT: the approved request ran and no exchange was captured for the task. The run has no captured evidence.", "task", taskID)
+	}
 }
 
 // errPlanPilotRequest is a pilot dispatch that is not the approved request.
@@ -575,6 +663,14 @@ func (s *Server) initPlanLivePilot() {
 		// PlanLivePilotFromEnv refuses the combination; a caller that built
 		// both options anyway gets validation mode only.
 		slog.Error("[plan-pilot] plan validation mode is on; live pilot mode is NOT enabled")
+		s.planPilot = nil
+		return
+	}
+	// A pilot task's evidence is the traffic its sandbox request leaves in
+	// the scoped capture. Without the capture ingest a task would run and
+	// leave none, and nothing would say so.
+	if !s.scopedIngest {
+		slog.Error("[plan-pilot] the scoped capture ingest is not available (see the [traffic] line above, or traffic capture is not configured); a pilot task's request would not be captured. Live pilot mode is NOT enabled")
 		s.planPilot = nil
 		return
 	}
@@ -681,6 +777,10 @@ func (s *Server) planPilotCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ToolTier < 0 || body.ToolTier > s.planPilot.toolTier() {
 		writeErr(w, 400, fmt.Sprintf("tool_tier must be between 0 and %d (the tier this panel was started with), or omitted", s.planPilot.toolTier()))
+		return
+	}
+	if !s.planPilotTierUsable(body.ToolTier) {
+		writeErr(w, 409, planPilotTierOfflineOnly(body.ToolTier))
 		return
 	}
 	ceiling := s.planPilot.taskRequestsAt(body.ToolTier)
@@ -1075,6 +1175,11 @@ func (s *Server) planBindRefusal(r *http.Request, runID uuid.UUID, taskID int64,
 	case errors.Is(err, db.ErrChatGPTPlanTaskClaimed):
 		return "another panel process owns the task"
 	case errors.Is(err, errPlanPilotTier):
+		if pilot, perr := s.m.pg.ChatGPTPlanPilotTaskOf(r.Context(), taskID); perr == nil && pilot != nil {
+			if reason := s.planPilotTierRefusal(pilot); reason != "" {
+				return reason
+			}
+		}
 		return errPlanPilotTier.Error() + "; a task runs only with the tools it was prepared with"
 	case errors.Is(err, db.ErrChatGPTPlanRunUnauthorized):
 		why, derr := s.m.pg.ChatGPTPlanRunRefusal(r.Context(), runID, taskID, s.approver(r), s.pwdVersion.Load())
@@ -1134,16 +1239,25 @@ func (s *Server) planPilotDailyLimitReached(ctx context.Context, accountID int64
 	return ""
 }
 
+// planPilotTierOfflineOnly is the refusal of a tier that is not released for
+// live model requests.
+func planPilotTierOfflineOnly(tier int) string {
+	return fmt.Sprintf("tool tier %d is validated offline only: it is not released for live model requests, and this panel sends them to the live endpoint (the highest live tier is %d)", tier, planPilotLiveMaxToolTier)
+}
+
 // errPlanPilotTier is a task whose stored tool tier this process does not run.
-var errPlanPilotTier = errors.New("the task's tool tier is above the tier this panel was started with")
+var errPlanPilotTier = errors.New("this panel does not run a task of the task's tool tier")
 
 // planPilotTierRefusal says why this process does not run a pilot task of the
 // stored tier, or "". A task is run with exactly the tools it was prepared
 // with: a panel started with a lower tier does not run it with fewer, and no
 // panel runs it with more.
 func (s *Server) planPilotTierRefusal(pilot *db.ChatGPTPlanPilotTask) string {
-	if pilot.ToolTier >= 0 && pilot.ToolTier <= s.planPilot.toolTier() {
+	if s.planPilotTierUsable(pilot.ToolTier) {
 		return ""
+	}
+	if pilot.ToolTier >= 0 && pilot.ToolTier <= s.planPilot.toolTier() {
+		return planPilotTierOfflineOnly(pilot.ToolTier)
 	}
 	return fmt.Sprintf("the task was prepared with tool tier %d and this panel was started with tier %d (ARTEX_PLAN_PILOT_TOOL_TIER); a task runs only with the tools it was prepared with", pilot.ToolTier, s.planPilot.toolTier())
 }

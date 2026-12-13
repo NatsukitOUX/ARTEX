@@ -1544,3 +1544,193 @@ no server test was added, only rewritten or extended. Not run: Kubernetes.
 
 The pilot database is at migration 0046; 0047 and 0048 would run at its
 next panel start. Tier 2 is not started.
+
+## 20D tier 1: safety corrections (2026-12-13)
+
+The owner accepted the four review corrections and set the next objective:
+close the remaining tier-1 safety gaps and make tier 1 a reliable
+**offline** evidence-analysis workflow. Synthetic records, mock transport,
+scratch databases. No live request, no pilot, no tier 2, no change to
+limits, no added execution capability. Phase 20C was not reopened and no
+completed validation was repeated beyond the targeted runs below.
+
+### Essential, implemented
+
+**1. Tier 1 is offline only, in code.** Until now "offline only" was a
+statement in this document: a panel started with
+`ARTEX_PLAN_PILOT_TOOL_TIER=1` would have run tier 1 against the live
+endpoint.
+
+- `planPilotLiveMaxToolTier = 0` (`server/chatgpt_plan_tools.go`): the
+  highest tier released for a panel that sends live model requests.
+  Raising it is the release of a tier, a code change with its own review.
+- `ARTEX_PLAN_PILOT_TOOL_TIER=1` is a start-up error. A process configured
+  from its environment is a real panel; it gets tier 0.
+- A panel is offline only when its provider is on a test transport, a
+  field nothing outside the package's tests can set. A panel that is not
+  offline refuses to prepare a tier-1 task (409), refuses to start or
+  resume a stored one (409, shown in the recovery view), and its tool
+  resolver gives a stored tier-1 task the tier-0 tools.
+- Consequence, intended: the shipped binary cannot run tier 1 at all. The
+  tier-1 tests reach it through the test fixture only.
+
+**2. Credential screen on everything a pilot task gives the model**
+(`server/chatgpt_plan_redact.go`). The result of the GET (at every tier)
+and of every tier-1 read is screened before the agent loop sees it, so
+the model, the stored tool result, the conversation and whatever the model
+writes afterwards hold the screened text. Replaced: credential headers by
+name (`Cookie`, `Set-Cookie`, `Authorization`, the `*-Authenticate` pair,
+and any header named for a key, token, secret, session or CSRF value),
+PEM key blocks, authorization schemes with their credential, values whose
+name says credential (`name=value` and JSON, quoted values keep their
+quotes so JSON stays JSON), JSON Web Tokens, well-known key prefixes, and
+unbroken runs of 32 or more characters. `traffic_search` keeps its
+exchange ids (ARTEX's own, needed for `traffic_get`) and screens the URL.
+
+What the review of the capture path found, with a synthetic target that
+answers with twelve credential shapes plus a `Set-Cookie` header:
+
+- **Response headers.** The capture stores the status line and three
+  response headers (`Date`, `Content-Length`, `Content-Type`). The
+  target's `Set-Cookie`, `X-CSRF-Token` and every other header are not
+  stored, so `traffic_get` cannot return them. This answers the question
+  left open in C4. A test now fails if the capture begins storing more.
+- **Response body.** Stored whole: all twelve synthetic credentials are in
+  the captured response. Before this change the body reached the model
+  twice, through the GET's result (tier 0 included, since Phase 19) and
+  through `traffic_get`.
+- **An exchange whose response sets a cookie is captured as incomplete**
+  (0 of 1 stored completely), as designed in 18D: it can never be finding
+  proof.
+- **After the change:** no synthetic credential in any model request at
+  tier 0 (5 requests) or tier 1 (8 requests), none in the stored tool
+  result, none in the task's graph, with the marker text and the
+  non-credential fields still readable.
+
+Limits of the screen, stated plainly: it is a set of patterns. It removes
+what looks like a credential and cannot know what is one. A secret in an
+unlisted shape (a short password in running prose, a custom encoding)
+passes. It also over-removes: any 32-character token, and values under
+names such as `author` or `input_tokens`. It reduces exposure on
+synthetic and accidental data; it does not make a target that returns
+secrets acceptable for a pilot.
+
+For tier 0 the model-visible output is unchanged for a body with nothing
+credential-shaped in it; the three fixture bodies used by tasks 5 to 9 and
+by the tests pass through unchanged (asserted).
+
+**3. Data minimization.** Each tier-1 read result is cut at 6,000
+characters, with a line saying how much was cut. Measured on the mock
+route with the same task text:
+
+| | Tier 0 | Tier 1 |
+|---|---|---|
+| Tools offered (planner / worker) | 2 / 2 | 8 / 4 |
+| First request, no tool result yet | 28.3 KB | 33.2 KB |
+| Largest request of the run | 29.5 KB | 39.4 KB |
+
+The tier-1 tool schemas cost about 5 KB per request. Most of every
+request, at either tier, is ARTEX's ordinary planner or worker prompt.
+
+**4. Capture failures are detected and reported.**
+
+- **At start.** A panel in live pilot mode whose scoped capture ingest is
+  not listening (the socket could not be bound, or traffic capture is not
+  configured) does not enter the mode: an error line, no pilot routes.
+  Before, it logged one `[traffic]` line and ran.
+- **Per task.** `ChatGPTPlanPilotCapture` reads, from host records,
+  whether the task's request was claimed and executed and how many
+  exchanges the runner bound to it. The recovery view carries it
+  (`live_capture`), and the page shows "Capture fault" when the request
+  ran and nothing was captured, or the number of exchanges and how many
+  are complete.
+- **To the task.** `traffic_search` with nothing to return now says which
+  of three things is true: the request has not completed; nothing matches;
+  or "CAPTURE FAULT: this task's approved request ran, and no exchange was
+  captured for it … not a sign that nothing was sent or received".
+- **In the log.** When the approved request has run, an error line if no
+  exchange is bound to the task.
+
+Test fixtures now use a short data directory of their own, so the ingest
+binds whatever the test is called; the earlier limit on test names is
+gone.
+
+### Deferred: operational improvements, not needed for an offline workflow
+
+| Item | Why it can wait |
+|---|---|
+| The ingest socket disappearing while a panel runs | The per-task check reports the effect (a missing capture) accurately; detecting the cause earlier is monitoring |
+| Refusing a duplicate GET before asking a person (C2) | Safe today; touches the approval path; belongs with 20F |
+| Trimming ARTEX's prompts and tool descriptions for pilot tasks; a cap on bytes sent per task | Cost and exposure reduction with no effect offline; 85% of a request is the ordinary prompt, which is outside the pilot code |
+| A smaller tier 1 chosen from measured use | Needs a run that shows which reads a workflow uses |
+| Confining the traffic tools in validation mode (`ArtexTools`) | Loopback mock only; nothing leaves the machine |
+| Screening at capture instead of at the tool (so the store itself holds no credential) | A data-handling decision of the owner (20G); the store is local |
+| R1 (single-use authorization for limit changes), R2 (container preservation) | Unchanged; R1 is needed before any raise, R2 is procedure until 20H |
+| SIGKILL in the middle of a read tool | Reads are replay-safe by class; an orderly restart is tested |
+
+### Tests (`server/phase20d_safety_test.go`, and changes to the tier-1 tests)
+
+| Test | Shows |
+|---|---|
+| `CredentialScreen` | A whole exchange with 13 synthetic credentials: none left, 15 non-credential lines kept; three JSON documents (one nested in a JSON string) still parse; 9 ordinary records, including every fixture body used so far, unchanged; a second pass changes nothing; the cut, including at a multi-byte character; the wrapper screens results and errors |
+| `Tier1IsOfflineOnly` | The environment refuses tier 1. A panel with its test transport removed (and every outgoing request trapped by the test) does not prepare, start or widen a tier-1 task; tier 0 is still accepted; nothing was sent |
+| `NoCaptureIngestNoPilotMode` | A data directory whose socket path cannot be bound: no pilot mode, no pilot route. The same panel with a short path: the mode comes on |
+| `SecretsPodman` (tier 0, tier 1) | The synthetic target with credentials, end to end, as described above; capture state "1 exchange, 0 complete" |
+| `CaptureFaultPodman` | A sandbox without traffic capture: the request runs once; the task is told "not completed yet" before it and "CAPTURE FAULT" after it; the database state and the recovery view say `missing` |
+| `ToolTierConfiguration`, `Tier1ReadsPodman` | Updated: tier 1 refused from the environment; the capture state of a captured request is "1 exchange, 1 complete" |
+
+### Runs
+
+Targeted, not a full cycle: the guarded plan path of the server (every
+test of Phases 17 to 20 and the plan and pilot tests, 90 tests) with the
+Podman sandbox, plain and under the race detector, and the packages the
+change rests on. Tree `6d0a4fa8` + these changes, 2026-12-13 03:54–04:33,
+logs in `~/artex-pilot-19c/investigation/regress-20d-safety`.
+
+| Step | Result |
+|---|---|
+| `go vet` (8 packages) | pass |
+| chatgptplan, race | ok |
+| db race selection | ok, no race |
+| server, guarded-path selection, Podman | 86 pass, 0 fail, 4 skip |
+| server, the same, race | 85 pass, 1 fail, 4 skip: **one data race, in a new test** |
+| after the fix: all 13 Phase 20D tests, Podman, race | 13 pass, no race |
+| Frontend tests, `tsc --noEmit` | pass |
+| Containers before and after | unchanged; the three kept pilot containers are present |
+
+The race was in `CaptureFaultPodman` itself: the test polled a variable
+the mock route's handler writes. It now waits on a channel. No race was
+reported in product code. The four skips are the two child-process
+helpers (run by their parents, which passed, including the SIGKILL cases
+with the shipped binary) and two tests that need a browser or a separate
+panel process. Not run: the full server suite, sandbox, agent and traffic
+suites (unchanged packages; last full run `6d0a4fa8`); `build:static`.
+
+The pilot database is at migration 0046 and was not opened; no migration
+was added by this work.
+
+### Readiness
+
+- **Offline tier-1 evidence analysis: ready for independent review.** The
+  workflow (one approved request, captured, read back and analysed by the
+  model through confined, screened, size-limited reads) is enforced as
+  offline in code, isolates tasks at the store, and reports a missing
+  capture as a fault.
+- **Live tier 1: not ready, and locked out in code.** Releasing it needs
+  the independent review, the owner's authorization, and a deliberate
+  change of one constant.
+
+Blockers that remain, in order: (1) independent review of
+`42136528..` this commit, which has not happened; every review so far was
+by the author; (2) the screen is heuristic, so "no credentials reach the
+provider" holds for the listed shapes only, and the decision about
+targets that return secrets is the owner's; (3) how a real model uses the
+read tools is unknown, including how often it calls a tool it was not
+offered, which holds the task; (4) R1 before any raise of the daily
+limits.
+
+Proposed next milestone: **20D tier 2, offline**: `report_finding` and
+`prove_goal` through the lineage gate on the mock transport, behind the
+same offline lock, so that a synthetic task can end with a verified goal
+from a complete capture. The incomplete-capture case measured here (a
+response that sets a cookie) is its first negative test.

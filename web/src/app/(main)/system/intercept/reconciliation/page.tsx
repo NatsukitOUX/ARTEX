@@ -156,6 +156,8 @@ function ModelBudget({ view, reload }: { view: RecoveryView; reload: () => Promi
     <h3 className="font-semibold">Model requests</h3>
     <p><strong>{usage.requests} of {usage.limit} used</strong>{usage.exhausted ? " · budget used: the model is not asked again until the budget is extended" : ""} · {usage.input_tokens} input and {usage.output_tokens} output tokens reported{usage.failed > 0 ? ` · ${usage.failed} failed` : ""}{usage.extensions > 0 ? ` · extended ${usage.extensions} time(s)` : ""}</p>
     {view.live_tool_tier !== undefined && <p data-live-tool-tier={view.live_tool_tier}>Tool tier {view.live_tool_tier}: {view.live_tool_tier === 0 ? "one intent and the single approved GET" : "the single approved GET, and read-only tools over this task's own records"}. Fixed when the task was prepared.</p>}
+    {view.live_capture?.missing && <p role="alert" data-live-capture="missing"><strong>Capture fault:</strong> this task&apos;s approved request ran and no exchange was captured for it. The run has no captured evidence; this is a fault of the installation, not a result.</p>}
+    {view.live_capture && !view.live_capture.missing && view.live_capture.executed && <p data-live-capture="captured">Captured evidence: {view.live_capture.exchanges} exchange(s), {view.live_capture.complete} stored completely.</p>}
     {view.held && <>
       <p>Extending the budget allows more model requests and nothing else. It does not resume the task, release a hold, or approve, run or retry any action.</p>
       <label className="block">Additional requests (1 to 1000)

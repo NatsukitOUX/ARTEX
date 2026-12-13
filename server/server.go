@@ -81,6 +81,10 @@ type Server struct {
 	planPilotRetries    int
 	planPilotRetryDelay func(n int) time.Duration
 	planPilotHTTP       *http.Client
+	// scopedIngest is set once the scoped capture ingest is listening: the
+	// only way an exchange of a sandboxed execution reaches the capture
+	// store with its task and execution bound.
+	scopedIngest bool
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -293,6 +297,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			if err != nil {
 				log.Printf("[traffic] scoped ingest unavailable: %v", err)
 			} else {
+				s.scopedIngest = true
 				go func() { <-ctx.Done(); _ = ln.Close() }()
 			}
 		}

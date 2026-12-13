@@ -112,6 +112,10 @@ type planRecoveryView struct {
 	// LiveToolTier is the stored tool tier of a live pilot task: 0 is the
 	// pilot's two tools, 1 adds read-only tools over the task's own records.
 	LiveToolTier *int `json:"live_tool_tier,omitempty"`
+	// LiveCapture is the evidence state of a live pilot task's single
+	// request: whether it ran and what was captured for it. Missing means
+	// it ran and nothing was captured.
+	LiveCapture *db.ChatGPTPlanPilotCaptureState `json:"live_capture,omitempty"`
 }
 
 // planTaskStopped reports whether the task is paused in this process, so that
@@ -195,6 +199,9 @@ func (s *Server) planRecovery(ctx context.Context, taskID int64, actor string) (
 		view.LiveResumeConfirmation = planPilotConfirmation(taskID)
 		if pilot, perr := pg.ChatGPTPlanPilotTaskOf(ctx, taskID); perr == nil && pilot != nil {
 			view.LiveToolTier = &pilot.ToolTier
+			if capture, cerr := pg.ChatGPTPlanPilotCapture(ctx, taskID); cerr == nil {
+				view.LiveCapture = &capture
+			}
 		}
 		if reason := s.planPilotResumeBlocked(ctx, taskID); reason != "" {
 			view.ResumeBlocked = append(view.ResumeBlocked, reason)

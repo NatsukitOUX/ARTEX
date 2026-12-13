@@ -25,6 +25,9 @@ export type RecoveryView = {
   live_resume_confirmation?: string;
   // Set for a live pilot task: the tool tier it was prepared with (read only).
   live_tool_tier?: number;
+  // Set for a live pilot task: whether its single request ran and what was
+  // captured for it. missing: it ran and nothing was captured.
+  live_capture?: { claimed: boolean; executed: boolean; exchanges: number; complete: number; missing: boolean };
   calls: RecoveryCall[] | null; retry_attempts: RetryAttempt[] | null;
   recovery_blocks: { classification: string; reason: string; recorded_at: string; tool_use_id?: string }[] | null;
   claims: { actor: string; kind: string; outcome: string; detail: string; claimed_at: string }[] | null;

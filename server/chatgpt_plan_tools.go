@@ -121,6 +121,14 @@ func planGuardedToolSet(role string, base []actool.CoreTool) []actool.CoreTool {
 const (
 	// planPilotMaxToolTier is the highest tier this build accepts.
 	planPilotMaxToolTier = 1
+	// planPilotLiveMaxToolTier is the highest tier released for a panel that
+	// sends live model requests. A tier above it exists for offline
+	// validation only: it cannot be configured from the environment, and a
+	// panel whose provider is not on a test transport neither prepares nor
+	// runs a task of that tier. Raising this constant is the release of a
+	// tier for live use; it is a code change with its own review, not a
+	// setting.
+	planPilotLiveMaxToolTier = 0
 )
 
 // planPilotTierTools maps role and tool name to the lowest tier that offers
